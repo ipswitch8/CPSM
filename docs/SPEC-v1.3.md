@@ -203,6 +203,70 @@ launch_templates:
 - Folders (tree organisation, cosmetic only): each connection and group takes an optional `folder` (slash-separated path, e.g. `Prod/Web`); the document takes optional `connection_folders` / `group_folders` lists for empty folders. Paths are whitespace-trimmed per segment; the empty string, empty segments, a leading/trailing `/` and depth > 8 (`MAX_FOLDER_DEPTH`) are rejected. Doc-level lists are de-duplicated (order kept); ancestors of any used folder are implied. Unused folder keys are omitted on save. `schema_version` stays 1.
 - Connection deletion when in any group: confirm + convert pane refs to null.
 
+### 2.5.1 Folders
+
+Folders organise the sidebar Connections and Groups trees. They are cosmetic only and never affect launch, tmux naming, layouts or group membership.
+
+**Fields**
+- `folder: str | null` (default `null` = top level) on every connection type (`claude-remote`, `claude-local`, `ssh-shell`, `local-shell`, `custom`) and on Group.
+- `connection_folders: list[str]` and `group_folders: list[str]` on the document (default `[]`). Purpose: persist folders that currently contain nothing. Entries are normalised with the same path rules and de-duplicated, order kept.
+- Implied folders: every non-null item `folder` and every ancestor of any listed or used folder exists without being listed. `Prod/Web/Edge` implies `Prod` and `Prod/Web`.
+
+**Path rules** (single normaliser, `normalize_folder_path`)
+- Separator is `/`. Whitespace is stripped per segment.
+- Rejected: empty string (omit the key for the root), empty segments (`a//b`), leading or trailing `/`, any control character, depth > 8 (`MAX_FOLDER_DEPTH`), any segment longer than 64 characters (`MAX_FOLDER_SEGMENT_LENGTH`).
+- A single folder name typed into the UI additionally must not contain `/`.
+
+**Separate trees**: connection folders and group folders are independent namespaces. Folder operations only touch the tree's own list and item kind; moving between trees is not possible.
+
+**Rendering**
+- Nested folder rows appear under the Connections / Groups category; folders sort before items. Inside each folder, connections follow the existing sort mode (group-then-name with the "Not in any group" separator, or A→Z); groups are always A→Z. Empty folders are shown.
+- Search is a case-insensitive substring match on connection names (name, or id when unnamed). A group is shown when at least one of its member connections matches; a group's own name is not matched. With a query only folders containing a shown item (and their ancestors) are shown, force-expanded; this does not overwrite the saved expansion state, which applies again when the search is cleared. Without a search, expansion (default expanded) persists across tree rebuilds and follows rename, move and delete.
+
+**Management UX** (every change persists immediately through the normal auto-save)
+- Category and folder context menus: New Folder...; the folder menu also has Rename Folder..., Delete Folder, and New Connection... / New Group... with the Folder field pre-filled.
+- Item context menus: Move to Folder... (multi-select supported) opens a picker that includes the top level.
+- Editors: connection and group editors have a Folder field (editable combo of existing folders; empty = top level; an invalid path blocks save).
+- Drag and drop within the sidebar moves items (the whole selection) and folders onto a folder, a leaf's folder, or the category heading (top level). Refused: cross-tree, a folder into itself or a descendant, discovered rows. Dragging a connection to the Screens canvas is unchanged.
+- Create / rename / move reject duplicates, invalid names and depth overflow with a message and change nothing. Rename and move rewrite the folder, its descendants and all item folders beneath it.
+- Delete Folder moves contents up one level: items go to the parent (or the top level) and subfolders are re-parented (`A/B/C` becomes `A/C` when `A/B` is deleted); a same-named folder at the destination is merged. Connections and groups are never deleted.
+
+**Save behaviour**: `folder` is omitted when null; `connection_folders` / `group_folders` are omitted when empty. A document with no folders therefore saves identically to one written before this feature. `schema_version` stays 1 (additive, optional fields).
+
+**Compatibility**: models use `extra="forbid"`, so an older CPSM build rejects a config containing `folder`, `connection_folders` or `group_folders`. Remove them before opening the file with an older version.
+
+Example (validated by the test suite against the real schema):
+
+```yaml
+schema_version: 1
+connections:
+  - id: web-1
+    name: "Web 1"
+    launch_profile: claude-remote
+    host: web1.example.com
+    user: deploy
+    project_folder: /opt/webapp
+    claude_options: "--resume"
+    folder: Prod/Web
+  - id: shell-1
+    name: "Shell 1"
+    launch_profile: ssh-shell
+    host: ops.example.com
+    user: ops
+    folder: Prod
+  - id: loose
+    name: "Loose"
+    launch_profile: local-shell
+    project_folder: ~/scratch
+groups:
+  - id: prod-stack
+    name: "Prod stack"
+    members: [web-1, shell-1]
+    folder: Teams/Platform
+connection_folders: [Staging, Prod/Web/Edge]
+group_folders: [Archive]
+```
+
 ## 3. GUI
 
 Main window: menu bar / toolbar / sidebar tree (with profile icons 🔗💻⌨$⚙) / tabbed main content (Connections, Groups, Layouts, Screen Map, Active Sessions) / inspector dock / status bar.

@@ -183,6 +183,23 @@ class TestSearchFilter:
         # Only the group containing the matching connection is shown.
         assert gids == ["g-saas"], gids
 
+    def test_group_name_alone_does_not_match(self, widget) -> None:
+        # A group's own name is not searched (README "Folders", SPEC §2.5.1):
+        # a group whose name contains the query but none of whose members
+        # match stays hidden, while a group with a matching member shows.
+        c1 = _conn("c1", "web-1")
+        c2 = _conn("c2", "Ops box")
+        g_named = Group(id="g-named", name="Ops team", members=["c1"])
+        g_member = Group(id="g-member", name="Misc", members=["c2"])
+        doc = CpsmDocument(connections=[c1, c2], groups=[g_named, g_member])
+
+        widget.load_document(doc)
+        widget._search.setText("team")
+        assert [gid for gid, _ in _group_items(widget)] == []
+
+        widget._search.setText("ops")
+        assert [gid for gid, _ in _group_items(widget)] == ["g-member"]
+
     def test_empty_search_shows_everything(self, widget) -> None:
         c1 = _conn("c1", "A")
         c2 = _conn("c2", "B")

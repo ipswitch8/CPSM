@@ -56,6 +56,7 @@ from your distribution.
 - [Launch profiles](#launch-profiles)
 - [Claude Code Remote Control](#claude-code-remote-control)
 - [Groups and layouts](#groups-and-layouts)
+- [Folders](#folders)
 - [GUI tour](#gui-tour)
 - [SSH key management](#ssh-key-management)
 - [Session discovery and adoption](#session-discovery-and-adoption)
@@ -354,6 +355,96 @@ Validation enforces:
 CPSM also supports nested **split trees** (mixed horizontal/vertical splits
 with explicit ratios) — automatically derived from the flat `panes` list when
 absent, edited live in the screen map widget when present.
+
+---
+
+## Folders
+
+Folders let you organise a long sidebar into nested trees. They are purely
+cosmetic: a folder never changes how a connection or group launches, and
+nothing about tmux sessions, layouts or group membership depends on them.
+
+- **Two separate trees.** The Connections tree and the Groups tree each have
+  their own folders. A connection folder named `Prod` and a group folder
+  named `Prod` are unrelated, and an item can never be moved from one tree to
+  the other.
+- **Paths.** A folder is a `/`-separated path such as `Prod/Web/Edge`. Each
+  segment is trimmed of surrounding whitespace. Empty segments, a leading or
+  trailing `/`, control characters, names longer than 64 characters and trees
+  deeper than 8 levels are rejected.
+- **Where they live in the file.** Each connection and group takes an
+  optional `folder`. The document-level `connection_folders` and
+  `group_folders` lists record folders that hold nothing yet, so an empty
+  folder survives a restart. Any folder an item points at, and every ancestor
+  of it, exists automatically and needs no list entry.
+
+```yaml
+schema_version: 1
+connections:
+  - id: web-1
+    name: "Web 1"
+    launch_profile: claude-local
+    project_folder: ~/code/web
+    claude_options: "--resume"
+    folder: Prod/Web               # shown under Prod > Web
+  - id: db-1
+    name: "DB 1"
+    launch_profile: local-shell
+    project_folder: ~/db
+    folder: Prod
+  - id: scratch
+    name: "Scratch"
+    launch_profile: local-shell
+    project_folder: ~/scratch      # no folder: shown at the top level
+groups:
+  - id: prod-stack
+    name: "Prod stack"
+    members: [web-1, db-1]
+    folder: Teams/Platform         # group folders are a separate tree
+connection_folders: [Staging]      # an empty connection folder
+group_folders: [Archive]           # an empty group folder
+```
+
+`folder`, `connection_folders` and `group_folders` are only written when
+something uses them, so a config with no folders saves byte-for-byte as it
+did before, and `schema_version` stays `1`. An older CPSM that predates
+folders rejects a config that uses these fields (unknown keys are an error),
+so remove them, or keep a copy, before downgrading.
+
+### Working with folders
+
+- **Create** — right-click the **Connections** or **Groups** heading, or an
+  existing folder, and choose **New Folder…**. From a folder the new one is
+  created inside it.
+- **Rename** — right-click a folder, **Rename Folder…**. Everything inside
+  follows the new name.
+- **Delete** — right-click a folder, **Delete Folder**. Its contents move up
+  one level (subfolders and items go to the parent, or to the top level);
+  if the parent already has a folder of the same name the two are merged.
+  Deleting a folder never deletes a connection or group.
+- **Move** — right-click one or more selected connections (or groups) and
+  choose **Move to Folder…**, then pick a destination in the picker (or the
+  top level).
+- **Drag and drop** — drag connections, groups or whole folders onto a
+  folder to move them there, onto the **Connections** / **Groups** heading
+  for the top level, or onto an item to join its folder. Drops across the two
+  trees, into a folder's own subtree, or onto discovered sessions are
+  refused. Dragging a connection out to the Screens canvas still works as
+  before.
+- **New items in a folder** — a folder's menu also has **New Connection…** /
+  **New Group…**, with the Folder field pre-filled.
+- **Editors** — the connection and group editors have a **Folder** field.
+  Pick an existing folder or type a new path (`Prod/Web`); leave it empty for
+  the top level. Invalid paths show an error and block saving.
+
+Folders sort before items, and empty folders are shown. Inside each folder,
+connections follow the sidebar's sort mode (by group, or A→Z), and groups are
+always A→Z. Searching matches connection names; a group is shown when one of
+its member connections matches (a group's own name is not searched). Only the
+folders that contain a shown item (plus their ancestors) stay visible,
+expanded so the matches can be seen; this does not overwrite which folders you
+had open, and clearing the search restores them. Open/closed state is
+remembered across refreshes of the sidebar.
 
 ---
 
