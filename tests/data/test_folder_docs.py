@@ -13,11 +13,17 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 from pydantic import ValidationError
+from ruamel.yaml import YAML
 
 from cpsm.data.repository import CpsmRepository
 from cpsm.data.schema import CpsmDocument, all_connection_folders, all_group_folders
+
+
+def _safe_load(text: str) -> Any:
+    """Plain-data YAML load with ruamel.yaml, the project's YAML library."""
+    return YAML(typ="safe", pure=True).load(text)
+
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = [ROOT / "README.md", ROOT / "docs" / "SPEC-v1.3.md"]
@@ -49,7 +55,7 @@ def test_each_doc_has_a_folder_example(doc_path: Path) -> None:
 @pytest.mark.parametrize("doc_path", DOCS, ids=lambda p: p.name)
 def test_doc_folder_examples_load_through_real_schema(doc_path: Path, tmp_path: Path) -> None:
     for block in _folder_examples(doc_path):
-        raw: dict[str, Any] = yaml.safe_load(block)
+        raw: dict[str, Any] = _safe_load(block)
         doc = _load(tmp_path, block)
 
         # Folders genuinely came through, matching what the example says.

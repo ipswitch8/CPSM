@@ -20,7 +20,6 @@ from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
-import yaml
 from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QAction, QDropEvent
 from PySide6.QtWidgets import (
@@ -31,6 +30,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QTreeWidgetItem,
 )
+from ruamel.yaml import YAML
 
 from cpsm.data.repository import CpsmRepository
 from cpsm.data.schema import ClaudeLocalConnection, CpsmDocument, Group
@@ -40,6 +40,12 @@ from cpsm.ui.dialogs.group_editor import GroupEditorDialog
 from cpsm.ui.main_window import MainWindow
 from cpsm.ui.widgets import session_list as sl_mod
 from cpsm.ui.widgets.session_list import SessionListWidget, folder_item_id
+
+
+def _safe_load(text: str) -> Any:
+    """Plain-data YAML load with ruamel.yaml, the project's YAML library."""
+    return YAML(typ="safe", pure=True).load(text)
+
 
 CONN = "category_cat_connections"
 GRPS = "category_cat_groups"
@@ -1143,10 +1149,10 @@ class TestPersistence:
     ) -> None:
         env.name_prompt(monkeypatch, "Fresh")
         env.trigger(env.sl._cat_connections, "action_ctx_sidebar_cat_new_folder")
-        raw = yaml.safe_load(env.cfg.read_text(encoding="utf-8"))
+        raw = _safe_load(env.cfg.read_text(encoding="utf-8"))
         assert "Fresh" in raw["connection_folders"]
         env.trigger(_folder(env.sl, "connections", "Fresh"), "action_ctx_sidebar_folder_delete")
-        raw = yaml.safe_load(env.cfg.read_text(encoding="utf-8"))
+        raw = _safe_load(env.cfg.read_text(encoding="utf-8"))
         assert "Fresh" not in raw.get("connection_folders", [])
 
     def test_collapsed_folders_stay_collapsed_across_a_mutation(
