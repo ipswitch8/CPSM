@@ -18,6 +18,7 @@ objectNames and the tree structure.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import QByteArray, QMimeData, Qt, Signal
@@ -34,10 +35,40 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from cpsm.data.schema import CpsmDocument
+from cpsm.data.schema import CpsmDocument, all_connection_folders, all_group_folders
 from cpsm.services.discovery_service import DiscoveredSession
 
-__all__ = ["SessionListWidget"]
+__all__ = [
+    "FOLDER_ID_PREFIX",
+    "SessionListWidget",
+    "folder_item_id",
+    "parse_folder_item_id",
+]
+
+# Folder rows carry ``folder:<connections|groups>:<path>`` in UserRole.  The
+# prefix cannot collide with a connection/group id (ids are slugs with no
+# colon) nor with ``category_*``, ``_separator`` or ``discovered:<pid>``.
+FOLDER_ID_PREFIX = "folder:"
+_FOLDER_KINDS = ("connections", "groups")
+_FOLDER_GLYPH = "📁"
+_CAT_CONNECTIONS_ID = "category_cat_connections"
+_SEPARATOR_ID = "_separator"
+_DISCOVERED_PREFIX = "discovered:"
+
+
+def folder_item_id(kind: str, path: str) -> str:
+    """Return the UserRole id of a folder row (``kind`` is connections|groups)."""
+    return f"{FOLDER_ID_PREFIX}{kind}:{path}"
+
+
+def parse_folder_item_id(item_id: str) -> tuple[str, str] | None:
+    """Parse ``folder:<kind>:<path>`` into ``(kind, path)``; ``None`` if not a folder id."""
+    if not isinstance(item_id, str) or not item_id.startswith(FOLDER_ID_PREFIX):
+        return None
+    kind, sep, path = item_id[len(FOLDER_ID_PREFIX) :].partition(":")
+    if not sep or kind not in _FOLDER_KINDS or not path:
+        return None
+    return kind, path
 
 
 # ---------------------------------------------------------------------------
@@ -46,6 +77,37 @@ __all__ = ["SessionListWidget"]
 
 
 _MIME_CONNECTION_ID = "application/x-cpsm-connection-id"
+
+
+def category_id_of_item(item: QTreeWidgetItem | None) -> str:
+    """Return the UserRole id of the top-level category that owns *item*.
+
+    Walks up ``parent()`` links to the top-level item, so it works at any
+    folder depth.  A top-level item returns its own id.  Beware: a
+    ``discovered:<pid>`` sub-row hangs under a Connection item and therefore
+    reports ``category_cat_connections``; callers must reject it first.
+    """
+    if item is None:
+        return ""
+    top = item
+    while True:
+        up = top.parent()
+        if up is None:
+            break
+        top = up
+    return str(top.data(0, Qt.ItemDataRole.UserRole) or "")
+
+
+def _children(item: QTreeWidgetItem) -> list[QTreeWidgetItem]:
+    """Direct children of *item* in display order (None slots dropped)."""
+    return [c for c in (item.child(i) for i in range(item.childCount())) if c is not None]
+
+
+def is_folder_item(item: QTreeWidgetItem | None) -> bool:
+    """True when *item* is a folder row (UserRole ``folder:<kind>:<path>``)."""
+    if item is None:
+        return False
+    return parse_folder_item_id(str(item.data(0, Qt.ItemDataRole.UserRole) or "")) is not None
 
 
 class _SidebarTreeWidget(QTreeWidget):
@@ -60,13 +122,21 @@ class _SidebarTreeWidget(QTreeWidget):
         item = self.currentItem()
         if item is None:
             return
-        parent = item.parent()
-        if parent is None:
+        item_id: str = item.data(0, Qt.ItemDataRole.UserRole) or ""
+        # Folder rows, the orphan separator and discovered sub-rows (which
+        # hang under a Connection item and would otherwise look like one)
+        # never start a drag.
+        if (
+            parse_folder_item_id(item_id) is not None
+            or item_id == _SEPARATOR_ID
+            or item_id.startswith(_DISCOVERED_PREFIX)
+        ):
             return
-        category_id: str = parent.data(0, Qt.ItemDataRole.UserRole) or ""
-        if category_id != "category_cat_connections":
+        # Category roots own themselves, so they are excluded by the id test
+        # below (their id is ``category_cat_connections``, not a conn id).
+        if item.parent() is None or category_id_of_item(item) != _CAT_CONNECTIONS_ID:
             return
-        conn_id: str = item.data(0, Qt.ItemDataRole.UserRole) or ""
+        conn_id = item_id
         if not conn_id:
             return
 
@@ -229,6 +299,14 @@ class SessionListWidget(QWidget):
         # reloads (which call load_document) don't clobber the discovered
         # listing.  MainWindow drives this via set_discovered_sessions().
         self._discovered: list[DiscoveredSession] = []
+        # Folder expansion state keyed by (kind, path) where kind is
+        # "connections" | "groups".  Missing key == never seen == expanded.
+        # Only real user toggles are recorded (see _on_item_expanded).
+        self._folder_expanded: dict[tuple[str, str], bool] = {}
+        self._rebuilding = False
+        self._last_render_searching = False
+        tree.itemExpanded.connect(self._on_item_expanded)
+        tree.itemCollapsed.connect(self._on_item_collapsed)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -268,6 +346,169 @@ class SessionListWidget(QWidget):
     @staticmethod
     def _name_key(name_or_id: str) -> str:
         return (name_or_id or "").casefold()
+
+    # ------------------------------------------------------------------
+    # Tree helpers (folder-aware; never assume item.parent() is the category)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def is_folder_item(item: QTreeWidgetItem | None) -> bool:
+        """True when *item* is a folder row (``folder:<kind>:<path>``)."""
+        return is_folder_item(item)
+
+    @staticmethod
+    def category_of_item(item: QTreeWidgetItem | None) -> str:
+        """Id of the top-level category owning *item* (``""`` for ``None``).
+
+        Walks up parents, so it is correct at any folder depth.  A top-level
+        category item returns its own id.  A ``discovered:<pid>`` sub-row
+        reports its Connection's category; check for it before trusting the
+        result.
+        """
+        return category_id_of_item(item)
+
+    @staticmethod
+    def folder_of_item(item: QTreeWidgetItem | None) -> tuple[str, str] | None:
+        """``(kind, path)`` for a folder row, else ``None``."""
+        if item is None:
+            return None
+        return parse_folder_item_id(str(item.data(0, Qt.ItemDataRole.UserRole) or ""))
+
+    def category_item(self, category_id: str) -> QTreeWidgetItem | None:
+        """Top-level item whose UserRole id is *category_id* (incl. hidden ones)."""
+        for cat in (
+            self._cat_connections,
+            self._cat_groups,
+            self._cat_layouts,
+            self._cat_scenes,
+            self._cat_discovered,
+        ):
+            if cat.data(0, Qt.ItemDataRole.UserRole) == category_id:
+                return cat
+        return None
+
+    def iter_leaf_items(self, category_id: str) -> list[QTreeWidgetItem]:
+        """All leaf items of a category, descending through folders (pre-order).
+
+        Returns connection / group / layout / scene rows only.  Folder rows,
+        the ``_separator`` row and ``discovered:<pid>`` rows (including the
+        sub-rows hanging under connection items) are excluded.  A snapshot
+        list, so callers may mutate the tree while iterating.
+        """
+        cat = self.category_item(category_id)
+        if cat is None:
+            return []
+        out: list[QTreeWidgetItem] = []
+        stack: list[QTreeWidgetItem] = _children(cat)[::-1]
+        while stack:
+            item = stack.pop()
+            item_id = str(item.data(0, Qt.ItemDataRole.UserRole) or "")
+            if parse_folder_item_id(item_id) is not None:
+                stack.extend(_children(item)[::-1])
+                continue
+            if item_id == _SEPARATOR_ID or item_id.startswith(_DISCOVERED_PREFIX):
+                continue
+            out.append(item)
+        return out
+
+    def find_leaf_item(self, category_id: str, item_id: str) -> QTreeWidgetItem | None:
+        """The leaf item with *item_id* in *category_id*, at any depth."""
+        for item in self.iter_leaf_items(category_id):
+            if item.data(0, Qt.ItemDataRole.UserRole) == item_id:
+                return item
+        return None
+
+    def reveal_item(self, item: QTreeWidgetItem) -> None:
+        """Expand every ancestor of *item* so it is visible in the tree."""
+        up = item.parent()
+        while up is not None:
+            if not up.isExpanded():
+                up.setExpanded(True)
+            up = up.parent()
+
+    # ------------------------------------------------------------------
+    # Folder expansion state
+    # ------------------------------------------------------------------
+
+    def is_folder_expanded(self, kind: str, path: str) -> bool:
+        """Saved expansion state of a folder (default: expanded)."""
+        return self._folder_expanded.get((kind, path), True)
+
+    def _record_expansion(self, item: QTreeWidgetItem, expanded: bool) -> None:
+        # Ignore our own rebuild, and ignore anything while a search is
+        # active: search force-expands matches and must not clobber the
+        # user's saved state.
+        if self._rebuilding or self._search.text().strip():
+            return
+        folder = self.folder_of_item(item)
+        if folder is not None:
+            self._folder_expanded[folder] = expanded
+
+    def _on_item_expanded(self, item: QTreeWidgetItem) -> None:
+        self._record_expansion(item, True)
+
+    def _on_item_collapsed(self, item: QTreeWidgetItem) -> None:
+        self._record_expansion(item, False)
+
+    def _capture_expansion(self) -> None:
+        """Snapshot folder expansion from the live tree before it is torn down.
+
+        Skipped when the live tree was rendered under a search (its expansion
+        is forced, not the user's).
+        """
+        if self._last_render_searching:
+            return
+        for cat in (self._cat_connections, self._cat_groups):
+            stack = _children(cat)
+            while stack:
+                item = stack.pop()
+                folder = self.folder_of_item(item)
+                if folder is not None:
+                    self._folder_expanded[folder] = item.isExpanded()
+                    stack.extend(_children(item))
+
+    @staticmethod
+    def _make_folder(kind: str, path: str) -> QTreeWidgetItem:
+        """Folder row: enabled only (not selectable, not draggable)."""
+        name = path.rsplit("/", 1)[-1]
+        item = QTreeWidgetItem([f"{_FOLDER_GLYPH} {name}"])
+        item.setData(0, Qt.ItemDataRole.UserRole, folder_item_id(kind, path))
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        item.setToolTip(0, path)
+        return item
+
+    def _build_folder_tree(
+        self,
+        cat_item: QTreeWidgetItem,
+        kind: str,
+        folders: list[str],
+        items_by_folder: dict[str | None, list[Any]],
+        fill_items: Callable[[QTreeWidgetItem, list[Any]], None],
+        searching: bool,
+    ) -> None:
+        """Populate *cat_item* with nested folder rows, folders before items.
+
+        *folders* is the full folder set already filtered for the search.
+        *fill_items* adds one folder level's items (applying sort modes).
+        """
+        children: dict[str | None, list[str]] = {}
+        for f in folders:
+            parent = f.rsplit("/", 1)[0] if "/" in f else None
+            children.setdefault(parent, []).append(f)
+
+        def build(parent_item: QTreeWidgetItem, parent_path: str | None) -> None:
+            subs = sorted(
+                children.get(parent_path, []),
+                key=lambda f: (self._name_key(f.rsplit("/", 1)[-1]), f),
+            )
+            for path in subs:
+                folder_item = self._make_folder(kind, path)
+                parent_item.addChild(folder_item)
+                build(folder_item, path)
+                folder_item.setExpanded(True if searching else self.is_folder_expanded(kind, path))
+            fill_items(parent_item, items_by_folder.get(parent_path, []))
+
+        build(cat_item, None)
 
     # ------------------------------------------------------------------
     # Public API
@@ -351,70 +592,19 @@ class SessionListWidget(QWidget):
         matching_conns = [c for c in doc.connections if conn_matches(c)]
         matching_ids = {c.id for c in matching_conns}
 
-        # ── Connections section ─────────────────────────────────────────
-        self._cat_connections.takeChildren()
-
-        def _add_conn(conn: Any) -> None:
-            child = self._make_conn_child(conn)
-            self._cat_connections.addChild(child)
-            for sess in matched_by_conn.get(conn.id, ()):
-                sub = self._make_subrow(sess)
-                child.addChild(sub)
-            if matched_by_conn.get(conn.id):
-                child.setExpanded(True)
-
-        if alpha_only:
-            sorted_conns = sorted(matching_conns, key=lambda c: self._name_key(c.name or c.id))
-            for conn in sorted_conns:
-                _add_conn(conn)
-        else:
-            in_group = []
-            orphans = []
-            for c in matching_conns:
-                if primary_group_name(c.id) is not None:
-                    in_group.append(c)
-                else:
-                    orphans.append(c)
-            in_group.sort(
-                key=lambda c: (
-                    self._name_key(primary_group_name(c.id) or ""),
-                    self._name_key(c.name or c.id),
-                )
+        searching = bool(query)
+        self._capture_expansion()
+        self._rebuilding = True
+        try:
+            self._rebuild_connections(
+                doc, matching_conns, matched_by_conn, primary_group_name, alpha_only, searching
             )
-            orphans.sort(key=lambda c: self._name_key(c.name or c.id))
+            self._rebuild_groups(doc, temp_ids, matching_ids, searching)
+        finally:
+            self._rebuilding = False
+        self._last_render_searching = searching
 
-            for conn in in_group:
-                _add_conn(conn)
-            if orphans and in_group:
-                self._cat_connections.addChild(self._make_separator("Not in any group"))
-            for conn in orphans:
-                _add_conn(conn)
-
-        # ── Groups section (always alphabetical) ────────────────────────
-        # When a search is active, hide groups that contain no matching
-        # connections so the user can see at a glance which groups host
-        # the search hits.
-        self._cat_groups.takeChildren()
-
-        def group_visible(grp: Any) -> bool:
-            if not query:
-                return True
-            return any(cid in matching_ids for cid in grp.members)
-
-        shown_groups = [g for g in doc.groups if group_visible(g)]
-        shown_groups.sort(key=lambda g: self._name_key(g.name or g.id))
-        for grp in shown_groups:
-            is_temp = grp.id in temp_ids
-            label = f"📌 {grp.name}" if is_temp else (grp.name or grp.id)
-            child = self._make_child(label, grp.id)
-            if is_temp:
-                font = QFont()
-                font.setItalic(True)
-                child.setFont(0, font)
-            self._cat_groups.addChild(child)
-
-        # Layouts (hidden category, kept for back-compat with code that
-        # still iterates _cat_layouts).
+        # Layouts (hidden category, kept for back-compat)
         self._cat_layouts.takeChildren()
         for screen_layout in doc.screen_layouts:
             child = self._make_child(screen_layout.name, screen_layout.id)
@@ -431,6 +621,108 @@ class SessionListWidget(QWidget):
 
         self._tree.update()
         self.tree_rebuilt.emit()
+
+    @staticmethod
+    def _folders_for_search(
+        all_folders: list[str], items_by_folder: dict[str | None, list[Any]], searching: bool
+    ) -> list[str]:
+        """Without a search every folder shows (empty ones too); with one, only
+        folders holding a shown item plus their ancestors."""
+        if not searching:
+            return list(all_folders)
+        keep: set[str] = set()
+        for f, items in items_by_folder.items():
+            if f is None or not items:
+                continue
+            parts = f.split("/")
+            keep.update("/".join(parts[: i + 1]) for i in range(len(parts)))
+        return [f for f in all_folders if f in keep]
+
+    def _rebuild_connections(
+        self,
+        doc: CpsmDocument,
+        matching_conns: list[Any],
+        matched_by_conn: dict[str, list[DiscoveredSession]],
+        primary_group_name: Callable[[str], str | None],
+        alpha_only: bool,
+        searching: bool,
+    ) -> None:
+        """Rebuild the Connections category (folders, then items per level)."""
+        cat = self._cat_connections
+        cat.takeChildren()
+
+        def add_conn(parent_item: QTreeWidgetItem, conn: Any) -> None:
+            child = self._make_conn_child(conn)
+            parent_item.addChild(child)
+            for sess in matched_by_conn.get(conn.id, ()):
+                child.addChild(self._make_subrow(sess))
+            if matched_by_conn.get(conn.id):
+                child.setExpanded(True)
+
+        def fill(parent_item: QTreeWidgetItem, conns: list[Any]) -> None:
+            if alpha_only:
+                for conn in sorted(conns, key=lambda c: self._name_key(c.name or c.id)):
+                    add_conn(parent_item, conn)
+                return
+            in_group = [c for c in conns if primary_group_name(c.id) is not None]
+            orphans = [c for c in conns if primary_group_name(c.id) is None]
+            in_group.sort(
+                key=lambda c: (
+                    self._name_key(primary_group_name(c.id) or ""),
+                    self._name_key(c.name or c.id),
+                )
+            )
+            orphans.sort(key=lambda c: self._name_key(c.name or c.id))
+            for conn in in_group:
+                add_conn(parent_item, conn)
+            if orphans and in_group:
+                parent_item.addChild(self._make_separator("Not in any group"))
+            for conn in orphans:
+                add_conn(parent_item, conn)
+
+        by_folder: dict[str | None, list[Any]] = {}
+        for c in matching_conns:
+            by_folder.setdefault(getattr(c, "folder", None), []).append(c)
+        folders = self._folders_for_search(all_connection_folders(doc), by_folder, searching)
+        self._build_folder_tree(cat, "connections", folders, by_folder, fill, searching)
+
+    def _rebuild_groups(
+        self,
+        doc: CpsmDocument,
+        temp_ids: set[str],
+        matching_ids: set[str],
+        searching: bool,
+    ) -> None:
+        """Rebuild the Groups category (always alphabetical per level).
+
+        With a search active, groups holding no matching connection are
+        hidden so the user sees which groups host the hits.
+        """
+        cat = self._cat_groups
+        cat.takeChildren()
+
+        def group_visible(grp: Any) -> bool:
+            if not searching:
+                return True
+            return any(cid in matching_ids for cid in grp.members)
+
+        def fill(parent_item: QTreeWidgetItem, groups: list[Any]) -> None:
+            for grp in sorted(groups, key=lambda g: self._name_key(g.name or g.id)):
+                is_temp = grp.id in temp_ids
+                label = f"📌 {grp.name}" if is_temp else (grp.name or grp.id)
+                child = self._make_child(label, grp.id)
+                if is_temp:
+                    font = QFont()
+                    font.setItalic(True)
+                    child.setFont(0, font)
+                parent_item.addChild(child)
+
+        by_folder: dict[str | None, list[Any]] = {}
+        for g in doc.groups:
+            if group_visible(g):
+                by_folder.setdefault(getattr(g, "folder", None), []).append(g)
+        folders = self._folders_for_search(all_group_folders(doc), by_folder, searching)
+        self._build_folder_tree(cat, "groups", folders, by_folder, fill, searching)
 
     def _render_unmatched(self, unmatched: list[DiscoveredSession]) -> None:
         """Populate the Discovered (unmatched) category. Hidden when empty."""

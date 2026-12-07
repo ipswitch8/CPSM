@@ -993,13 +993,11 @@ class MainWindow(QMainWindow):
         """
         if not hasattr(self, "_session_list") or self._document is None:
             return
-        cat = self._session_list._cat_connections
-        for i in range(cat.childCount()):
-            item = cat.child(i)
-            if item is None:
-                continue
+        # iter_leaf_items descends through folders and already excludes folder
+        # rows, the separator and discovered sub-rows.
+        for item in self._session_list.iter_leaf_items("category_cat_connections"):
             conn_id: str = item.data(0, Qt.ItemDataRole.UserRole) or ""
-            if not conn_id or conn_id == "_separator":
+            if not conn_id:
                 continue
             conn = self._find_connection_by_id(conn_id)
             base = (conn.name or conn_id) if conn is not None else conn_id
@@ -2686,15 +2684,18 @@ class MainWindow(QMainWindow):
             self._clear_inspector()
             return
         parent = current.parent()
-        if parent is None:
+        # Category roots and folder rows carry no inspector content.
+        if parent is None or self._session_list.is_folder_item(current):
             self._clear_inspector()
             return
-        category_id: str = parent.data(0, Qt.ItemDataRole.UserRole) or ""
         item_id: str = current.data(0, Qt.ItemDataRole.UserRole) or ""
 
         # Sub-row under a Connection (D5): treat as a click on the parent.
-        if item_id.startswith("discovered:") and not category_id.startswith("category_"):
-            parent_conn_id = parent.data(0, Qt.ItemDataRole.UserRole) or ""
+        # Checked BEFORE the category lookup: a sub-row's owning category is
+        # category_cat_connections, which would misclassify it as a connection.
+        parent_id: str = parent.data(0, Qt.ItemDataRole.UserRole) or ""
+        if item_id.startswith("discovered:") and not parent_id.startswith("category_"):
+            parent_conn_id = parent_id
             conn = self._find_connection_by_id(parent_conn_id)
             if conn is not None:
                 self._show_inspector_for(conn)
@@ -2702,6 +2703,7 @@ class MainWindow(QMainWindow):
             self._clear_inspector()
             return
 
+        category_id = self._session_list.category_of_item(current)
         if category_id == "category_cat_connections":
             conn = self._find_connection_by_id(item_id)
             if conn is None:
@@ -2871,14 +2873,8 @@ class MainWindow(QMainWindow):
         placed_color = QBrush(QColor("#94a3b8"))
         default_color = QBrush(QColor())
 
-        cat_connections = self._session_list._cat_connections
-        for i in range(cat_connections.childCount()):
-            item = cat_connections.child(i)
-            if item is None:
-                continue
+        for item in self._session_list.iter_leaf_items("category_cat_connections"):
             conn_id = item.data(0, Qt.ItemDataRole.UserRole) or ""
-            if conn_id == "_separator":
-                continue
             is_member = conn_id in member_ids
             is_placed = conn_id in placed_ids
             font = QFont()
@@ -2894,14 +2890,10 @@ class MainWindow(QMainWindow):
 
         # Mirror the highlight on the active Group itself so the user can
         # see at a glance which group's membership is being shown.
-        cat_groups = self._session_list._cat_groups
         bold_font = QFont()
         bold_font.setBold(True)
         normal_font = QFont()
-        for i in range(cat_groups.childCount()):
-            item = cat_groups.child(i)
-            if item is None:
-                continue
+        for item in self._session_list.iter_leaf_items("category_cat_groups"):
             grp_id = item.data(0, Qt.ItemDataRole.UserRole) or ""
             if grp_id == active:
                 item.setForeground(0, member_color)
@@ -2924,13 +2916,13 @@ class MainWindow(QMainWindow):
         if not isinstance(item, QTreeWidgetItem):
             return
 
-        # Category roots have no selectable parent — skip them
-        parent = item.parent()
-        if parent is None:
+        # Category roots have no selectable parent — skip them. Folder rows
+        # only toggle expansion (Qt default); they open no editor.
+        if item.parent() is None or self._session_list.is_folder_item(item):
             return
 
         item_id: str = item.data(0, Qt.ItemDataRole.UserRole) or ""
-        category_id: str = parent.data(0, Qt.ItemDataRole.UserRole) or ""
+        category_id: str = self._session_list.category_of_item(item)
 
         # Discovered sub-row (D5) or unmatched discovered row: double-click
         # opens the appropriate adoption flow without forcing the user
@@ -3214,12 +3206,15 @@ class MainWindow(QMainWindow):
             self._exec_menu(menu, global_pos)
             return
 
-        parent = item.parent()
         item_id: str = item.data(0, Qt.ItemDataRole.UserRole) or ""
 
-        if parent is None:
+        # Folder rows (phase-2) get the same menu as their owning category
+        # root ("New Connection…" / "New Group…"); folder-specific actions
+        # arrive with the management UX.  Only a real top-level item or a
+        # folder row takes this branch.
+        if item.parent() is None or self._session_list.is_folder_item(item):
             # Category root — offer New <type>
-            category_id = item_id
+            category_id = self._session_list.category_of_item(item)
             menu = QMenu(self)
             menu.setObjectName("menu_sidebar_category")
             menu.setAccessibleName("Sidebar Category Menu")
@@ -3251,8 +3246,10 @@ class MainWindow(QMainWindow):
                 self._exec_menu(menu, global_pos)
             return
 
-        # Child item
-        category_id = str(parent.data(0, Qt.ItemDataRole.UserRole) or "")
+        # Child item (any folder depth). Owning category via the helper; the
+        # discovered check below must stay first, since a discovered sub-row's
+        # owning category is the Connections category.
+        category_id = self._session_list.category_of_item(item)
 
         # Discovered sub-rows are nested under their Connection (D5), so the
         # immediate parent is a Connection item, not the discovered category.
@@ -3726,13 +3723,14 @@ class MainWindow(QMainWindow):
             return []
         out: list[str] = []
         for item in self._session_list.tree.selectedItems():
-            parent = item.parent()
-            if parent is None:
-                continue
-            if (parent.data(0, Qt.ItemDataRole.UserRole) or "") != "category_cat_connections":
-                continue
             cid = item.data(0, Qt.ItemDataRole.UserRole) or ""
-            if not cid or cid == "_separator":
+            # Reject folder rows, discovered sub-rows (their owning category
+            # is Connections too) and the separator before the category test.
+            if not cid or cid == "_separator" or cid.startswith("discovered:"):
+                continue
+            if self._session_list.is_folder_item(item) or item.parent() is None:
+                continue
+            if self._session_list.category_of_item(item) != "category_cat_connections":
                 continue
             out.append(cid)
         return out
@@ -4824,10 +4822,14 @@ class MainWindow(QMainWindow):
         tree = self._session_list.tree
         item = tree.currentItem()
         if item is not None:
-            parent = item.parent()
-            if parent is not None:
-                item_id: str = item.data(0, Qt.ItemDataRole.UserRole) or ""
-                category_id: str = parent.data(0, Qt.ItemDataRole.UserRole) or ""
+            item_id: str = item.data(0, Qt.ItemDataRole.UserRole) or ""
+            # Category roots, folder rows and discovered rows are not objects.
+            if (
+                item.parent() is not None
+                and not self._session_list.is_folder_item(item)
+                and not item_id.startswith("discovered:")
+            ):
+                category_id: str = self._session_list.category_of_item(item)
                 if category_id == "category_cat_connections":
                     return self._find_connection_by_id(item_id)
                 if category_id == "category_cat_groups":
@@ -5631,20 +5633,19 @@ class MainWindow(QMainWindow):
         """
         if not connection_id or not hasattr(self, "_session_list"):
             return
-        cat = self._session_list._cat_connections
-        for i in range(cat.childCount()):
-            item = cat.child(i)
-            if item is None:
-                continue
-            if item.data(0, Qt.ItemDataRole.UserRole) == connection_id:
-                self._session_list.tree.setCurrentItem(item)
-                # Belt-and-suspenders: in case currentItemChanged isn't
-                # emitted (e.g. already-selected), populate Inspector
-                # directly so the user sees the update immediately.
-                conn = self._find_connection_by_id(connection_id)
-                if conn is not None:
-                    self._show_inspector_for(conn)
-                return
+        item = self._session_list.find_leaf_item("category_cat_connections", connection_id)
+        if item is None:
+            return
+        # The connection may sit inside collapsed folders: expand its
+        # ancestors so the selection is actually visible.
+        self._session_list.reveal_item(item)
+        self._session_list.tree.setCurrentItem(item)
+        # Belt-and-suspenders: in case currentItemChanged isn't
+        # emitted (e.g. already-selected), populate Inspector
+        # directly so the user sees the update immediately.
+        conn = self._find_connection_by_id(connection_id)
+        if conn is not None:
+            self._show_inspector_for(conn)
 
     def _on_screen_map_remove_disconnected_monitor(self, ghost_key: str) -> None:
         """Drop a disconnected monitor (and its stale viewports) from the
