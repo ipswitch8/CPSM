@@ -71,8 +71,9 @@ def test_packaged_binary_reports_a_real_build_stamp():
     assert "build unknown" not in combined, (
         f"packaged binary reports no build stamp: {combined!r}. "
         f"cpsm/_build_stamp.py was not bundled -- check that the import in "
-        f"cpsm/__init__.py is still a static `from cpsm import _build_stamp`, "
-        f"which is what PyInstaller's analysis needs to see."
+        f"cpsm/__init__.py is still a static `import cpsm._build_stamp`, "
+        f"which is what PyInstaller's analysis needs to see (and the form the "
+        f"mypy override covers; see tests/packaging/test_build_stamp_import.py)."
     )
 
 
