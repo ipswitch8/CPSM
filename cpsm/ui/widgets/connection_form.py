@@ -917,10 +917,7 @@ class ConnectionForm(QWidget):
             )
 
         elif field == "claude_options" and _field_visible("claude_options", profile):
-            val = self._edit_claude_options.text().strip()
-            required = profile in {"claude-remote", "claude-local"}
-            if required and not val:
-                error = "Claude options is required"
+            # Optional for every profile: empty launches plain ``claude``.
             self._set_field_error(
                 "claude_options",
                 self._edit_claude_options,
@@ -976,11 +973,6 @@ class ConnectionForm(QWidget):
                 "project_folder",
                 _field_visible("project_folder", profile)
                 and profile in {"claude-remote", "claude-local", "local-shell"},
-            ),
-            (
-                "claude_options",
-                _field_visible("claude_options", profile)
-                and profile in {"claude-remote", "claude-local"},
             ),
             ("custom_template_id", _field_visible("custom_template_id", profile)),
         ]

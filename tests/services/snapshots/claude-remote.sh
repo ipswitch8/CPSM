@@ -12,7 +12,7 @@
 #   host            — remote hostname or IP
 #   sudo_user       — (optional) if non-empty, run via "su - <sudo_user> -c ..."
 #   project_folder  — remote directory to cd into
-#   claude_options  — options to pass to claude
+#   claude_options  — (optional) options to pass to claude
 #
 # Permission model for the uploaded helper (/tmp/cpsm-remote-<conn>.sh):
 #   owner = the SSH login user, group = the sudo account, mode = 0750.

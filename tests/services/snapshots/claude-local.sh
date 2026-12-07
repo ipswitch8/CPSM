@@ -6,7 +6,7 @@
 #
 # Placeholders:
 #   project_folder  — local directory to cd into
-#   claude_options  — options to pass to claude
+#   claude_options  — (optional) options to pass to claude
 #   sudo_user       — (optional) if non-empty, run claude as this user via sudo -u ... -i
 set -o pipefail
 

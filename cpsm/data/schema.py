@@ -89,6 +89,12 @@ def normalize_folder_path(value: str) -> str:
     return "/".join(segments)
 
 
+def _coerce_claude_options(value: object) -> object:
+    """Claude options are optional: ``None`` (e.g. ``claude_options: null`` in
+    YAML, or a cleared editor field) means "no extra arguments"."""
+    return "" if value is None else value
+
+
 def _validate_optional_folder(value: str | None) -> str | None:
     """Field-validator body shared by every model's ``folder``."""
     return None if value is None else normalize_folder_path(value)
@@ -249,9 +255,10 @@ class ClaudeRemoteConnection(BaseModel):
     port: int = Field(default=22, ge=1, le=65535)
     user: str
     project_folder: str
-    claude_options: str
 
-    # Optional for claude-remote
+    # Optional for claude-remote. Empty means plain ``claude`` with no
+    # extra arguments.
+    claude_options: str = ""
     identity_file_ref: str | None = None
     # Round-C auth flow: "ask" prompts on first launch; "key" deploys/uses
     # an SSH key (identity_file_ref must be set); "password" forces password
@@ -286,6 +293,11 @@ class ClaudeRemoteConnection(BaseModel):
     def validate_folder(cls, v: str | None) -> str | None:
         return _validate_optional_folder(v)
 
+    @field_validator("claude_options", mode="before")
+    @classmethod
+    def coerce_claude_options(cls, v: object) -> object:
+        return _coerce_claude_options(v)
+
     @field_validator("id")
     @classmethod
     def validate_id(cls, v: str) -> str:
@@ -319,9 +331,10 @@ class ClaudeLocalConnection(BaseModel):
 
     # Required for claude-local
     project_folder: str
-    claude_options: str
 
-    # Optional for claude-local
+    # Optional for claude-local. Empty means plain ``claude`` with no
+    # extra arguments.
+    claude_options: str = ""
     sudo_user: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
     pre_commands: list[str] = Field(default_factory=list)
@@ -343,6 +356,11 @@ class ClaudeLocalConnection(BaseModel):
     @classmethod
     def validate_folder(cls, v: str | None) -> str | None:
         return _validate_optional_folder(v)
+
+    @field_validator("claude_options", mode="before")
+    @classmethod
+    def coerce_claude_options(cls, v: object) -> object:
+        return _coerce_claude_options(v)
 
     @field_validator("id")
     @classmethod

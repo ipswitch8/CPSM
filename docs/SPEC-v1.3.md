@@ -183,12 +183,12 @@ launch_templates:
 | identity_file_ref | required | forbidden | required | forbidden | optional |
 | jump_host | optional | forbidden | optional | forbidden | optional |
 | project_folder | required (remote) | required (local) | optional (remote cwd) | required (local) | optional |
-| claude_options | required³ | required³ | forbidden | forbidden | optional |
+| claude_options | optional³ | optional³ | forbidden | forbidden | optional |
 | custom_template_id | forbidden | forbidden | forbidden | forbidden | required |
 | keepalive_interval_s, connection_timeout_s | optional | forbidden | optional | forbidden | optional |
 | env, pre_commands, post_commands, auto_reconnect family | optional | optional | optional | optional | optional |
 
-¹ Remote `su - <sudo_user>`. ² Local `sudo -u <sudo_user> -i`. ³ Defaults to `settings.default_claude_options`.
+¹ Remote `su - <sudo_user>`. ² Local `sudo -u <sudo_user> -i`. ³ Extra command-line arguments for the `claude` executable only. Omitted, `null` or empty all mean plain `claude` with no arguments. The connection's own minimum (`project_folder`, plus `host`/`user` for claude-remote) is still required.
 
 ### 2.5 Validation Rules
 

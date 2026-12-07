@@ -537,11 +537,18 @@ class TestClaudeRemoteConnection:
         with pytest.raises(ValidationError):
             ClaudeRemoteConnection(**data)
 
-    def test_missing_claude_options_raises(self) -> None:
+    def test_claude_options_optional(self) -> None:
+        # Claude options are optional: omitted, null or empty all mean plain
+        # ``claude`` with no extra arguments.
         data = _remote_conn()
         del data["claude_options"]
-        with pytest.raises(ValidationError):
-            ClaudeRemoteConnection(**data)
+        assert ClaudeRemoteConnection(**data).claude_options == ""
+        assert ClaudeRemoteConnection(**_remote_conn(claude_options=None)).claude_options == ""
+        assert ClaudeRemoteConnection(**_remote_conn(claude_options="")).claude_options == ""
+        assert (
+            ClaudeRemoteConnection(**_remote_conn(claude_options="--resume")).claude_options
+            == "--resume"
+        )
 
     def test_extra_forbidden_field_raises(self) -> None:
         data = _remote_conn(custom_template_id="tpl-foo")
@@ -611,11 +618,17 @@ class TestClaudeLocalConnection:
         with pytest.raises(ValidationError):
             ClaudeLocalConnection(**data)
 
-    def test_missing_claude_options_raises(self) -> None:
+    def test_claude_options_optional(self) -> None:
         data = _local_conn()
         del data["claude_options"]
+        assert ClaudeLocalConnection(**data).claude_options == ""
+        assert ClaudeLocalConnection(**_local_conn(claude_options=None)).claude_options == ""
+        assert ClaudeLocalConnection(**_local_conn(claude_options="")).claude_options == ""
+
+    def test_claude_options_wrong_type_still_rejected(self) -> None:
+        # Optional is not "anything goes": a non-string is still an error.
         with pytest.raises(ValidationError):
-            ClaudeLocalConnection(**data)
+            ClaudeLocalConnection(**_local_conn(claude_options=["--resume"]))
 
     @pytest.mark.parametrize(
         "forbidden_field", ["host", "port", "user", "identity_file_ref", "jump_host"]
