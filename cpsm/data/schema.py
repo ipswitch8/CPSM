@@ -48,6 +48,77 @@ def _validate_rc_name(value: str | None) -> str | None:
     return value
 
 
+# Folder paths (connections / groups tree organisation).  Cosmetic only: a
+# folder never affects launch behaviour, so it lives outside the id-slug rules.
+MAX_FOLDER_DEPTH = 8
+
+
+def normalize_folder_path(value: str) -> str:
+    """Normalize and validate a slash-separated folder path (single source of truth).
+
+    Whitespace around each segment is stripped (``' Prod / Web '`` becomes
+    ``'Prod/Web'``).  Rejected with ``ValueError``: the empty string (and a
+    whitespace-only string), empty segments (``'Prod//Web'``), a leading or
+    trailing slash, and more than ``MAX_FOLDER_DEPTH`` segments.
+
+    Decision: ``folder=""`` is rejected, not coerced to root.  Root is
+    expressed only by ``None`` (the key omitted), so there is exactly one
+    spelling for "no folder".
+    """
+    if not isinstance(value, str):
+        raise ValueError("folder must be a string")
+    if value.strip() == "":
+        raise ValueError("folder must not be empty (omit it for the root)")
+    if value.startswith("/") or value.endswith("/"):
+        raise ValueError(f"folder '{value}' must not start or end with '/'")
+    segments = [seg.strip() for seg in value.split("/")]
+    if any(seg == "" for seg in segments):
+        raise ValueError(f"folder '{value}' must not contain empty segments")
+    if len(segments) > MAX_FOLDER_DEPTH:
+        raise ValueError(f"folder '{value}' is deeper than the maximum of {MAX_FOLDER_DEPTH}")
+    return "/".join(segments)
+
+
+def _validate_optional_folder(value: str | None) -> str | None:
+    """Field-validator body shared by every model's ``folder``."""
+    return None if value is None else normalize_folder_path(value)
+
+
+def _validate_folder_list(value: list[str]) -> list[str]:
+    """Normalize each entry and drop duplicates, keeping first-seen order."""
+    return list(dict.fromkeys(normalize_folder_path(v) for v in value))
+
+
+def folder_with_ancestors(folder: str) -> list[str]:
+    """Return a normalized folder and its ancestors, outermost first.
+
+    ``'Prod/Web/Edge'`` gives ``['Prod', 'Prod/Web', 'Prod/Web/Edge']``.
+    """
+    parts = folder.split("/")
+    return ["/".join(parts[: i + 1]) for i in range(len(parts))]
+
+
+def _full_folder_set(explicit: list[str], referenced: list[str | None]) -> list[str]:
+    seen: dict[str, None] = {}
+    for f in [*explicit, *(r for r in referenced if r is not None)]:
+        for anc in folder_with_ancestors(f):
+            seen.setdefault(anc, None)
+    return list(seen)
+
+
+def all_connection_folders(doc: CpsmDocument) -> list[str]:
+    """Every connection folder: explicit entries, item folders and all ancestors.
+
+    Order-stable (first appearance); each folder appears once.
+    """
+    return _full_folder_set(doc.connection_folders, [c.folder for c in doc.connections])
+
+
+def all_group_folders(doc: CpsmDocument) -> list[str]:
+    """Every group folder: explicit entries, item folders and all ancestors."""
+    return _full_folder_set(doc.group_folders, [g.folder for g in doc.groups])
+
+
 def _validate_id_slug(value: str, field_name: str = "id") -> str:
     """Validate that *value* matches the ID slug regex from §2.5."""
     if not _ID_SLUG_RE.match(value):
@@ -160,6 +231,7 @@ class ClaudeRemoteConnection(BaseModel):
 
     id: str
     name: str | None = None
+    folder: str | None = None
     launch_profile: Literal["claude-remote"]
 
     # Required for claude-remote
@@ -199,6 +271,11 @@ class ClaudeRemoteConnection(BaseModel):
     # See _RC_NAME_RE for character constraints (no whitespace).
     remote_control_name: str | None = None
 
+    @field_validator("folder")
+    @classmethod
+    def validate_folder(cls, v: str | None) -> str | None:
+        return _validate_optional_folder(v)
+
     @field_validator("id")
     @classmethod
     def validate_id(cls, v: str) -> str:
@@ -227,6 +304,7 @@ class ClaudeLocalConnection(BaseModel):
 
     id: str
     name: str | None = None
+    folder: str | None = None
     launch_profile: Literal["claude-local"]
 
     # Required for claude-local
@@ -251,6 +329,11 @@ class ClaudeLocalConnection(BaseModel):
     remote_control_enabled: bool = False
     remote_control_name: str | None = None
 
+    @field_validator("folder")
+    @classmethod
+    def validate_folder(cls, v: str | None) -> str | None:
+        return _validate_optional_folder(v)
+
     @field_validator("id")
     @classmethod
     def validate_id(cls, v: str) -> str:
@@ -274,6 +357,7 @@ class SshShellConnection(BaseModel):
 
     id: str
     name: str | None = None
+    folder: str | None = None
     launch_profile: Literal["ssh-shell"]
 
     # Required for ssh-shell
@@ -301,6 +385,11 @@ class SshShellConnection(BaseModel):
     tags: list[str] = Field(default_factory=list)
     notes: str | None = None
 
+    @field_validator("folder")
+    @classmethod
+    def validate_folder(cls, v: str | None) -> str | None:
+        return _validate_optional_folder(v)
+
     @field_validator("id")
     @classmethod
     def validate_id(cls, v: str) -> str:
@@ -325,6 +414,7 @@ class LocalShellConnection(BaseModel):
 
     id: str
     name: str | None = None
+    folder: str | None = None
     launch_profile: Literal["local-shell"]
 
     # Required for local-shell
@@ -341,6 +431,11 @@ class LocalShellConnection(BaseModel):
     reconnect_max_attempts: int = Field(default=0, ge=0)
     tags: list[str] = Field(default_factory=list)
     notes: str | None = None
+
+    @field_validator("folder")
+    @classmethod
+    def validate_folder(cls, v: str | None) -> str | None:
+        return _validate_optional_folder(v)
 
     @field_validator("id")
     @classmethod
@@ -359,6 +454,7 @@ class CustomConnection(BaseModel):
 
     id: str
     name: str | None = None
+    folder: str | None = None
     launch_profile: Literal["custom"]
 
     # Required for custom
@@ -384,6 +480,11 @@ class CustomConnection(BaseModel):
     reconnect_max_attempts: int = Field(default=0, ge=0)
     tags: list[str] = Field(default_factory=list)
     notes: str | None = None
+
+    @field_validator("folder")
+    @classmethod
+    def validate_folder(cls, v: str | None) -> str | None:
+        return _validate_optional_folder(v)
 
     @field_validator("id")
     @classmethod
@@ -438,6 +539,7 @@ class Group(BaseModel):
 
     id: str
     name: str
+    folder: str | None = None
     color: str | None = None
     members: list[str] = Field(default_factory=list)
     launch_order: Literal["sequential", "parallel"] = "sequential"
@@ -446,6 +548,11 @@ class Group(BaseModel):
     isolation: Literal["shared", "per-group"] = "shared"
     layout_conflict: Literal["move", "keep", "error"] = "move"
     auto_attach: bool = False
+
+    @field_validator("folder")
+    @classmethod
+    def validate_folder(cls, v: str | None) -> str | None:
+        return _validate_optional_folder(v)
 
     @field_validator("id")
     @classmethod
@@ -883,6 +990,14 @@ class CpsmDocument(BaseModel):
     screen_layouts: list[ScreenLayout] = Field(default_factory=list)
     scenes: list[Scene] = Field(default_factory=list)
     launch_templates: list[LaunchTemplate] = Field(default_factory=list)
+    # Explicit (possibly empty) folders; folders used by items are implied.
+    connection_folders: list[str] = Field(default_factory=list)
+    group_folders: list[str] = Field(default_factory=list)
+
+    @field_validator("connection_folders", "group_folders")
+    @classmethod
+    def validate_folder_lists(cls, v: list[str]) -> list[str]:
+        return _validate_folder_list(v)
 
     @model_validator(mode="after")
     def validate_document(self) -> CpsmDocument:

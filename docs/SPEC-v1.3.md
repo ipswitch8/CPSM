@@ -200,6 +200,7 @@ launch_templates:
 - Same non-null connection_id may appear across viewports/layouts (multi-group).
 - geometry_pct: 0 ≤ x,y ≤ 100; w,h > 0; x+w ≤ 100; y+h ≤ 100.
 - Viewports within a single monitor in a single layout: no overlap > 1%. Cross-layout overlap allowed.
+- Folders (tree organisation, cosmetic only): each connection and group takes an optional `folder` (slash-separated path, e.g. `Prod/Web`); the document takes optional `connection_folders` / `group_folders` lists for empty folders. Paths are whitespace-trimmed per segment; the empty string, empty segments, a leading/trailing `/` and depth > 8 (`MAX_FOLDER_DEPTH`) are rejected. Doc-level lists are de-duplicated (order kept); ancestors of any used folder are implied. Unused folder keys are omitted on save. `schema_version` stays 1.
 - Connection deletion when in any group: confirm + convert pane refs to null.
 
 ## 3. GUI

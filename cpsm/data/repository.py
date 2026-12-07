@@ -246,8 +246,29 @@ def _merge_model_into_raw(document: CpsmDocument, raw: CommentedMap) -> None:
     that were loaded but not modelled — rare, but we don't want to silently drop
     user data).  Keys present in the model but not in the tree are added.
     """
-    plain = _model_to_plain(document)
+    plain = _prune_unused_folder_keys(_model_to_plain(document))
     _deep_merge(raw, plain)
+    # _deep_merge never deletes; a doc-level folder list that is now empty must
+    # not linger from an earlier load.  (Item-level ``folder`` keys cannot go
+    # stale: sequences are rebuilt from the model wholesale.)
+    for key in _DOC_FOLDER_KEYS:
+        if key not in plain and key in raw:
+            del raw[key]
+
+
+_DOC_FOLDER_KEYS = ("connection_folders", "group_folders")
+
+
+def _prune_unused_folder_keys(plain: dict[str, Any]) -> dict[str, Any]:
+    """Omit unused folder fields so no-folder documents serialize as before."""
+    for key in _DOC_FOLDER_KEYS:
+        if not plain.get(key):
+            plain.pop(key, None)
+    for coll in ("connections", "groups"):
+        for item in plain.get(coll, []):
+            if item.get("folder") is None:
+                item.pop("folder", None)
+    return plain
 
 
 def _model_to_plain(obj: Any) -> Any:
