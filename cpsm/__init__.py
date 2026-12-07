@@ -6,7 +6,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 __all__ = ["__version__", "build_id", "version_string"]
 
 
@@ -23,9 +23,14 @@ def _read_stamp() -> str:
         # importlib.import_module made mypy happy in a clean checkout but
         # made PyInstaller's static analysis blind to the module -- it
         # stopped being bundled and every packaged build reported
-        # "build unknown". mypy is handled by an override in pyproject.toml
-        # instead.
-        from cpsm import _build_stamp  # type: ignore[attr-defined]
+        # "build unknown". mypy is handled by the pyproject.toml override for
+        # module cpsm._build_stamp. That override only applies to a MODULE
+        # import, so this is ``import cpsm._build_stamp``; the form
+        # ``from cpsm import _build_stamp`` is an attribute lookup on the
+        # package, which the override does not cover, and mypy then fails in
+        # any checkout without the stamp (CI). tests/packaging/
+        # test_build_stamp_import.py pins both points.
+        import cpsm._build_stamp as _build_stamp
 
         return str(getattr(_build_stamp, "COMMIT", "") or "")
     except Exception:
@@ -108,5 +113,5 @@ def build_id() -> str:
 
 
 def version_string() -> str:
-    """``0.2.1 (build 1a2b3c4)`` — what --version and the About dialog show."""
+    """``0.3.0 (build 1a2b3c4)`` — what --version and the About dialog show."""
     return f"{__version__} (build {build_id()})"
