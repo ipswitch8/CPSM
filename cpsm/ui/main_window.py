@@ -47,10 +47,12 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
+    QDialogButtonBox,
     QDockWidget,
     QFormLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListView,
     QListWidget,
     QListWidgetItem,
@@ -70,6 +72,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from cpsm.data import folders as folder_ops
+from cpsm.data.folders import FolderError
 from cpsm.data.schema import (
     ClaudeLocalConnection,
     ClaudeRemoteConnection,
@@ -679,6 +683,10 @@ class MainWindow(QMainWindow):
         # which throws away QTreeWidgetItem references — re-apply the
         # membership highlights and status dots whenever that happens.
         self._session_list.tree_rebuilt.connect(self._on_sidebar_tree_rebuilt)
+
+        # In-sidebar drag-and-drop: the tree validates drops, we mutate.
+        self._session_list.items_move_requested.connect(self._on_sidebar_items_dropped)
+        self._session_list.folder_move_requested.connect(self._on_sidebar_folder_dropped)
 
         # Wire sidebar double-click
         self._session_list.tree.itemDoubleClicked.connect(self._on_sidebar_double_clicked)
@@ -2317,6 +2325,7 @@ class MainWindow(QMainWindow):
             "available_connection_ids": conn_ids,
             # The preview resolves identity_file_ref against these.
             "ssh_keys": list(self._document.ssh_keys),
+            "available_folders": folder_ops.folders_of(self._document, "connections"),
         }
         if conn is not None:
             kwargs["connection_data"] = conn.model_dump(mode="python")
@@ -2489,11 +2498,18 @@ class MainWindow(QMainWindow):
         layout = self._document.screen_layouts[row]
         self._open_layout_editor(layout)
 
-    def _open_connection_editor(self, conn: Connection | None) -> None:
-        """Open ConnectionEditorDialog populated with *conn* (or empty for new)."""
+    def _open_connection_editor(
+        self, conn: Connection | None, default_folder: str | None = None
+    ) -> None:
+        """Open ConnectionEditorDialog populated with *conn* (or empty for new).
+
+        *default_folder* pre-fills the Folder field of a NEW connection.
+        """
         from cpsm.ui.dialogs.connection_editor import ConnectionEditorDialog
 
         kwargs = self._make_conn_editor_kwargs(conn)
+        if default_folder is not None:
+            kwargs["default_folder"] = default_folder
         dlg = ConnectionEditorDialog(parent=self, **kwargs)
         dlg.setObjectName("dlg_connection_editor")
         if dlg.exec() == ConnectionEditorDialog.DialogCode.Accepted:
@@ -2525,8 +2541,11 @@ class MainWindow(QMainWindow):
             self.load_document(self._document)
             self._save_document()
 
-    def _open_group_editor(self, grp: Group | None) -> None:
-        """Open GroupEditorDialog populated with *grp* (or empty for new)."""
+    def _open_group_editor(self, grp: Group | None, default_folder: str | None = None) -> None:
+        """Open GroupEditorDialog populated with *grp* (or empty for new).
+
+        *default_folder* pre-fills the Folder field of a NEW group.
+        """
         from cpsm.ui.dialogs.group_editor import GroupEditorDialog
         from cpsm.ui.widgets.group_panel import ConnectionEntry
 
@@ -2547,6 +2566,8 @@ class MainWindow(QMainWindow):
             group_data=group_data,
             all_connections=all_connections,
             available_layout_ids=layout_ids,
+            available_folders=folder_ops.folders_of(self._document, "groups"),
+            default_folder=default_folder,
             is_new=is_new,
             doc=self._document,
             save_callback=self._save_document,
@@ -3208,16 +3229,21 @@ class MainWindow(QMainWindow):
 
         item_id: str = item.data(0, Qt.ItemDataRole.UserRole) or ""
 
-        # Folder rows (phase-2) get the same menu as their owning category
-        # root ("New Connection…" / "New Group…"); folder-specific actions
-        # arrive with the management UX.  Only a real top-level item or a
-        # folder row takes this branch.
-        if item.parent() is None or self._session_list.is_folder_item(item):
+        # Folder rows get their own menu (New Folder / Rename / Delete plus
+        # the category's "New <type>" pre-filled with this folder).
+        if self._session_list.is_folder_item(item):
+            self._show_folder_menu(item, global_pos)
+            return
+
+        if item.parent() is None:
             # Category root — offer New <type>
             category_id = self._session_list.category_of_item(item)
             menu = QMenu(self)
             menu.setObjectName("menu_sidebar_category")
             menu.setAccessibleName("Sidebar Category Menu")
+            kind = self._folder_kind_of_category(category_id)
+            if kind is not None:
+                self._add_new_folder_action(menu, kind, None, "action_ctx_sidebar_cat_new_folder")
             if category_id == "category_cat_connections":
                 act = QAction("New Connection…", self)
                 act.setObjectName("action_ctx_sidebar_cat_new_connection")
@@ -3464,6 +3490,16 @@ class MainWindow(QMainWindow):
         act_dup.triggered.connect(lambda _c=False, c=conn: self._duplicate_connection(c))
         menu.addAction(act_dup)
 
+        act_move = QAction("Move to Folder…", self)
+        act_move.setObjectName("action_ctx_move_connection_to_folder")
+        act_move.setWhatsThis("Move the selected connections to a folder")
+        act_move.triggered.connect(
+            lambda _c=False, ids=list(targets): self._move_items_to_folder_dialog(
+                "connections", ids
+            )
+        )
+        menu.addAction(act_move)
+
         # Add/Remove from active group — visible only when there is an
         # active group context (the group whose membership is currently
         # highlighted in the sidebar). Operates on the selection if multi.
@@ -3544,6 +3580,15 @@ class MainWindow(QMainWindow):
         act_dup.setWhatsThis("Duplicate Group")
         act_dup.triggered.connect(lambda _c=False, g=grp: self._duplicate_group(g))
         menu.addAction(act_dup)
+
+        group_targets = self._menu_group_targets(grp)
+        act_move = QAction("Move to Folder…", self)
+        act_move.setObjectName("action_ctx_move_group_to_folder")
+        act_move.setWhatsThis("Move the selected groups to a folder")
+        act_move.triggered.connect(
+            lambda _c=False: self._move_items_to_folder_dialog("groups", group_targets)
+        )
+        menu.addAction(act_move)
 
         # Pin (save permanently) — only meaningful for in-memory temp groups.
         if grp.id in self._temp_group_ids:
@@ -3712,6 +3757,249 @@ class MainWindow(QMainWindow):
         self._open_connection_editor(copy)
 
     # ------------------------------------------------------------------
+    # Folder management (sidebar Connections / Groups trees)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _folder_kind_of_category(category_id: str) -> str | None:
+        """``"connections"`` / ``"groups"`` for those categories, else ``None``."""
+        if category_id == "category_cat_connections":
+            return "connections"
+        if category_id == "category_cat_groups":
+            return "groups"
+        return None
+
+    def _add_new_folder_action(
+        self, menu: QMenu, kind: str, parent: str | None, object_name: str
+    ) -> QAction:
+        act = QAction("New Folder…", self)
+        act.setObjectName(object_name)
+        act.setWhatsThis("Create a folder")
+        act.triggered.connect(lambda _c=False: self._new_folder(kind, parent))
+        menu.addAction(act)
+        return act
+
+    def _show_folder_menu(self, item: Any, global_pos: Any) -> None:
+        """Context menu of a folder row."""
+        folder = self._session_list.folder_of_item(item)
+        if folder is None:
+            return
+        kind, path = folder
+        menu = QMenu(self)
+        menu.setObjectName("menu_sidebar_folder")
+        menu.setAccessibleName("Sidebar Folder Menu")
+        self._add_new_folder_action(menu, kind, path, "action_ctx_sidebar_folder_new_folder")
+
+        act_rename = QAction("Rename Folder…", self)
+        act_rename.setObjectName("action_ctx_sidebar_folder_rename")
+        act_rename.setWhatsThis("Rename this folder")
+        act_rename.triggered.connect(lambda _c=False: self._rename_folder(kind, path))
+        menu.addAction(act_rename)
+
+        act_delete = QAction("Delete Folder", self)
+        act_delete.setObjectName("action_ctx_sidebar_folder_delete")
+        act_delete.setWhatsThis("Delete this folder; its contents move up one level")
+        act_delete.triggered.connect(lambda _c=False: self._delete_folder(kind, path))
+        menu.addAction(act_delete)
+
+        menu.addSeparator()
+        if kind == "connections":
+            act_new = QAction("New Connection…", self)
+            act_new.setObjectName("action_ctx_sidebar_folder_new_connection")
+            act_new.setWhatsThis("New Connection in this folder")
+            act_new.triggered.connect(
+                lambda _c=False: self._open_connection_editor(None, default_folder=path)
+            )
+        else:
+            act_new = QAction("New Group…", self)
+            act_new.setObjectName("action_ctx_sidebar_folder_new_group")
+            act_new.setWhatsThis("New Group in this folder")
+            act_new.triggered.connect(
+                lambda _c=False: self._open_group_editor(None, default_folder=path)
+            )
+        menu.addAction(act_new)
+        self._exec_menu(menu, global_pos)
+
+    # -- dialogs (tests monkeypatch these) -------------------------------
+
+    def _ask_folder_name(self, title: str, label: str, initial: str = "") -> str | None:
+        """Prompt for a folder name; ``None`` when cancelled."""
+        from PySide6.QtWidgets import QInputDialog
+
+        dlg = QInputDialog(self)
+        dlg.setObjectName("dlg_folder_name")
+        dlg.setAccessibleName("Folder Name Dialog")
+        dlg.setWindowTitle(title)
+        dlg.setLabelText(label)
+        dlg.setTextValue(initial)
+        dlg.setInputMode(QInputDialog.InputMode.TextInput)
+        edit = dlg.findChild(QLineEdit)
+        if edit is not None:
+            edit.setObjectName("edit_folder_name")
+            edit.setAccessibleName("Folder name field")
+        for btn_box in dlg.findChildren(QDialogButtonBox):
+            btn_box.setObjectName("btn_box_folder_name")
+            btn_box.setAccessibleName("Folder name buttons")
+            for std, name, text in (
+                (QDialogButtonBox.StandardButton.Ok, "btn_folder_name_ok", "OK button"),
+                (QDialogButtonBox.StandardButton.Cancel, "btn_folder_name_cancel", "Cancel button"),
+            ):
+                b = btn_box.button(std)
+                if b is not None:
+                    b.setObjectName(name)
+                    b.setAccessibleName(text)
+        if dlg.exec() != QInputDialog.DialogCode.Accepted:
+            return None
+        return dlg.textValue()
+
+    def _pick_folder(self, kind: str, current: str | None, count: int) -> tuple[bool, str | None]:
+        """Show the folder picker; returns ``(accepted, folder or None)``."""
+        from cpsm.ui.dialogs.folder_picker import FolderPickerDialog
+
+        what = "connection" if kind == "connections" else "group"
+        noun = what if count == 1 else f"{count} {what}s"
+        dlg = FolderPickerDialog(
+            folder_ops.folders_of(self._document, kind),
+            title="Move to Folder",
+            prompt=f"Move {noun} to:",
+            current=current,
+            parent=self,
+        )
+        if dlg.exec() != FolderPickerDialog.DialogCode.Accepted:
+            return False, None
+        return True, dlg.selected_folder()
+
+    def _warn_folder(self, text: str) -> None:
+        """Visible message for a rejected folder operation (nothing changed)."""
+        QMessageBox.warning(self, "Folder", text)
+
+    # -- commit ----------------------------------------------------------
+
+    def _commit_folder_change(
+        self,
+        kind: str,
+        *,
+        reveal: str | None = None,
+        reveal_self: bool = True,
+        remap: Any | None = None,
+    ) -> None:
+        """Re-render preserving expansion, reveal *reveal*, then persist.
+
+        *reveal_self* False keeps the folder's own (remapped) expansion state
+        and only opens its ancestors - used when an existing folder moves.
+        """
+        if remap is not None:
+            self._session_list.remap_folder_expansion(kind, remap)
+        if reveal is not None:
+            self._session_list.reveal_folder(kind, reveal, include_self=reveal_self)
+        self.load_document(self._document)
+        self._save_document()
+
+    @staticmethod
+    def _rebase_mapping(old: str, new: str) -> Any:
+        def mapping(p: str) -> str | None:
+            return new + p[len(old) :] if folder_ops.is_same_or_descendant(p, old) else p
+
+        return mapping
+
+    # -- actions ---------------------------------------------------------
+
+    def _new_folder(self, kind: str, parent: str | None) -> None:
+        """Ask for a name and create a folder under *parent* (``None`` = top)."""
+        name = self._ask_folder_name(
+            "New Folder", f"Folder name{f' (inside {parent})' if parent else ''}:"
+        )
+        if name is None:
+            return
+        try:
+            path = folder_ops.create_folder(self._document, kind, parent, name)
+        except FolderError as exc:
+            self._warn_folder(str(exc))
+            return
+        self._commit_folder_change(kind, reveal=path)
+
+    def _rename_folder(self, kind: str, path: str) -> None:
+        name = self._ask_folder_name("Rename Folder", "New name:", path.rsplit("/", 1)[-1])
+        if name is None:
+            return
+        try:
+            new_path = folder_ops.rename_folder(self._document, kind, path, name)
+        except FolderError as exc:
+            self._warn_folder(str(exc))
+            return
+        if new_path == path:
+            return
+        self._commit_folder_change(
+            kind,
+            reveal=new_path,
+            reveal_self=False,
+            remap=self._rebase_mapping(path, new_path),
+        )
+
+    def _delete_folder(self, kind: str, path: str) -> None:
+        """Delete folder *path*; its items and subfolders move up (nothing is lost)."""
+        prefix = path + "/"
+        parent = folder_ops.parent_of(path)
+
+        def mapping(p: str) -> str | None:
+            if p == path:
+                return None
+            if p.startswith(prefix):
+                return folder_ops.join_folder(parent, p[len(prefix) :])
+            return p
+
+        try:
+            folder_ops.delete_folder(self._document, kind, path)
+        except FolderError as exc:
+            self._warn_folder(str(exc))
+            return
+        self._commit_folder_change(kind, remap=mapping)
+
+    def _move_items_to_folder_dialog(self, kind: str, ids: list[str]) -> None:
+        """ "Move to Folder…": pick a destination, then move *ids* into it."""
+        if not ids:
+            return
+        items = {i.id: i for i in folder_ops.items_of(self._document, kind)}
+        first = items.get(ids[0])
+        accepted, dest = self._pick_folder(kind, getattr(first, "folder", None), len(ids))
+        if not accepted:
+            return
+        self._move_items(kind, ids, dest)
+
+    def _move_items(self, kind: str, ids: list[str], dest: str | None) -> None:
+        try:
+            moved = folder_ops.move_items(self._document, kind, ids, dest)
+        except FolderError as exc:
+            self._warn_folder(str(exc))
+            return
+        if not moved:
+            return
+        self._commit_folder_change(kind, reveal=dest)
+
+    def _move_folder(self, kind: str, path: str, dest: str | None) -> None:
+        try:
+            new_path = folder_ops.move_folder(self._document, kind, path, dest)
+        except FolderError as exc:
+            self._warn_folder(str(exc))
+            return
+        if new_path == path:
+            return
+        self._commit_folder_change(
+            kind,
+            reveal=new_path,
+            reveal_self=False,
+            remap=self._rebase_mapping(path, new_path),
+        )
+
+    # -- drag-and-drop (validated by the tree; "" = top level) -------------
+
+    def _on_sidebar_items_dropped(self, kind: str, ids: list[str], dest: str) -> None:
+        self._move_items(kind, list(ids), dest or None)
+
+    def _on_sidebar_folder_dropped(self, kind: str, path: str, dest: str) -> None:
+        self._move_folder(kind, path, dest or None)
+
+    # ------------------------------------------------------------------
     # Multi-select helpers (sidebar Connections list)
     # ------------------------------------------------------------------
 
@@ -3743,6 +4031,28 @@ class MainWindow(QMainWindow):
         connection (so a casual right-click still works as expected).
         """
         sel = self._selected_connection_ids()
+        rc_id = getattr(right_clicked, "id", None) or ""
+        if rc_id and rc_id in sel and len(sel) >= 2:
+            return sel
+        return [rc_id] if rc_id else []
+
+    def _selected_group_ids(self) -> list[str]:
+        """IDs of the Group rows currently selected in the sidebar (any folder depth)."""
+        if not hasattr(self, "_session_list"):
+            return []
+        out: list[str] = []
+        for item in self._session_list.tree.selectedItems():
+            gid = item.data(0, Qt.ItemDataRole.UserRole) or ""
+            if not gid or item.parent() is None or self._session_list.is_folder_item(item):
+                continue
+            if self._session_list.category_of_item(item) == "category_cat_groups":
+                out.append(gid)
+        return out
+
+    def _menu_group_targets(self, right_clicked: Any) -> list[str]:
+        """Group ids a menu action applies to (the whole selection when the
+        right-clicked group is one of two or more selected groups)."""
+        sel = self._selected_group_ids()
         rc_id = getattr(right_clicked, "id", None) or ""
         if rc_id and rc_id in sel and len(sel) >= 2:
             return sel

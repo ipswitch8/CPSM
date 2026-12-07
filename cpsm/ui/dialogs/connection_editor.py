@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 
 from cpsm.services.template_service import IdentityKeyNotFoundError
 from cpsm.ui.widgets.connection_form import ConnectionForm
+from cpsm.ui.widgets.folder_field import FolderField
 
 if TYPE_CHECKING:
     from cpsm.services.key_discovery import KeyCandidate
@@ -79,6 +80,8 @@ class ConnectionEditorDialog(QDialog):
         available_template_ids: list[str] | None = None,
         available_connection_ids: list[str] | None = None,
         available_layout_ids: list[str] | None = None,
+        available_folders: list[str] | None = None,
+        default_folder: str | None = None,
         is_new: bool = True,
         # Injected for tests
         ssh_test_factory: Any | None = None,
@@ -141,12 +144,14 @@ class ConnectionEditorDialog(QDialog):
             available_template_ids=available_template_ids or [],
             available_connection_ids=available_connection_ids or [],
         )
+        self._folder_field.set_folders(list(available_folders or []))
 
         # Populate with existing data
         if connection_data:
             self._populate(connection_data)
         else:
             self._update_id_from_name("")
+            self._folder_field.set_value(default_folder)
 
         self._update_member_of_label()
         self._on_form_validation_changed(self._form.is_valid())
@@ -202,6 +207,10 @@ class ConnectionEditorDialog(QDialog):
         self._err_id.setVisible(False)
         id_form.addRow("ID *", self._edit_id)
         id_form.addRow("", self._err_id)
+
+        # Folder (sidebar organisation only; empty = top level)
+        self._folder_field = FolderField()
+        id_form.addRow("Folder", self._folder_field)
 
         root.addWidget(grp_identity)
 
@@ -303,6 +312,7 @@ class ConnectionEditorDialog(QDialog):
         self._edit_name.textChanged.connect(self._on_name_changed)
         self._edit_name.editingFinished.connect(self._validate_name)
         self._edit_id.editingFinished.connect(self._validate_id)
+        self._folder_field.validity_changed.connect(self._update_save_button)
         self._form.validation_changed.connect(self._on_form_validation_changed)
         self._form.profile_changed.connect(self._on_profile_changed)
         self._form.remote_control_auth_requested.connect(self._on_remote_control_auth_requested)
@@ -316,6 +326,7 @@ class ConnectionEditorDialog(QDialog):
         """Fill in identity fields and the embedded form."""
         self._edit_name.setText(str(data.get("name", "") or ""))
         self._edit_id.setText(str(data.get("id", "") or ""))
+        self._folder_field.set_value(data.get("folder"))
         self._form.load_data(data)
         self._validate_name()
         self._validate_id()
@@ -384,7 +395,11 @@ class ConnectionEditorDialog(QDialog):
             err_label.setVisible(False)
 
     def _has_identity_errors(self) -> bool:
-        return bool(self._err_name.text()) or bool(self._err_id.text())
+        return (
+            bool(self._err_name.text())
+            or bool(self._err_id.text())
+            or bool(self._folder_field.error())
+        )
 
     def _update_save_button(self) -> None:
         """Enable/disable Save and update tooltip."""
@@ -402,6 +417,8 @@ class ConnectionEditorDialog(QDialog):
                 issues.append(f"Name: {self._err_name.text() or 'required'}")
             if not id_ok or self._err_id.text():
                 issues.append(f"ID: {self._err_id.text() or 'required'}")
+            if self._folder_field.error():
+                issues.append(f"Folder: {self._folder_field.error()}")
             for field, err in self._form.errors().items():
                 issues.append(f"{field}: {err}")
             self._btn_save.setToolTip("Outstanding issues:\n" + "\n".join(issues))
@@ -974,6 +991,7 @@ class ConnectionEditorDialog(QDialog):
         data = self._form.collect_data()
         data["name"] = self._edit_name.text().strip() or None
         data["id"] = self._edit_id.text().strip()
+        data["folder"] = self._folder_field.value()
         return data
 
     @property

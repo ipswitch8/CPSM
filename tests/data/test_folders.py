@@ -12,6 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 from cpsm.data.repository import CpsmRepository
 from cpsm.data.schema import (
     MAX_FOLDER_DEPTH,
+    MAX_FOLDER_SEGMENT_LENGTH,
     ClaudeLocalConnection,
     ClaudeRemoteConnection,
     Connection,
@@ -90,6 +91,30 @@ class TestNormalizeFolderPath:
         path = "/".join(f"d{i}" for i in range(MAX_FOLDER_DEPTH + 1))
         with pytest.raises(ValueError, match="deeper"):
             normalize_folder_path(path)
+
+    @pytest.mark.parametrize(
+        "bad",
+        ["Pr\nod", "Pr\tod", "Prod\n", "Pr\x00od", "Prod/We\rb", "Pr\x7fod", "Pr\x85od"],
+    )
+    def test_rejects_control_characters(self, bad: str) -> None:
+        with pytest.raises(ValueError, match="control"):
+            normalize_folder_path(bad)
+
+    def test_segment_at_max_length_ok(self) -> None:
+        name = "a" * MAX_FOLDER_SEGMENT_LENGTH
+        assert normalize_folder_path(f"x/{name}") == f"x/{name}"
+
+    def test_rejects_segment_over_max_length(self) -> None:
+        with pytest.raises(ValueError, match="longer than"):
+            normalize_folder_path("x/" + "a" * (MAX_FOLDER_SEGMENT_LENGTH + 1))
+
+    def test_length_cap_applies_after_stripping(self) -> None:
+        name = "a" * MAX_FOLDER_SEGMENT_LENGTH
+        assert normalize_folder_path(f"  {name}  ") == name
+
+    def test_model_rejects_control_characters(self) -> None:
+        with pytest.raises(ValidationError):
+            Group(id="g", name="G", members=[], folder="a\nb")
 
 
 class TestFolderOnModels:

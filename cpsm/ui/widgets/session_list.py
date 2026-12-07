@@ -21,9 +21,10 @@ import os
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QByteArray, QMimeData, Qt, Signal
-from PySide6.QtGui import QDrag, QFont
+from PySide6.QtCore import QByteArray, QMimeData, QPoint, Qt, Signal
+from PySide6.QtGui import QDrag, QDragEnterEvent, QDragMoveEvent, QDropEvent, QFont, QMouseEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QHBoxLayout,
     QLineEdit,
@@ -35,6 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from cpsm.data.folders import is_same_or_descendant
 from cpsm.data.schema import CpsmDocument, all_connection_folders, all_group_folders
 from cpsm.services.discovery_service import DiscoveredSession
 
@@ -77,6 +79,12 @@ def parse_folder_item_id(item_id: str) -> tuple[str, str] | None:
 
 
 _MIME_CONNECTION_ID = "application/x-cpsm-connection-id"
+# In-sidebar-only payloads.  Groups and folders deliberately use their own
+# formats so nothing but a connection can ever be dropped on the Screens
+# canvas (which only accepts ``_MIME_CONNECTION_ID``).
+_MIME_GROUP_ID = "application/x-cpsm-group-id"
+_MIME_FOLDER = "application/x-cpsm-sidebar-folder"
+_CAT_GROUPS_ID = "category_cat_groups"
 
 
 def category_id_of_item(item: QTreeWidgetItem | None) -> str:
@@ -111,21 +119,42 @@ def is_folder_item(item: QTreeWidgetItem | None) -> bool:
 
 
 class _SidebarTreeWidget(QTreeWidget):
-    """QTreeWidget subclass that emits MIME_CONNECTION_ID when a Connection
-    item is dragged out of the sidebar.
+    """QTreeWidget subclass: drag source for the Screens canvas and for
+    in-sidebar moves, and drop target for in-sidebar moves.
 
-    Used by the Screens canvas as the drag source for placing connections
-    on the layout. Non-Connection items are not draggable.
+    * A Connection item drags out with ``MIME_CONNECTION_ID`` (the Screens
+      canvas payload, unchanged).  The same drag can be dropped back on this
+      tree to file the connection(s) into a folder.
+    * A Group item drags with ``_MIME_GROUP_ID`` and a folder row with
+      ``_MIME_FOLDER`` (both sidebar-only, never the canvas payload); those
+      drags are started from the mouse handlers (``begin_sidebar_drag``).
+
+    Drops never reparent items by themselves (no Qt ``InternalMove``): the
+    handlers validate the target and emit ``items_move_requested`` /
+    ``folder_move_requested``; the owner mutates the document and re-renders.
+    Destination ``""`` means the top level of the tree.
     """
+
+    # (kind, item ids, destination folder or "")
+    items_move_requested: Signal = Signal(str, list, str)
+    # (kind, folder path, destination parent folder or "")
+    folder_move_requested: Signal = Signal(str, str, str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._press_item: QTreeWidgetItem | None = None
+        self._press_pos = QPoint()
+
+    # -- drag source ----------------------------------------------------
 
     def startDrag(self, supported_actions: Qt.DropAction) -> None:
         item = self.currentItem()
         if item is None:
             return
         item_id: str = item.data(0, Qt.ItemDataRole.UserRole) or ""
-        # Folder rows, the orphan separator and discovered sub-rows (which
-        # hang under a Connection item and would otherwise look like one)
-        # never start a drag.
+        # Folder rows (their own mouse-driven path), the orphan separator and
+        # discovered sub-rows (which hang under a Connection item and would
+        # otherwise look like one) never start a drag here.
         if (
             parse_folder_item_id(item_id) is not None
             or item_id == _SEPARATOR_ID
@@ -145,6 +174,166 @@ class _SidebarTreeWidget(QTreeWidget):
         drag = QDrag(self)
         drag.setMimeData(mime)
         drag.exec(Qt.DropAction.CopyAction)
+
+    def begin_sidebar_drag(self, item: QTreeWidgetItem) -> None:
+        """Start an in-sidebar-only drag of a folder row or a group row.
+
+        Neither ever carries the canvas payload.  Folder rows are not
+        selectable and groups are not canvas sources, so these drags are
+        started from the mouse handlers instead of ``startDrag``.
+        """
+        item_id = str(item.data(0, Qt.ItemDataRole.UserRole) or "")
+        folder = parse_folder_item_id(item_id)
+        mime = QMimeData()
+        if folder is not None:
+            kind, path = folder
+            mime.setData(_MIME_FOLDER, QByteArray(f"{kind}:{path}".encode()))
+        elif _is_group_leaf(item):
+            mime.setData(_MIME_GROUP_ID, QByteArray(item_id.encode("utf-8")))
+        else:
+            return
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.DropAction.MoveAction)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._press_item = None
+        if event.button() == Qt.MouseButton.LeftButton:
+            item = self.itemAt(event.position().toPoint())
+            if is_folder_item(item) or _is_group_leaf(item):
+                self._press_item = item
+                self._press_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        pressed = self._press_item
+        if (
+            pressed is not None
+            and event.buttons() & Qt.MouseButton.LeftButton
+            and (event.position().toPoint() - self._press_pos).manhattanLength()
+            >= QApplication.startDragDistance()
+        ):
+            self._press_item = None
+            self.begin_sidebar_drag(pressed)
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._press_item = None
+        super().mouseReleaseEvent(event)
+
+    # -- drop target ----------------------------------------------------
+
+    def _selected_leaf_ids(self, category_id: str, primary: str) -> list[str]:
+        """The dragged ids: the whole selection when *primary* is part of it."""
+        selected: list[str] = []
+        for it in self.selectedItems():
+            it_id = str(it.data(0, Qt.ItemDataRole.UserRole) or "")
+            if (
+                it_id
+                and it.parent() is not None
+                and not is_folder_item(it)
+                and it_id != _SEPARATOR_ID
+                and not it_id.startswith(_DISCOVERED_PREFIX)
+                and category_id_of_item(it) == category_id
+            ):
+                selected.append(it_id)
+        if primary in selected:
+            return selected
+        return [primary]
+
+    def resolve_drop(self, mime: QMimeData, pos: QPoint) -> tuple[str, Any, str] | None:
+        """Validate a drop of *mime* at viewport *pos*.
+
+        Returns ``(kind, ids, dest)`` for a connection/group drop (``ids`` is a
+        list) or ``(kind, folder_path, dest)`` for a folder drop (``dest`` is
+        ``""`` for the top level); ``None`` when the drop is not allowed
+        (wrong tree, discovered row, empty area, a folder into itself or one
+        of its descendants).
+        """
+        target = self.itemAt(pos)
+        if target is None:
+            return None
+        target_id = str(target.data(0, Qt.ItemDataRole.UserRole) or "")
+        if target_id.startswith(_DISCOVERED_PREFIX):
+            return None
+        target_category = category_id_of_item(target)
+
+        # Destination container: the category root, a folder, or - for a
+        # leaf - the folder (or root) that holds it.
+        container: QTreeWidgetItem = target
+        up = container.parent()
+        if not is_folder_item(container) and up is not None:
+            container = up
+        dest = ""
+        folder = parse_folder_item_id(str(container.data(0, Qt.ItemDataRole.UserRole) or ""))
+        if folder is not None:
+            dest = folder[1]
+
+        if mime.hasFormat(_MIME_FOLDER):
+            raw = bytes(mime.data(_MIME_FOLDER).data()).decode("utf-8", "replace")
+            kind, _, path = raw.partition(":")
+            if kind not in ("connections", "groups") or not path:
+                return None
+            if target_category != _category_for_kind(kind):
+                return None
+            if dest and is_same_or_descendant(dest, path):
+                return None
+            return kind, path, dest
+
+        for fmt, kind in ((_MIME_CONNECTION_ID, "connections"), (_MIME_GROUP_ID, "groups")):
+            if mime.hasFormat(fmt):
+                if target_category != _category_for_kind(kind):
+                    return None
+                primary = bytes(mime.data(fmt).data()).decode("utf-8", "replace")
+                if not primary:
+                    return None
+                return kind, self._selected_leaf_ids(target_category, primary), dest
+        return None
+
+    @staticmethod
+    def _has_sidebar_payload(mime: QMimeData) -> bool:
+        return any(mime.hasFormat(f) for f in (_MIME_CONNECTION_ID, _MIME_GROUP_ID, _MIME_FOLDER))
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if self._has_sidebar_payload(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        if self.resolve_drop(event.mimeData(), event.position().toPoint()) is not None:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        resolved = self.resolve_drop(event.mimeData(), event.position().toPoint())
+        if resolved is None:
+            event.ignore()
+            return
+        event.setDropAction(Qt.DropAction.MoveAction)
+        event.accept()
+        if event.mimeData().hasFormat(_MIME_FOLDER):
+            kind, path, dest = resolved
+            self.folder_move_requested.emit(kind, str(path), dest)
+        else:
+            kind, ids, dest = resolved
+            self.items_move_requested.emit(kind, list(ids), dest)
+
+
+def _is_group_leaf(item: QTreeWidgetItem | None) -> bool:
+    """True for a Group row (a leaf of the Groups category, at any folder depth)."""
+    if item is None or item.parent() is None or is_folder_item(item):
+        return False
+    item_id = str(item.data(0, Qt.ItemDataRole.UserRole) or "")
+    return (
+        bool(item_id) and item_id != _SEPARATOR_ID and category_id_of_item(item) == _CAT_GROUPS_ID
+    )
+
+
+def _category_for_kind(kind: str) -> str:
+    return _CAT_CONNECTIONS_ID if kind == "connections" else _CAT_GROUPS_ID
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +387,9 @@ class SessionListWidget(QWidget):
 
     # Emitted whenever the tree contents are rebuilt.
     tree_rebuilt: Signal = Signal()
+    # Forwarded from the tree: (kind, ids, dest folder or "") / (kind, path, dest or "").
+    items_move_requested: Signal = Signal(str, list, str)
+    folder_move_requested: Signal = Signal(str, str, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -258,13 +450,21 @@ class SessionListWidget(QWidget):
         tree.setEditTriggers(QTreeWidget.EditTrigger.NoEditTriggers)
         tree.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         tree.setDragEnabled(True)
-        tree.setDragDropMode(QTreeWidget.DragDropMode.DragOnly)
+        # Drops are handled by _SidebarTreeWidget itself (validated, then
+        # forwarded as signals) - never by Qt's InternalMove, which would
+        # reparent rows behind the document's back.
+        tree.setAcceptDrops(True)
+        tree.setDropIndicatorShown(True)
+        tree.setDragDropMode(QTreeWidget.DragDropMode.DragDrop)
+        tree.setDefaultDropAction(Qt.DropAction.MoveAction)
         # Multi-select: Ctrl-click adds/removes individual items, Shift-click
         # extends a range. Enables the "launch selection as temp group" flow.
         tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
         layout.addWidget(tree)
 
         self._tree = tree
+        tree.items_move_requested.connect(self.items_move_requested)
+        tree.folder_move_requested.connect(self.folder_move_requested)
 
         # Top-level category items. Round C: Layouts and Scenes were removed
         # from the visible sidebar — Layouts are now an implementation detail
@@ -304,7 +504,6 @@ class SessionListWidget(QWidget):
         # Only real user toggles are recorded (see _on_item_expanded).
         self._folder_expanded: dict[tuple[str, str], bool] = {}
         self._rebuilding = False
-        self._last_render_searching = False
         tree.itemExpanded.connect(self._on_item_expanded)
         tree.itemCollapsed.connect(self._on_item_collapsed)
 
@@ -450,22 +649,50 @@ class SessionListWidget(QWidget):
     def _on_item_collapsed(self, item: QTreeWidgetItem) -> None:
         self._record_expansion(item, False)
 
-    def _capture_expansion(self) -> None:
-        """Snapshot folder expansion from the live tree before it is torn down.
+    def set_folder_expanded(self, kind: str, path: str, expanded: bool) -> None:
+        """Record (and apply to the live row) the expansion state of a folder."""
+        self._folder_expanded[(kind, path)] = expanded
+        for item in self._iter_folder_items(kind):
+            if self.folder_of_item(item) == (kind, path):
+                item.setExpanded(expanded)
 
-        Skipped when the live tree was rendered under a search (its expansion
-        is forced, not the user's).
+    def reveal_folder(self, kind: str, path: str, *, include_self: bool = True) -> None:
+        """Expand all ancestors of *path* (and *path* itself unless
+        ``include_self=False``) plus its category, so the folder is visible.
+
+        The state is recorded, so it also holds across the next re-render.
         """
-        if self._last_render_searching:
-            return
-        for cat in (self._cat_connections, self._cat_groups):
-            stack = _children(cat)
-            while stack:
-                item = stack.pop()
-                folder = self.folder_of_item(item)
-                if folder is not None:
-                    self._folder_expanded[folder] = item.isExpanded()
-                    stack.extend(_children(item))
+        parts = path.split("/")
+        for i in range(len(parts) if include_self else len(parts) - 1):
+            self.set_folder_expanded(kind, "/".join(parts[: i + 1]), True)
+        cat = self._cat_connections if kind == "connections" else self._cat_groups
+        cat.setExpanded(True)
+
+    def remap_folder_expansion(self, kind: str, mapping: Callable[[str], str | None]) -> None:
+        """Carry saved expansion state across a rename / move / delete.
+
+        *mapping* gives a folder's new path (``None`` drops its state).
+        """
+        remapped: dict[tuple[str, str], bool] = {}
+        for (k, p), value in self._folder_expanded.items():
+            if k != kind:
+                remapped[(k, p)] = value
+                continue
+            new = mapping(p)
+            if new is not None:
+                remapped[(k, new)] = value
+        self._folder_expanded = remapped
+
+    def _iter_folder_items(self, kind: str) -> list[QTreeWidgetItem]:
+        cat = self._cat_connections if kind == "connections" else self._cat_groups
+        out: list[QTreeWidgetItem] = []
+        stack = _children(cat)
+        while stack:
+            item = stack.pop()
+            if self.folder_of_item(item) is not None:
+                out.append(item)
+                stack.extend(_children(item))
+        return out
 
     @staticmethod
     def _make_folder(kind: str, path: str) -> QTreeWidgetItem:
@@ -593,7 +820,6 @@ class SessionListWidget(QWidget):
         matching_ids = {c.id for c in matching_conns}
 
         searching = bool(query)
-        self._capture_expansion()
         self._rebuilding = True
         try:
             self._rebuild_connections(
@@ -602,7 +828,6 @@ class SessionListWidget(QWidget):
             self._rebuild_groups(doc, temp_ids, matching_ids, searching)
         finally:
             self._rebuilding = False
-        self._last_render_searching = searching
 
         # Layouts (hidden category, kept for back-compat)
         self._cat_layouts.takeChildren()

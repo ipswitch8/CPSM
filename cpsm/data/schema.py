@@ -51,6 +51,8 @@ def _validate_rc_name(value: str | None) -> str | None:
 # Folder paths (connections / groups tree organisation).  Cosmetic only: a
 # folder never affects launch behaviour, so it lives outside the id-slug rules.
 MAX_FOLDER_DEPTH = 8
+# Longest single folder-name segment (after stripping).
+MAX_FOLDER_SEGMENT_LENGTH = 64
 
 
 def normalize_folder_path(value: str) -> str:
@@ -59,7 +61,9 @@ def normalize_folder_path(value: str) -> str:
     Whitespace around each segment is stripped (``' Prod / Web '`` becomes
     ``'Prod/Web'``).  Rejected with ``ValueError``: the empty string (and a
     whitespace-only string), empty segments (``'Prod//Web'``), a leading or
-    trailing slash, and more than ``MAX_FOLDER_DEPTH`` segments.
+    trailing slash, more than ``MAX_FOLDER_DEPTH`` segments, any segment longer
+    than ``MAX_FOLDER_SEGMENT_LENGTH`` characters, and control characters
+    (newline, tab, NUL, DEL, ... anywhere in the value).
 
     Decision: ``folder=""`` is rejected, not coerced to root.  Root is
     expressed only by ``None`` (the key omitted), so there is exactly one
@@ -67,6 +71,8 @@ def normalize_folder_path(value: str) -> str:
     """
     if not isinstance(value, str):
         raise ValueError("folder must be a string")
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
+        raise ValueError("folder must not contain control characters")
     if value.strip() == "":
         raise ValueError("folder must not be empty (omit it for the root)")
     if value.startswith("/") or value.endswith("/"):
@@ -76,6 +82,10 @@ def normalize_folder_path(value: str) -> str:
         raise ValueError(f"folder '{value}' must not contain empty segments")
     if len(segments) > MAX_FOLDER_DEPTH:
         raise ValueError(f"folder '{value}' is deeper than the maximum of {MAX_FOLDER_DEPTH}")
+    if any(len(seg) > MAX_FOLDER_SEGMENT_LENGTH for seg in segments):
+        raise ValueError(
+            f"folder '{value}' has a name longer than {MAX_FOLDER_SEGMENT_LENGTH} characters"
+        )
     return "/".join(segments)
 
 

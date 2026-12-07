@@ -589,13 +589,16 @@ class TestMainWindowConsumers:
         assert win._captured_menus[-1].objectName() == "menu_sidebar_group"  # type: ignore[attr-defined]
         assert "Delete" in _menu_texts(win)
 
-    def test_folder_row_gets_its_category_root_menu(self, win: MainWindow) -> None:
+    def test_folder_row_menu_keeps_its_category_new_item_entry(self, win: MainWindow) -> None:
+        # Phase 3 replaced the bare category-root menu on folder rows with a
+        # folder menu; the category's "New <type>" entry is still offered.
         sl = win._session_list
         win._show_sidebar_item_menu(_folder(sl, "connections", "Prod/Web"), QPoint(0, 0))
-        assert win._captured_menus[-1].objectName() == "menu_sidebar_category"  # type: ignore[attr-defined]
-        assert _menu_texts(win) == ["New Connection…"]
+        assert win._captured_menus[-1].objectName() == "menu_sidebar_folder"  # type: ignore[attr-defined]
+        assert "New Connection…" in _menu_texts(win)
         win._show_sidebar_item_menu(_folder(sl, "groups", "Teams/Core"), QPoint(0, 0))
-        assert _menu_texts(win) == ["New Group…"]
+        assert "New Group…" in _menu_texts(win)
+        assert "New Connection…" not in _menu_texts(win)
 
     def test_discovered_subrow_menu_in_folder_is_discovered_menu(self, win: MainWindow) -> None:
         win._session_list.set_discovered_sessions([_session(42, "edge-1")])

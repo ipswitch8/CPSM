@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
 )
 
 from cpsm.data.schema import Group
+from cpsm.ui.widgets.folder_field import FolderField
 from cpsm.ui.widgets.group_panel import ConnectionEntry, GroupPanel
 
 if TYPE_CHECKING:
@@ -93,6 +94,8 @@ class GroupEditorDialog(QDialog):
         group_data: dict[str, Any] | None = None,
         all_connections: list[ConnectionEntry] | None = None,
         available_layout_ids: list[str] | None = None,
+        available_folders: list[str] | None = None,
+        default_folder: str | None = None,
         is_new: bool = True,
         # Injected QColorDialog for testing
         color_dialog_factory: Any | None = None,
@@ -121,11 +124,13 @@ class GroupEditorDialog(QDialog):
         self.setMinimumHeight(560)
 
         self._build_ui()
+        self._folder_field.set_folders(list(available_folders or []))
 
         if group_data:
             self._populate(group_data)
         else:
             self._update_color_swatch(self._current_color)
+            self._folder_field.set_value(default_folder)
 
     # ------------------------------------------------------------------
     # UI construction
@@ -192,6 +197,10 @@ class GroupEditorDialog(QDialog):
         self._err_id.setVisible(False)
         id_form.addRow("ID *", self._edit_id)
         id_form.addRow("", self._err_id)
+
+        # Folder (sidebar organisation only; empty = top level)
+        self._folder_field = FolderField()
+        id_form.addRow("Folder", self._folder_field)
 
         root.addWidget(grp_identity)
 
@@ -391,6 +400,7 @@ class GroupEditorDialog(QDialog):
 
         # Wire signals
         self._edit_name.textChanged.connect(self._on_name_changed)
+        self._folder_field.validity_changed.connect(self._update_save_button)
         self._edit_name.editingFinished.connect(self._validate_name)
         self._edit_id.editingFinished.connect(self._validate_id)
 
@@ -405,6 +415,7 @@ class GroupEditorDialog(QDialog):
         """Fill widgets from a group data dict."""
         self._edit_name.setText(str(data.get("name", "") or ""))
         self._edit_id.setText(str(data.get("id", "") or ""))
+        self._folder_field.set_value(data.get("folder"))
 
         color = str(data.get("color", "") or self._current_color)
         self._current_color = color
@@ -643,7 +654,11 @@ class GroupEditorDialog(QDialog):
             err_label.setVisible(False)
 
     def _has_errors(self) -> bool:
-        return bool(self._err_name.text()) or bool(self._err_id.text())
+        return (
+            bool(self._err_name.text())
+            or bool(self._err_id.text())
+            or bool(self._folder_field.error())
+        )
 
     def _update_save_button(self) -> None:
         name_ok = bool(self._edit_name.text().strip())
@@ -699,6 +714,7 @@ class GroupEditorDialog(QDialog):
             "isolation": isolation,
             "layout_conflict": layout_conflict,
             "auto_attach": self._chk_auto_attach.isChecked(),
+            "folder": self._folder_field.value(),
         }
 
     def get_group_model(self) -> Group:
