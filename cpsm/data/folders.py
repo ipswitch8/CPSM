@@ -133,6 +133,17 @@ def _set_explicit(doc: CpsmDocument, kind: str, value: Iterable[str]) -> None:
         doc.group_folders = unique
 
 
+def pin_folders(doc: CpsmDocument, kind: str) -> None:
+    """Record every folder of the *kind* tree in its explicit list.
+
+    A folder can exist only because an item sits in it (an implied folder).
+    Call this before anything that removes an item or changes its folder --
+    delete, editor save, move -- so that folder outlives the item leaving it.
+    """
+    _check_kind(kind)
+    _set_explicit(doc, kind, folders_of(doc, kind))
+
+
 def _apply_remap(
     doc: CpsmDocument, kind: str, mapping: Callable[[str], str | None], scope: str
 ) -> None:
@@ -259,7 +270,7 @@ def move_items(
     if changing:
         # A folder that exists only because an item sits in it must outlive
         # that item leaving it, so pin the full set before moving anything.
-        _set_explicit(doc, kind, folders_of(doc, kind))
+        pin_folders(doc, kind)
     for item_id in changing:
         by_id[item_id].folder = dest
     return changing

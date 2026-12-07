@@ -211,6 +211,7 @@ Folders organise the sidebar Connections and Groups trees. They are cosmetic onl
 - `folder: str | null` (default `null` = top level) on every connection type (`claude-remote`, `claude-local`, `ssh-shell`, `local-shell`, `custom`) and on Group.
 - `connection_folders: list[str]` and `group_folders: list[str]` on the document (default `[]`). Purpose: persist folders that currently contain nothing. Entries are normalised with the same path rules and de-duplicated, order kept.
 - Implied folders: every non-null item `folder` and every ancestor of any listed or used folder exists without being listed. `Prod/Web/Edge` implies `Prod` and `Prod/Web`.
+- Folders outlive their last item: before an item is deleted, moved, or saved from its editor, every current folder of that tree (listed or implied) is written into its document list (`folders.pin_folders`). An implied folder therefore stays when its last item leaves.
 
 **Path rules** (single normaliser, `normalize_folder_path`)
 - Separator is `/`. Whitespace is stripped per segment.

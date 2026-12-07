@@ -376,7 +376,10 @@ nothing about tmux sessions, layouts or group membership depends on them.
   optional `folder`. The document-level `connection_folders` and
   `group_folders` lists record folders that hold nothing yet, so an empty
   folder survives a restart. Any folder an item points at, and every ancestor
-  of it, exists automatically and needs no list entry.
+  of it, exists automatically and needs no list entry. When the last item
+  leaves such a folder (deleted, moved, or given another folder in its
+  editor), CPSM records the folder in the list, so it stays put rather than
+  disappearing with the item.
 
 ```yaml
 schema_version: 1

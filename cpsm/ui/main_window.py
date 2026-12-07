@@ -250,6 +250,28 @@ class _MembersListWidget(QListWidget):
 # ---------------------------------------------------------------------------
 
 
+_CONNECTION_MODELS: dict[str, Any] = {
+    "claude-remote": ClaudeRemoteConnection,
+    "claude-local": ClaudeLocalConnection,
+    "ssh-shell": SshShellConnection,
+    "local-shell": LocalShellConnection,
+    "custom": CustomConnection,
+}
+
+
+def _connection_rejection_reason(data: dict[str, Any]) -> str:
+    """Explain why *data* does not build a connection model."""
+    profile = data.get("launch_profile", "")
+    model = _CONNECTION_MODELS.get(profile)
+    if model is None:
+        return f"Unknown connection type: {profile!r}"
+    try:
+        model.model_validate(data)
+    except Exception as exc:
+        return str(exc)
+    return "Unknown validation error"
+
+
 class MainWindow(QMainWindow):
     """CPSM main application window (§3.1).
 
@@ -2527,17 +2549,23 @@ class MainWindow(QMainWindow):
                     if new_key.id not in existing_key_ids:
                         self._document.ssh_keys.append(new_key)
                         existing_key_ids.add(new_key.id)
+            new_conn = self._reconstruct_connection(data)
+            if new_conn is None:
+                # Never drop an edit silently: say why it was rejected.
+                QMessageBox.warning(
+                    self,
+                    "Connection Not Saved",
+                    "The connection could not be saved:\n\n" + _connection_rejection_reason(data),
+                )
+                return
+            # Keep a folder that exists only because the edited connection
+            # sat in it, in case the edit moved it elsewhere.
+            folder_ops.pin_folders(self._document, "connections")
             if conn is None:
-                # New connection
-                new_conn = self._reconstruct_connection(data)
-                if new_conn is not None:
-                    self._document.connections.append(new_conn)
+                self._document.connections.append(new_conn)
             else:
-                # Update in place
-                new_conn = self._reconstruct_connection(data)
-                if new_conn is not None:
-                    idx = self._document.connections.index(conn)
-                    self._document.connections[idx] = new_conn
+                idx = self._document.connections.index(conn)
+                self._document.connections[idx] = new_conn
             self.load_document(self._document)
             self._save_document()
 
@@ -2577,8 +2605,15 @@ class MainWindow(QMainWindow):
             data = dlg.get_group_data()
             try:
                 new_grp = Group.model_validate(data)
-            except Exception:
+            except Exception as exc:
+                # Never drop an edit silently: say why it was rejected.
+                QMessageBox.warning(
+                    self, "Group Not Saved", f"The group could not be saved:\n\n{exc}"
+                )
                 return
+            # Keep a folder that exists only because the edited group sat in
+            # it, in case the edit moved it elsewhere.
+            folder_ops.pin_folders(self._document, "groups")
 
             # Apply any layout deletions the dialog performed
             if hasattr(dlg, "_pending_layout_deletes"):
@@ -3687,10 +3722,11 @@ class MainWindow(QMainWindow):
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        try:
-            self._document.connections.remove(conn)
-        except ValueError:
+        if conn not in self._document.connections:
             return
+        # Keep a folder that exists only because this connection sits in it.
+        folder_ops.pin_folders(self._document, "connections")
+        self._document.connections.remove(conn)
         self.load_document(self._document)
         self._save_document()
 
@@ -3709,10 +3745,11 @@ class MainWindow(QMainWindow):
         # paths replace group objects in the list, so the parameter `grp`
         # may no longer be the same Python object that's stored in
         # self._document.groups.
-        before = len(self._document.groups)
-        self._document.groups[:] = [g for g in self._document.groups if g.id != grp.id]
-        if len(self._document.groups) == before:
+        if not any(g.id == grp.id for g in self._document.groups):
             return  # nothing matched
+        # Keep a folder that exists only because this group sits in it.
+        folder_ops.pin_folders(self._document, "groups")
+        self._document.groups[:] = [g for g in self._document.groups if g.id != grp.id]
         self.load_document(self._document)
         self._save_document()
 

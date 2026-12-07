@@ -1240,3 +1240,113 @@ class TestExpansionStateWithoutSnapshot:
         assert not sl.is_folder_expanded("groups", "Lab")  # other tree untouched
         sl.remap_folder_expansion("connections", lambda p: None)
         assert sl.is_folder_expanded("connections", "Renamed")
+
+
+# ---------------------------------------------------------------------------
+# Implied folders outlive their last item (delete / editor), and a rejected
+# edit is reported instead of silently dropped
+# ---------------------------------------------------------------------------
+
+
+class TestImpliedFoldersSurvive:
+    """In ``_doc()`` the connection folder ``Lab`` and the group folders
+    ``Teams`` / ``Teams/Core`` exist only because an item sits in them."""
+
+    @staticmethod
+    def _yes(monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.Yes
+        )
+
+    def _assert_connection_folder_kept(self, env: _Env, path: str) -> None:
+        assert path in env.doc.connection_folders
+        assert path in env.saved().connection_folders
+        assert _has(env.sl, folder_item_id("connections", path))
+
+    def _assert_group_folders_kept(self, env: _Env, *paths: str) -> None:
+        for path in paths:
+            assert path in env.doc.group_folders
+            assert path in env.saved().group_folders
+            assert _has(env.sl, folder_item_id("groups", path))
+
+    def test_preconditions_folders_are_implied_only(self, env: _Env) -> None:
+        assert "Lab" not in env.doc.connection_folders
+        assert not {"Teams", "Teams/Core"} & set(env.doc.group_folders)
+
+    def test_deleting_last_connection_keeps_its_folder(
+        self, env: _Env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._yes(monkeypatch)
+        env.win._delete_connection(env.win._find_connection_by_id("lab-1"))
+        assert env.win._find_connection_by_id("lab-1") is None
+        self._assert_connection_folder_kept(env, "Lab")
+
+    def test_deleting_last_group_keeps_its_folders(
+        self, env: _Env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._yes(monkeypatch)
+        env.win._delete_group(env.win._find_group_by_id("g-core"))
+        assert env.win._find_group_by_id("g-core") is None
+        self._assert_group_folders_kept(env, "Teams", "Teams/Core")
+
+    def test_cancelled_delete_changes_nothing(
+        self, env: _Env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.No)
+        before_doc, before_disk = env.doc.model_dump(), env.cfg.read_bytes()
+        env.win._delete_connection(env.win._find_connection_by_id("lab-1"))
+        env.win._delete_group(env.win._find_group_by_id("g-core"))
+        assert env.doc.model_dump() == before_doc
+        assert env.cfg.read_bytes() == before_disk
+
+    def test_editing_connection_out_of_its_folder_keeps_the_folder(
+        self, env: _Env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fake_exec(self: ConnectionEditorDialog) -> int:
+            self._folder_field.combo.setEditText("")
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(ConnectionEditorDialog, "exec", fake_exec)
+        env.win._open_connection_editor(env.win._find_connection_by_id("lab-1"))
+        assert env.win._find_connection_by_id("lab-1").folder is None
+        self._assert_connection_folder_kept(env, "Lab")
+
+    def test_editing_group_out_of_its_folder_keeps_the_folders(
+        self, env: _Env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fake_exec(self: GroupEditorDialog) -> int:
+            self._folder_field.combo.setEditText("")
+            return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(GroupEditorDialog, "exec", fake_exec)
+        env.win._open_group_editor(env.win._find_group_by_id("g-core"))
+        assert env.win._find_group_by_id("g-core").folder is None
+        self._assert_group_folders_kept(env, "Teams", "Teams/Core")
+
+    def test_rejected_connection_edit_is_reported_not_dropped(
+        self, env: _Env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conn = env.win._find_connection_by_id("lab-1")
+        bad = {**conn.model_dump(), "project_folder": None}  # fails the model
+        monkeypatch.setattr(
+            ConnectionEditorDialog, "exec", lambda self: QDialog.DialogCode.Accepted
+        )
+        monkeypatch.setattr(ConnectionEditorDialog, "get_connection_data", lambda self: bad)
+        before_doc, before_disk = env.doc.model_dump(), env.cfg.read_bytes()
+        env.win._open_connection_editor(conn)
+        assert len(env.warnings) == 1 and "project_folder" in env.warnings[0]
+        assert env.doc.model_dump() == before_doc
+        assert env.cfg.read_bytes() == before_disk
+
+    def test_rejected_group_edit_is_reported_not_dropped(
+        self, env: _Env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        grp = env.win._find_group_by_id("g-root")
+        bad = {**grp.model_dump(), "folder": "bad//path"}  # fails the model
+        monkeypatch.setattr(GroupEditorDialog, "exec", lambda self: QDialog.DialogCode.Accepted)
+        monkeypatch.setattr(GroupEditorDialog, "get_group_data", lambda self: bad)
+        before_doc, before_disk = env.doc.model_dump(), env.cfg.read_bytes()
+        env.win._open_group_editor(grp)
+        assert len(env.warnings) == 1 and "folder" in env.warnings[0]
+        assert env.doc.model_dump() == before_doc
+        assert env.cfg.read_bytes() == before_disk
