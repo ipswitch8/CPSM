@@ -33,6 +33,13 @@ The first launch shows a Welcome dialog: **Open** an existing `.cpsm.yaml`,
 **Import** a legacy `~/.claude-projects.yaml`, or start with an **Empty**
 config.
 
+**File → Import** on a config that already has content never overwrites it:
+it opens a merge dialog (Add / Update / Skip per connection). Update takes only
+what the legacy format owns (name, host, user, sudo user, project folder,
+Claude options); folders, auth method, keys, groups, layouts and settings are
+kept. A row that differs only in kept fields (such as its folder) defaults
+to Skip. Cancel changes nothing.
+
 ### Run from source
 
 ```bash

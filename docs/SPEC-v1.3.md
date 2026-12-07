@@ -280,7 +280,7 @@ Shortcuts: Ctrl+N new conn, Ctrl+Shift+N new group, Ctrl+S save, Ctrl+O open, Ct
 
 ## 4. YAML Editor
 
-ruamel.yaml round-trip (typ='rt'). Pydantic v2 discriminated union on launch_profile. Atomic writes. Comments preserved. First-run welcome offers Import / Empty / Open. Import never modifies source `.claude-projects.yaml`. Re-import shows three-way merge.
+ruamel.yaml round-trip (typ='rt'). Pydantic v2 discriminated union on launch_profile. Atomic writes. Comments preserved. First-run welcome offers Import / Empty / Open. Import never modifies source `.claude-projects.yaml`. Re-import shows three-way merge: File → Import into an existing config opens `dlg_reimport_merge` and applies the per-connection decisions via `cpsm.data.reimport.apply_reimport` (Update takes only legacy-owned fields and keeps `folder` and other CPSM-only data; groups, layouts, keys, settings and folders are never overwritten); the live config is never replaced wholesale.
 
 Connection Editor field set adapts to selected `launch_profile` (per §2.3). Switching profile clears now-forbidden fields with confirm. "Test Connection" runs `ssh -o BatchMode=yes -o ConnectTimeout=5 user@host true` for remote profiles, `Path.is_dir()` for local, renders preview for custom.
 

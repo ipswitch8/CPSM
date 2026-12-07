@@ -164,8 +164,17 @@ def test_on_open_config_action_cancel_noop(
 
 
 def test_on_import_action_calls_import_service(
-    qtbot, win: MainWindow, mock_services: SimpleNamespace, tmp_path: Path, monkeypatch
+    qtbot,
+    win: MainWindow,
+    mock_services: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
+    # Fresh-config path: no config on disk yet and nothing loaded, so the
+    # import writes the converted file.  (With a live config the action now
+    # merges instead -- see tests/ui/test_import_merge_window.py.)
+    win.load_document(CpsmDocument())
+    mock_services.config_path = tmp_path / "not-yet-created.cpsm.yaml"
     src = tmp_path / "legacy.yaml"
     src.write_text("projects: []\n", encoding="utf-8")
     # Round-late tweak: a confirmation dialog now precedes the file

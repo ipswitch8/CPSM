@@ -5139,6 +5139,36 @@ class MainWindow(QMainWindow):
             if target is None:
                 QMessageBox.warning(self, "Import failed", "No config path set.")
                 return
+            doc_ref = self._document
+            has_content = bool(
+                doc_ref.connections
+                or doc_ref.groups
+                or doc_ref.ssh_keys
+                or doc_ref.screen_layouts
+                or doc_ref.connection_folders
+                or doc_ref.group_folders
+            )
+            if target.expanduser().exists() or has_content:
+                # Never overwrite a live config wholesale: preview the legacy
+                # file (no write), let the user pick per connection, then
+                # merge into the loaded document and save through the normal
+                # path.  Cancel leaves memory and disk untouched.
+                from PySide6.QtWidgets import QDialog
+
+                from cpsm.data.reimport import apply_reimport
+                from cpsm.ui.dialogs.reimport_merge import ReimportMergeDialog
+
+                preview = ImportService().import_legacy(source)
+                dlg = ReimportMergeDialog(
+                    existing=self._document, source_preview=preview, parent=self
+                )
+                if dlg.exec() != QDialog.DialogCode.Accepted:
+                    return
+                merged = apply_reimport(self._document, preview.document, dlg.merge_decisions)
+                self.load_document(merged)
+                self._save_document()
+                self.statusBar().showMessage(f"Merged import from {path}", 3000)
+                return
             ImportService().import_legacy_to(source, target)
             if self._services is not None:
                 doc = self._services.config.load(target)

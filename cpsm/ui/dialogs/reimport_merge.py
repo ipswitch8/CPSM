@@ -9,13 +9,13 @@ CpsmDocument), Source proposal (from ``source_preview``), and a Decision
 combo-box per row.
 
 The ``merge_decisions`` property exposes per-row decisions keyed by
-connection id.  The caller (Phase 14+ main_window code) passes these to
-``ImportService.import_legacy_to`` to perform the actual merge.
+connection id.  The caller (``MainWindow._on_import_action``) passes these to
+``cpsm.data.reimport.apply_reimport`` to perform the actual merge.
 """
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any
 
 from PySide6.QtCore import (
     QAbstractTableModel,
@@ -37,11 +37,12 @@ from PySide6.QtWidgets import (
 )
 
 from cpsm.data.importer import ImportPreview
+from cpsm.data.reimport import LEGACY_OWNED_FIELDS, Decision
 from cpsm.data.schema import CpsmDocument
 
 __all__ = ["ReimportMergeDialog"]
 
-MergeDecision = Literal["add", "update", "skip"]
+MergeDecision = Decision
 
 _DECISIONS: list[MergeDecision] = ["add", "update", "skip"]
 _DECISION_LABELS = {"add": "Add", "update": "Update", "skip": "Skip"}
@@ -52,6 +53,9 @@ _COL_SOURCE = 1
 _COL_DECISION = 2
 
 _COLUMNS = ("Existing", "Source (proposed)", "Decision")
+
+# Fields an Update decision actually changes (see cpsm.data.reimport).
+_UPDATE_APPLIED_FIELDS: frozenset[str] = frozenset((*LEGACY_OWNED_FIELDS, "launch_profile"))
 
 # Colour for conflict rows
 _CONFLICT_COLOUR = QColor("#fff3cd")  # amber / yellow
@@ -68,18 +72,56 @@ def _conn_summary(conn: Any) -> str:
     return " | ".join(parts)
 
 
+# Fields shown in the per-row diff.  Together with ``EXCLUDED_DIFF_FIELDS``
+# this must cover every field of every Connection model (enforced by
+# tests/ui/test_reimport_merge.py), so a new field cannot be omitted silently.
+DIFFED_FIELDS: tuple[str, ...] = (
+    "name",
+    "folder",
+    "launch_profile",
+    "host",
+    "port",
+    "user",
+    "sudo_user",
+    "project_folder",
+    "claude_options",
+    "auth_method",
+)
+
+_NOT_IN_LEGACY = (
+    "CPSM-only: the legacy format cannot express it, so a re-import never "
+    "changes it and a diff would only be noise"
+)
+
+# Connection fields deliberately NOT diffed, each with the reason.
+EXCLUDED_DIFF_FIELDS: dict[str, str] = {
+    "id": "the row key; rows are matched on it",
+    "identity_file_ref": (
+        "the legacy importer only emits a placeholder key reference; the "
+        "user's real key choice is kept on update"
+    ),
+    "key_deployed": _NOT_IN_LEGACY,
+    "jump_host": _NOT_IN_LEGACY,
+    "keepalive_interval_s": _NOT_IN_LEGACY,
+    "connection_timeout_s": _NOT_IN_LEGACY,
+    "env": _NOT_IN_LEGACY,
+    "pre_commands": _NOT_IN_LEGACY,
+    "post_commands": _NOT_IN_LEGACY,
+    "auto_reconnect": _NOT_IN_LEGACY,
+    "auto_reconnect_on_clean_exit": _NOT_IN_LEGACY,
+    "reconnect_backoff_ms": _NOT_IN_LEGACY,
+    "reconnect_max_attempts": _NOT_IN_LEGACY,
+    "tags": _NOT_IN_LEGACY,
+    "notes": _NOT_IN_LEGACY,
+    "remote_control_enabled": _NOT_IN_LEGACY,
+    "remote_control_name": _NOT_IN_LEGACY,
+    "custom_template_id": "custom connections are never produced by the legacy importer",
+}
+
+
 def _conn_fields(conn: Any) -> dict[str, Any]:
     """Return a flat dict of displayable fields for diffing."""
-    return {
-        "name": getattr(conn, "name", None),
-        "host": getattr(conn, "host", None),
-        "port": getattr(conn, "port", None),
-        "user": getattr(conn, "user", None),
-        "sudo_user": getattr(conn, "sudo_user", None),
-        "project_folder": getattr(conn, "project_folder", None),
-        "claude_options": getattr(conn, "claude_options", None),
-        "launch_profile": getattr(conn, "launch_profile", None),
-    }
+    return {name: getattr(conn, name, None) for name in DIFFED_FIELDS}
 
 
 def _diff_fields(existing: Any, source: Any) -> list[str]:
@@ -181,7 +223,14 @@ class _MergeTableModel(QAbstractTableModel):
                 diff = []
             elif ex is not None and src is not None:
                 diff = _diff_fields(ex, src)
-                if diff:
+                # Only a difference that Update would actually apply makes a
+                # conflict.  Fields the legacy format cannot express (folder,
+                # auth_method, port, ...) are always kept from the existing
+                # connection, so a difference there is shown in the tooltip
+                # but must not preselect Update or paint the row amber:
+                # otherwise every foldered connection would look conflicting
+                # on every re-import, since legacy files have no folders.
+                if any(f in _UPDATE_APPLIED_FIELDS for f in diff):
                     decision = "update"
                     conflict = True
                 else:
@@ -247,9 +296,15 @@ class _MergeTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.BackgroundRole and row_data["conflict"]:
             return _CONFLICT_COLOUR
 
-        if role == Qt.ItemDataRole.ToolTipRole and row_data["conflict"]:
-            diff_str = ", ".join(row_data["diff_fields"]) or "none"
-            return f"Conflict: differing fields — {diff_str}"
+        if role == Qt.ItemDataRole.ToolTipRole and row_data["diff_fields"]:
+            applied = [f for f in row_data["diff_fields"] if f in _UPDATE_APPLIED_FIELDS]
+            kept = [f for f in row_data["diff_fields"] if f not in _UPDATE_APPLIED_FIELDS]
+            parts: list[str] = []
+            if applied:
+                parts.append(f"Conflict: differing fields — {', '.join(applied)}")
+            if kept:
+                parts.append(f"Kept on Update (not in the legacy file): {', '.join(kept)}")
+            return "\n".join(parts)
 
         return None
 
