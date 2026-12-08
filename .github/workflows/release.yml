@@ -7,21 +7,46 @@ on:
 
 permissions:
   contents: write   # needed to upload release assets
+  actions: read     # verify-ci reads the CI workflow's runs for this commit
 
 jobs:
+  # --------------------------------------------------------------------------
+  # Gate: a tag must not publish a release for a commit whose CI is red or
+  # never ran. Fails closed; see scripts/verify_ci_green.sh for the rules.
+  # --------------------------------------------------------------------------
+  verify-ci:
+    name: Verify CI is green for this commit
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    # Read-only: it only checks out the script and reads CI run results.
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Require a successful CI run for the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          bash scripts/verify_ci_green.sh "${{ github.sha }}"
+
   # --------------------------------------------------------------------------
   # Linux: PyInstaller → AppImage
   # --------------------------------------------------------------------------
   build-linux:
     name: Build Linux AppImage
     runs-on: ubuntu-22.04
+    needs: verify-ci
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
 
@@ -82,6 +107,17 @@ jobs:
         run: |
           pytest tests/packaging/test_bundle_has_no_build_paths.py -q --no-cov
 
+      - name: Check the bundle ships no dev tooling
+        # mypy (via pydantic's mypy plugin hook), setuptools and friends used
+        # to be swept into the bundle. The test skips when dist/ is absent
+        # (normal CI never builds one); CPSM_REQUIRE_BUNDLE turns that skip
+        # into a failure here, so this step can never pass vacuously.
+        env:
+          QT_QPA_PLATFORM: offscreen
+          CPSM_REQUIRE_BUNDLE: "1"
+        run: |
+          pytest tests/packaging/test_bundle_has_no_dev_tooling.py -q --no-cov
+
       - name: Build AppImage
         # NOT appimage-builder: its AppRun LD_PRELOADs libapprun_hooks.so,
         # which leaks ~413 MB/day. See docs/MEMORY-LEAK-INVESTIGATION.md.
@@ -94,8 +130,23 @@ jobs:
         run: |
           bash scripts/build_appimage_plain.sh
 
+      - name: Smoke-test the final AppImage
+        # The artifact that gets uploaded is the AppImage, not dist/cpsm/.
+        # Run THAT, so a broken AppRun, squashfs or missing file fails the
+        # release instead of shipping. --appimage-extract-and-run because
+        # GitHub runners have no FUSE.
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          out="$(./CPSM-${VERSION}-x86_64.AppImage --appimage-extract-and-run --version)"
+          echo "$out"
+          if ! grep -qF "${VERSION}" <<<"$out"; then
+            echo "AppImage did not report version ${VERSION}" >&2
+            exit 1
+          fi
+
       - name: Upload AppImage and installer as release assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           # install.sh belongs here too: the README tells people to download
           # both, and an automated release that ships only the AppImage
@@ -110,6 +161,7 @@ jobs:
   build-windows:
     name: Build Windows MSI
     runs-on: windows-2022
+    needs: verify-ci
 
     # DISABLED. The MSI has never built successfully, so releasing from this
     # job would attach nothing and mark every release run red.
@@ -130,10 +182,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
 
@@ -208,6 +260,6 @@ jobs:
             CPSM-${{ steps.version.outputs.version }}-x64.msi
 
       - name: Upload MSI as release asset
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: CPSM-${{ steps.version.outputs.version }}-x64.msi

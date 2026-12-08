@@ -114,6 +114,32 @@ a = Analysis(
         "IPython",
         "notebook",
         "PIL",
+        # Dev / build tooling that must not ship in the artifact. None of it
+        # is imported by cpsm at runtime. Root causes, from PyInstaller's
+        # xref-cpsm.html:
+        #  * pydantic's PyInstaller hook collects pydantic.mypy and
+        #    pydantic.v1.mypy (the mypy *plugin*), which import mypy and drag
+        #    in ~72 compiled mypy extension modules.
+        #  * the pyi_rth_setuptools runtime hook pulls in setuptools, its
+        #    vendored jaraco.text ("Lorem ipsum.txt"), pkg_resources and the
+        #    distutils shim.
+        # NOT excluded on purpose: jaraco.classes/functools/context (keyring
+        # imports them), importlib_metadata and zipp (keyring needs them on
+        # Python < 3.12), tomli -- all real runtime dependencies.
+        "mypy",
+        "mypyc",
+        "mypy_extensions",
+        "pydantic.mypy",
+        "pydantic.v1.mypy",
+        "setuptools",
+        "pkg_resources",
+        "_distutils_hack",
+        "distutils",
+        "wheel",
+        "pip",
+        "pytest",
+        "_pytest",
+        "PyInstaller",
     ],
     noarchive=False,
     optimize=1,
