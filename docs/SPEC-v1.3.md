@@ -543,7 +543,7 @@ CI lint: every interactive widget has setObjectName().
 
 ### 9.7 Packaging
 
-Linux: PyInstaller one-folder → AppImage. Also `pip install cpsm`. Targets: Ubuntu 22.04+, Fedora 38+, Debian 12+.
+Linux: PyInstaller one-folder → AppImage, `.deb` and `.rpm` (the packages install the one-folder dist under /opt/cpsm with /usr/bin/cpsm). Also `pip install cpsm`. Targets: Ubuntu 22.04+, Fedora 38+, Debian 12+.
 Windows: PyInstaller one-folder → WiX MSI. Code-signed. Installs to %LOCALAPPDATA%\Programs\cpsm.
 
 ### 9.9 Out of Scope (v1)
@@ -579,6 +579,6 @@ Mobile/web/remote control; built-in terminal emulator; recording/replay; team co
 25. Auto-reconnect honors backoff/max-attempts; clean exits don't auto-reconnect by default.
 26. dlg_launcher_templates exposes built-ins with Restore Default.
 27. Local profiles never invoke ssh/scp/plink (integration test asserts).
-28. AppImage and MSI smoke tests pass in CI.
+28. AppImage, `.deb` and `.rpm` smoke tests pass in CI (MSI when enabled).
 29. Coverage targets met.
 30. No private key/password/passphrase in YAML, logs, or process arguments.

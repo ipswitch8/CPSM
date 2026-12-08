@@ -206,6 +206,7 @@ build_rpm() {
         --define "cpsm_url $HOMEPAGE"
         --define "cpsm_maint $MAINTAINER"
         --define "cpsm_desc $DESCRIPTION"
+        --define "_buildhost cpsm-build"   # not the builder's hostname
         --target x86_64
     )
     if command -v rpmbuild >/dev/null; then
@@ -213,7 +214,7 @@ build_rpm() {
     elif command -v podman >/dev/null; then
         case "$FEDORA_IMAGE" in *@sha256:*) ;; *) echo "ERROR: CPSM_FEDORA_IMAGE must be digest-pinned" >&2; return 1 ;; esac
         echo "rpmbuild not on PATH; building in podman ($FEDORA_IMAGE) ..."
-        podman run --rm --hostname cpsm-build \
+        podman run --rm \
             -v "$STAGE:/mnt/stage:ro,Z" -v "$spec:/mnt/cpsm.spec:ro,Z" -v "$topdir:/mnt/top:Z" \
             "$FEDORA_IMAGE" sh -c '
                 set -e

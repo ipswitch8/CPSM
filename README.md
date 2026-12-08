@@ -29,6 +29,9 @@ chmod +x CPSM-0.3.0-x86_64.AppImage
 sudo ./install.sh CPSM-0.3.0-x86_64.AppImage     # every user on the machine
 ```
 
+Prefer your distro's package manager? Each release also ships a `.deb` and an
+`.rpm` (see [Linux packages](#linux-packages)).
+
 The first launch shows a Welcome dialog: **Open** an existing `.cpsm.yaml`,
 **Import** a legacy `~/.claude-projects.yaml`, or start with an **Empty**
 config.
@@ -81,6 +84,7 @@ from your distribution.
 |---|---|---|
 | **AppImage** (recommended) | Linux end users | `./CPSM-0.3.0-x86_64.AppImage` |
 | **`install.sh`** | Linux end users wanting menu integration + deps | `./install.sh CPSM-0.3.0-x86_64.AppImage` |
+| **`.deb` / `.rpm`** | Debian, Ubuntu, Fedora, RHEL-family | `sudo apt install ./cpsm_0.3.0_amd64.deb` or `sudo dnf install ./cpsm-0.3.0-1.x86_64.rpm` |
 | **pip / source** | Developers, packagers | `pip install -e ".[dev]"` |
 | **PyInstaller bundle** | Packagers building installers | `pyinstaller --noconfirm packaging/cpsm.spec` |
 
@@ -89,6 +93,34 @@ apk) and installs `tmux`, `sshpass`, `openssh-client`, plus a terminal emulator
 if none is found. It is idempotent — re-running upgrades the AppImage in place.
 A system-wide install also removes a shadowing per-user install, which is what
 otherwise makes a successful upgrade appear to do nothing.
+
+### Linux packages
+
+Download `cpsm_<version>_amd64.deb` or `cpsm-<version>-1.x86_64.rpm` from the
+[Releases page](https://github.com/ipswitch8/CPSM/releases/latest), then:
+
+```bash
+sudo apt install ./cpsm_0.3.0_amd64.deb          # Debian, Ubuntu
+sudo dnf install ./cpsm-0.3.0-1.x86_64.rpm       # Fedora, RHEL and relatives
+
+sudo apt remove cpsm                             # uninstall (Debian, Ubuntu)
+sudo dnf remove cpsm                             # uninstall (Fedora, RHEL)
+```
+
+The package manager pulls in the Qt and xcb libraries CPSM needs. It installs
+the app under `/opt/cpsm`, with `/usr/bin/cpsm`, a menu entry and an icon. It
+does not install `tmux` or `ssh`; add those yourself if they are missing. Your
+`~/.cpsm.yaml` is never touched, including on removal.
+
+**Combining installs.** Use one method per machine. A system-wide
+`install.sh` also uses `/opt/cpsm`, the package's directory, and puts `cpsm` in
+`/usr/local/bin`, which comes before `/usr/bin` on `PATH` and so shadows the
+package's `/usr/bin/cpsm`. A per-user `install.sh` puts it in `~/.local/bin`,
+which usually comes first of all. Remove the `install.sh` copy first (its
+`cpsm` symlink and its `cpsm` directory under `/opt` or `~/.local/opt`), then
+install the package, or remove the package with `apt remove` or `dnf remove`
+before using `install.sh`. `command -v cpsm` shows which copy you are running.
+An AppImage you run by hand is unaffected.
 
 Register the freedesktop launcher (only needed if you ran the AppImage
 manually rather than via `install.sh`): the Welcome dialog prompts on first
@@ -750,6 +782,10 @@ pyinstaller --noconfirm packaging/cpsm.spec
 # (NOT appimage-builder — its AppRun LD_PRELOADs libapprun_hooks.so and
 #  leaks ~413 MB/day; see docs/MEMORY-LEAK-INVESTIGATION.md)
 CPSM_VERSION=$(python -c 'import cpsm; print(cpsm.__version__)') scripts/build_appimage_plain.sh
+
+# Build the .deb and .rpm from dist/cpsm/ into dist-packages/
+# (needs dpkg-deb, plus rpmbuild or podman; see the script header)
+CPSM_VERSION=$(python -c 'import cpsm; print(cpsm.__version__)') scripts/build_linux_packages.sh
 ```
 
 ### Releasing
@@ -769,12 +805,14 @@ README.md
 LICENSE
 packaging/cpsm.spec
 scripts/build_appimage_plain.sh       # Linux AppImage build
+scripts/build_linux_packages.sh       # Linux .deb and .rpm build
+packaging/linux/                      # desktop entry used by the packages
 install.sh                           # Linux installer
 tests/                               # strongly recommended
 docs/SPEC-v1.3.md                    # design spec
 ```
 
-`build/`, `dist/`, `AppDir/`, `appimage-build/`, `.venv/`, `__pycache__/`,
+`build/`, `dist/`, `dist-packages/`, `AppDir/`, `appimage-build/`, `.venv/`, `__pycache__/`,
 `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, and the AppImage itself are
 all regenerated on build.
 

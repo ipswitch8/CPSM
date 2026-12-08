@@ -200,6 +200,17 @@ class TestDependencies:
         have = m.group(1).split()
         assert set(RPM_DEPS) <= set(have)
 
+    def test_no_tmux_or_ssh_dependency(self) -> None:
+        """The README says the packages do not install tmux or ssh."""
+        text = _script_text()
+        deb = re.search(r'^DEB_DEPENDS="([^"]+)"', text, re.M)
+        rpm = re.search(r"^RPM_REQUIRES=\(([^)]*)\)", text, re.M)
+        assert deb and rpm
+        names = [d.strip() for d in deb.group(1).split(",")] + rpm.group(1).split()
+        banned = re.compile(r"tmux|ssh|sshpass", re.IGNORECASE)
+        hits = [n for n in names if banned.search(n)]
+        assert not hits, f"unexpected tmux/ssh dependency: {hits}"
+
     def test_rpm_disables_autoreq_strip_buildid_debuginfo(self) -> None:
         text = _script_text()
         for needle in (
@@ -210,6 +221,14 @@ class TestDependencies:
             "__strip /bin/true",
         ):
             assert needle in text, needle
+
+    def test_rpm_build_host_is_pinned_on_every_path(self) -> None:
+        """One shared defs array feeds both the native and the podman rpmbuild."""
+        text = _script_text()
+        assert text.count('--define "_buildhost cpsm-build"') == 1
+        assert text.index("_buildhost") < text.index("if command -v rpmbuild")
+        assert text.count('"${defs[@]}"') == 2, "native and container paths must both use defs"
+        assert "--hostname" not in text
 
     def test_maintainer_and_homepage(self) -> None:
         text = _script_text()
@@ -365,6 +384,13 @@ class TestBuildDeb:
         deps = [d.strip() for d in fields["Depends"].split(",")]
         assert set(DEB_DEPS) <= set(deps)
 
+    def test_no_maintainer_scripts(self, built_deb: Path, tmp_path: Path) -> None:
+        """No preinst/postinst/prerm/postrm/config/triggers: install and removal
+        run no code, which is why the README can say ~/.cpsm.yaml is never touched."""
+        ctrl = tmp_path / "ctrl"
+        subprocess.run(["dpkg-deb", "-e", str(built_deb), str(ctrl)], check=True)
+        assert sorted(p.name for p in ctrl.iterdir()) == ["control"]
+
     def test_payload(self, built_deb: Path) -> None:
         r = subprocess.run(
             ["dpkg-deb", "--contents", str(built_deb)], capture_output=True, text=True, check=True
@@ -466,6 +492,7 @@ class TestBuildRpm:
         assert re.search(r"^Name\s*: cpsm$", info, re.M)
         assert re.search(rf"^Version\s*: {re.escape(VERSION)}$", info, re.M)
         assert re.search(r"^Release\s*: 1$", info, re.M)
+        assert re.search(r"^Build Host\s*: cpsm-build$", info, re.M)
         assert re.search(r"^Architecture\s*: x86_64$", info, re.M)
         assert re.search(rf"^Vendor\s*: {re.escape(MAINTAINER)}$", info, re.M)
         assert re.search(rf"^Packager\s*: {re.escape(MAINTAINER)}$", info, re.M)

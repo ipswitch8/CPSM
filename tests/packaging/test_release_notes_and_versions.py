@@ -212,6 +212,10 @@ def test_upload_step_still_pinned_to_sha(linux_steps) -> None:
 # ---------------------------------------------------------------------------
 
 _ARTIFACT_VERSION_RE = re.compile(r"CPSM-(\d+\.\d+\.\d+)-(?:x86_64|x64)")
+# Linux package filenames: cpsm_X.Y.Z_amd64.deb and cpsm-X.Y.Z-1.x86_64.rpm.
+_PACKAGE_VERSION_RE = re.compile(
+    r"cpsm_(\d+\.\d+\.\d+)_amd64\.deb|cpsm-(\d+\.\d+\.\d+)-1\.x86_64\.rpm"
+)
 _SEMVER_RE = re.compile(r"(?<![\w.])\d+\.\d+\.\d+(?![\w.])")
 
 
@@ -222,6 +226,41 @@ def test_artifact_names_in_docs_match_package_version(rel: str) -> None:
     assert found, f"{rel} no longer mentions a versioned artifact; update this test"
     stale = sorted({v for v in found if v != VERSION})
     assert not stale, f"{rel} names artifact version(s) {stale}, but cpsm.__version__ is {VERSION}"
+
+
+def _package_versions(text: str) -> list[str]:
+    return [a or b for a, b in _PACKAGE_VERSION_RE.findall(text)]
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "README.md",
+        "install.sh",
+        "packaging/install.sh",
+        "docs/SPEC-v1.3.md",
+        f"docs/release-notes/v{VERSION}.md",
+    ],
+)
+def test_package_filenames_in_docs_match_package_version(rel: str) -> None:
+    """Any concrete .deb/.rpm filename must carry cpsm.__version__ (none is fine)."""
+    text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+    stale = sorted({v for v in _package_versions(text) if v != VERSION})
+    assert not stale, f"{rel} names package version(s) {stale}, but cpsm.__version__ is {VERSION}"
+
+
+def test_readme_names_the_package_files_for_the_current_version() -> None:
+    text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    found = set(_package_versions(text))
+    assert found == {VERSION}, f"README package filenames carry versions {sorted(found)}"
+    assert f"cpsm_{VERSION}_amd64.deb" in text
+    assert f"cpsm-{VERSION}-1.x86_64.rpm" in text
+
+
+def test_package_filename_pattern_negative_controls() -> None:
+    assert _package_versions("sudo apt install ./cpsm_9.9.9_amd64.deb") == ["9.9.9"]
+    assert _package_versions("sudo dnf install ./cpsm-1.2.3-1.x86_64.rpm") == ["1.2.3"]
+    assert _package_versions("./cpsm_<ver>_amd64.deb cpsm-$VERSION-1.x86_64.rpm") == []
 
 
 def test_readme_build_example_is_derived_or_current() -> None:

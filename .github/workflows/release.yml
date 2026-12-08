@@ -34,7 +34,7 @@ jobs:
           bash scripts/verify_ci_green.sh "${{ github.sha }}"
 
   # --------------------------------------------------------------------------
-  # Linux: PyInstaller → AppImage
+  # Linux: PyInstaller → AppImage, .deb and .rpm
   # --------------------------------------------------------------------------
   build-linux:
     name: Build Linux AppImage
@@ -145,6 +145,76 @@ jobs:
             exit 1
           fi
 
+      - name: Build .deb and .rpm from the verified dist
+        # Packages the SAME dist/cpsm/ that the bundle checks above already
+        # verified, not a rebuild. rpm provides rpmbuild on the Ubuntu runner,
+        # so the script takes its native path (no container). The version
+        # goes through env, never interpolated into the script.
+        env:
+          CPSM_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          sudo apt-get install -y --no-install-recommends rpm
+          bash scripts/build_linux_packages.sh
+          ls -l dist-packages
+
+      - name: Inspect the .deb
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          deb="dist-packages/cpsm_${VERSION}_amd64.deb"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+          dpkg-deb --field "$deb" Version | grep -qxF "${VERSION}"
+
+      - name: Install the .deb and smoke-test it
+        # Real install on the runner (apt resolves Depends). Offscreen and a
+        # throwaway HOME so nothing touches a real config.
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          sudo apt-get install -y "./dist-packages/cpsm_${VERSION}_amd64.deb"
+          home="$(mktemp -d)"
+          out="$(HOME="$home" /usr/bin/cpsm --version)"
+          echo "$out"
+          if ! grep -qF "${VERSION}" <<<"$out"; then
+            echo ".deb install did not report version ${VERSION}" >&2
+            exit 1
+          fi
+
+      - name: Inspect the .rpm
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          rpmfile="dist-packages/cpsm-${VERSION}-1.x86_64.rpm"
+          rpm -qpi "$rpmfile"
+          rpm -qpl "$rpmfile"
+          rpm -qp --requires "$rpmfile"
+
+      - name: Install the .rpm in a Fedora container and smoke-test it
+        # Same digest-pinned Fedora image the build script falls back to, read
+        # from the script so the digest lives in one place (a test also checks
+        # this). docker is preinstalled on ubuntu runners.
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          image="$(sed -n 's/^FEDORA_IMAGE_DEFAULT="\(.*\)"$/\1/p' scripts/build_linux_packages.sh)"
+          case "$image" in
+            *@sha256:*) ;;
+            *) echo "could not read a digest-pinned image from the build script" >&2; exit 1 ;;
+          esac
+          docker run --rm \
+            -e VERSION -e QT_QPA_PLATFORM=offscreen \
+            -v "$PWD/dist-packages:/pkgs:ro" \
+            "$image" sh -c '
+              set -e
+              dnf install -y "/pkgs/cpsm-${VERSION}-1.x86_64.rpm"
+              export HOME="$(mktemp -d)"
+              out="$(/usr/bin/cpsm --version)"
+              echo "$out"
+              case "$out" in *"$VERSION"*) ;; *) echo ".rpm install did not report version $VERSION" >&2; exit 1 ;; esac
+            '
+
       - name: Require release notes for this version
         # Notes are a tracked file, reviewed and scanned by tests, not typed
         # into the GitHub UI. Fail before publishing if they are absent.
@@ -168,6 +238,8 @@ jobs:
           files: |
             CPSM-${{ steps.version.outputs.version }}-x86_64.AppImage
             install.sh
+            dist-packages/cpsm_${{ steps.version.outputs.version }}_amd64.deb
+            dist-packages/cpsm-${{ steps.version.outputs.version }}-1.x86_64.rpm
 
   # --------------------------------------------------------------------------
   # Windows: PyInstaller → WiX MSI
