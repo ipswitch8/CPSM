@@ -6,10 +6,13 @@
 
   Build:
     candle.exe -nologo cpsm.wxs -out cpsm.wixobj
-    light.exe  -nologo cpsm.wixobj -ext WixUIExtension -out CPSM-0.3.0-x64.msi
+    light.exe  -nologo cpsm.wixobj -ext WixUIExtension -out CPSM-<version>-x64.msi
+
+  <version> is cpsm.__version__ (release.yml derives it from the tag, and
+  tests/test_packaging.py checks the two agree).
 
   Variables passed on the candle command-line:
-    -dVersion=0.3.0
+    -dVersion=<version>
     -dSourceDir=..\..\dist\cpsm
 -->
 <?define ProductName    = "CPSM" ?>

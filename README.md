@@ -749,8 +749,16 @@ pyinstaller --noconfirm packaging/cpsm.spec
 # Build the Linux AppImage
 # (NOT appimage-builder — its AppRun LD_PRELOADs libapprun_hooks.so and
 #  leaks ~413 MB/day; see docs/MEMORY-LEAK-INVESTIGATION.md)
-CPSM_VERSION=0.3.0 scripts/build_appimage_plain.sh
+CPSM_VERSION=$(python -c 'import cpsm; print(cpsm.__version__)') scripts/build_appimage_plain.sh
 ```
+
+### Releasing
+
+Before tagging `v<version>`, add `docs/release-notes/v<version>.md` (the
+version must equal `cpsm.__version__`). `release.yml` fails the release if that
+file is missing or empty, and publishes it as the GitHub release body. A test
+also scans the notes for private IPs, email addresses, home-directory paths and
+internal hostnames, so keep them free of those.
 
 The minimal buildable fileset (for distributing source):
 
