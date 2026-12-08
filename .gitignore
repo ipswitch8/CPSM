@@ -97,3 +97,4 @@ tests/perf/leak_measurements.txt
 
 # Written by the visual tests on every run; nothing reads them back
 tests/ui_visual/screenshots/
+dist-packages/

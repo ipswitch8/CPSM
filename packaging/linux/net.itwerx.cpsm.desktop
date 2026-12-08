@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CPSM
+GenericName=Session Manager
+Comment=Cross-Platform Session Manager
+Exec=cpsm gui %u
+Icon=net.itwerx.cpsm
+Terminal=false
+Categories=Development;System;TerminalEmulator;
