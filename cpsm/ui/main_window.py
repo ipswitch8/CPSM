@@ -2720,9 +2720,11 @@ class MainWindow(QMainWindow):
                 else:
                     idx = self._document.screen_layouts.index(layout)
                     self._document.screen_layouts[idx] = new_layout
+            # load_document re-renders the canvas from the active group's layout.
+            # Do not follow it with _refresh_screen_map_tab(): that renders the
+            # hidden legacy layout combo's pick (screen_layouts[0]), leaving the
+            # canvas on a layout the active group does not own.
             self.load_document(self._document)
-            # Ensure Screen Map tab reflects the newly added/edited layout
-            self._refresh_screen_map_tab()
             self._save_document()
 
     # ------------------------------------------------------------------
@@ -5710,6 +5712,11 @@ class MainWindow(QMainWindow):
             vp, pane_idx = located
             target_pane = vp.panes[pane_idx]
 
+            # Dropping a connection on the edge of the pane that already holds
+            # it must not split it into two panes for the same connection.
+            if target_pane.connection_id == connection_id:
+                zone = "center"
+
             # Prevent duplication: if the dropped connection_id is already
             # somewhere else in the layout, remove the old instance so the
             # drop becomes a MOVE rather than a duplicate.
@@ -5784,7 +5791,13 @@ class MainWindow(QMainWindow):
                     if layout:
                         pane = self._find_pane_in_layout_by_serial(layout, target_pane_id)
                         if pane is not None:
+                            # Same invariants as Preview: one placement per
+                            # layout, and the group must own what it shows.
+                            self._remove_existing_pane_with_connection_id(
+                                layout, connection_id, exclude=pane
+                            )
                             pane.connection_id = connection_id
+                            self._add_connection_to_active_group_if_missing(connection_id)
                             self._save_document()
             _dd_log.info(
                 "_on_screen_map_drop_connection: live mode refresh, calling save+refresh",
