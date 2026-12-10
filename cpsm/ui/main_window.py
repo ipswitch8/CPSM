@@ -5781,7 +5781,11 @@ class MainWindow(QMainWindow):
                 except Exception as exc:
                     QMessageBox.warning(self, "Drop failed", str(exc))
                     return
-            # Mutate document side as well (best-effort; layout may not be found in Live)
+            # Mutate document side as well, but only when the drop target can be
+            # matched confidently. In Live mode the canvas renders a synthesized
+            # layout whose ``__pane_N`` serials do NOT correspond to the group
+            # layout's panes, so the serial is resolved against what the canvas
+            # shows and then mapped to the document pane by connection_id.
             combo = self._combo_screens_group
             group_id = combo.currentData() if combo.count() > 0 else None
             if group_id:
@@ -5789,7 +5793,7 @@ class MainWindow(QMainWindow):
                 if grp and grp.default_layout_id:
                     layout = self._find_layout_by_id(grp.default_layout_id)
                     if layout:
-                        pane = self._find_pane_in_layout_by_serial(layout, target_pane_id)
+                        pane = self._match_live_drop_target_to_document_pane(layout, target_pane_id)
                         if pane is not None:
                             # Same invariants as Preview: one placement per
                             # layout, and the group must own what it shows.
@@ -5799,10 +5803,42 @@ class MainWindow(QMainWindow):
                             pane.connection_id = connection_id
                             self._add_connection_to_active_group_if_missing(connection_id)
                             self._save_document()
-            _dd_log.info(
-                "_on_screen_map_drop_connection: live mode refresh, calling save+refresh",
-            )
+                        else:
+                            _dd_log.info(
+                                "_on_screen_map_drop_connection: live target %s has no "
+                                "unambiguous document pane in layout %s; document untouched",
+                                target_pane_id,
+                                layout.id,
+                            )
+            # The Live canvas shows the synthesized session layout, which does
+            # not depend on the document, so no canvas re-render is needed.
+            _dd_log.info("_on_screen_map_drop_connection: live mode, refreshing members list")
             self._refresh_screens_members_list()
+
+    def _match_live_drop_target_to_document_pane(
+        self, layout: ScreenLayout, target_pane_id: str
+    ) -> Pane | None:
+        """Map a Live-canvas pane serial to the matching pane in *layout*.
+
+        The Live canvas renders a synthesized layout, so *target_pane_id* is
+        looked up in the canvas's own pane registry to learn which connection
+        that pane shows. The document pane is the one in *layout* holding the
+        same connection. Returns ``None`` (never a guess) when the target is
+        not on the canvas, is an empty slot, or the connection is not placed
+        exactly once in *layout*.
+        """
+        registry = getattr(self._screen_map_widget, "_pane_registry", [])
+        rec = next((r for r in registry if r.pane_id == target_pane_id), None)
+        if rec is None or not rec.connection_id:
+            return None
+        matches = [
+            p
+            for m in layout.monitors
+            for vp in m.viewports
+            for p in vp.panes
+            if p.connection_id == rec.connection_id
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     def _on_screen_map_drop_pane(
         self,

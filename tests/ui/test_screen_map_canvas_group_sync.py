@@ -16,6 +16,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -117,27 +118,82 @@ def test_canvas_keeps_active_group_layout_after_layout_editor_accept(
     assert "conn-a" in win._find_group_by_id("grp-two").members
 
 
+def _go_live(win: MainWindow, snapshot_conn_ids: list[str | None]) -> None:
+    """Switch to Live and render the canvas through the real live path.
+
+    The status poller reports *snapshot_conn_ids* in that order, so the canvas
+    serials (``__pane_N``) come from ``_synthesize_live_layout`` and not from
+    the group's document layout.
+    """
+    win._layout_controller = None  # document-side mutation only
+    win._services.status_poller.last_snapshot = [
+        SimpleNamespace(connection_id=c) for c in snapshot_conn_ids
+    ]
+    win._radio_screens_live.setChecked(True)  # fires _refresh_screens_live
+    assert win._screen_map_widget._layout_data.id == "live-layout"
+    assert [r.connection_id for r in win._screen_map_widget._pane_registry] == snapshot_conn_ids
+
+
+def _pane_id_for(win: MainWindow, connection_id: str | None) -> str:
+    return next(
+        r.pane_id for r in win._screen_map_widget._pane_registry if r.connection_id == connection_id
+    )
+
+
 def test_live_mode_drop_adds_member_and_does_not_duplicate(qtbot, monkeypatch, config_path) -> None:
-    """Live-mode drops wrote the pane but skipped the dedupe and the group
-    auto-join that Preview mode performs."""
+    """Live-mode drops must resolve the target through the layout the canvas
+    actually shows (synthesized, in poller order), not the group layout's
+    serials. Document order is a, b, c, d; the live canvas order is d, c, b, so
+    ``__pane_0`` is conn-d on the canvas but conn-a in the document."""
     win = _make_win(
         qtbot, monkeypatch, _doc(main_members=["conn-b", "conn-c", "conn-d"]), config_path
     )
-    win._layout_controller = None  # document-side mutation only
-    win._radio_screens_live.setChecked(True)
+    _go_live(win, ["conn-d", "conn-c", "conn-b"])
+    assert _pane_id_for(win, "conn-d") == "__pane_0"
 
-    # conn-a is not a member of grp-main; conn-d is already placed in vp-right.
+    # conn-a is not a member of grp-main. Drop it on the live pane showing conn-d.
     win._on_screen_map_drop_connection("conn-a", "__pane_0", "center", 0)
-    win._on_screen_map_drop_connection("conn-d", "__pane_1", "center", 0)
 
     layout = win._find_layout_by_id("lay-shared")
     ids = _leaf_ids(layout)
     _assert_no_duplicates(ids)
-    assert "conn-a" in ids
+    # conn-d's document pane was the one replaced; conn-a moved there.
+    assert "conn-d" not in ids
+    assert ids.count("conn-a") == 1
+    assert sorted(i for i in ids if i) == ["conn-a", "conn-b", "conn-c"]
+    vp_right = next(v for m in layout.monitors for v in m.viewports if v.id == "vp-right")
+    assert [p.connection_id for p in vp_right.panes] == ["conn-a"]
     assert "conn-a" in win._find_group_by_id("grp-main").members
     reloaded_doc = CpsmRepository().load(config_path)
     assert "conn-a" in next(g for g in reloaded_doc.groups if g.id == "grp-main").members
-    _assert_no_duplicates(_leaf_ids(_reloaded_layout(config_path)))
+    reloaded = _reloaded_layout(config_path)
+    _assert_no_duplicates(_leaf_ids(reloaded))
+    assert _leaf_ids(reloaded) == ids
+    _assert_tree_consistent(layout)
+    # The Live canvas is session-driven and keeps rendering the synthesized layout.
+    assert win._screen_map_widget._layout_data.id == "live-layout"
+
+
+@pytest.mark.parametrize("target", ["conn-x", None], ids=["session-not-in-layout", "empty-slot"])
+def test_live_mode_drop_without_document_match_leaves_layout_unchanged(
+    qtbot, monkeypatch, config_path, target
+) -> None:
+    """A live pane that maps to no document pane (an unknown session, or an empty
+    slot) must not edit the document layout, dedupe, or join the group."""
+    win = _make_win(
+        qtbot, monkeypatch, _doc(main_members=["conn-b", "conn-c", "conn-d"]), config_path
+    )
+    layout_before = win._find_layout_by_id("lay-shared").model_dump(mode="python")
+    members_before = _members(win)
+    saved_before = config_path.read_text(encoding="utf-8")
+    _go_live(win, [target, "conn-b"])
+
+    win._on_screen_map_drop_connection("conn-a", "__pane_0", "center", 0)
+
+    assert win._find_layout_by_id("lay-shared").model_dump(mode="python") == layout_before
+    assert _members(win) == members_before
+    assert "conn-a" not in _members(win)
+    assert config_path.read_text(encoding="utf-8") == saved_before
 
 
 # ---------------------------------------------------------------------------
