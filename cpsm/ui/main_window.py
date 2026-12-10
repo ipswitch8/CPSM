@@ -3731,8 +3731,31 @@ class MainWindow(QMainWindow):
         # Keep a folder that exists only because this connection sits in it.
         folder_ops.pin_folders(self._document, "connections")
         self._document.connections.remove(conn)
+        self._purge_connection_references([conn.id])
         self.load_document(self._document)
         self._save_document()
+
+    def _purge_connection_references(self, conn_ids: list[str]) -> None:
+        """Remove deleted connection ids from every group and screen layout.
+
+        Call after the connections themselves have left the document. The ids
+        are dropped from every group's ``members`` and every pane bound to
+        them is removed from every screen layout (split trees collapse;
+        emptied viewports are kept). No shared-layout guard: a deleted
+        connection cannot legitimately appear in any layout.
+        """
+        gone = set(conn_ids)
+        if not gone:
+            return
+        groups = self._document.groups
+        for idx, grp in enumerate(groups):
+            if gone.intersection(grp.members):
+                groups[idx] = grp.model_copy(
+                    update={"members": [m for m in grp.members if m not in gone]}
+                )
+        for layout in self._document.screen_layouts:
+            for cid in gone:
+                self._remove_existing_pane_with_connection_id(layout, cid)
 
     def _delete_group(self, grp: Any) -> None:
         """Confirm then remove *grp* from the document."""
