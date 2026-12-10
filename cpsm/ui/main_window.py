@@ -2687,7 +2687,11 @@ class MainWindow(QMainWindow):
                 )
                 if idx is None:
                     return
+                old_members = list(self._document.groups[idx].members)
                 self._document.groups[idx] = new_grp
+                self._strip_removed_members_from_group_layout(
+                    new_grp, [m for m in old_members if m not in set(new_grp.members)]
+                )
             self.load_document(self._document)
             self._save_document()
 
@@ -4127,6 +4131,31 @@ class MainWindow(QMainWindow):
             3000,
         )
 
+    def _strip_removed_members_from_group_layout(
+        self, group: Group, removed_ids: list[str]
+    ) -> None:
+        """Drop panes for *removed_ids* from *group*'s default layout.
+
+        Call after the group's membership has already been updated in the
+        document. A pane is left alone when another group that shares the
+        same layout id still has that connection as a member. Viewports
+        left empty are kept so the user's geometry survives.
+        """
+        if not removed_ids or not group.default_layout_id:
+            return
+        layout = self._find_layout_by_id(group.default_layout_id)
+        if layout is None:
+            return
+        for cid in removed_ids:
+            still_used = any(
+                g.id != group.id
+                and g.default_layout_id == group.default_layout_id
+                and cid in g.members
+                for g in self._document.groups
+            )
+            if not still_used:
+                self._remove_existing_pane_with_connection_id(layout, cid)
+
     def _remove_connections_from_group(
         self,
         conn_ids: list[str],
@@ -4146,7 +4175,11 @@ class MainWindow(QMainWindow):
         members = [m for m in grp.members if m not in set(conn_ids)]
         if len(members) == len(grp.members):
             return
-        self._document.groups[idx] = grp.model_copy(update={"members": members})
+        new_grp = grp.model_copy(update={"members": members})
+        self._document.groups[idx] = new_grp
+        self._strip_removed_members_from_group_layout(
+            new_grp, [m for m in grp.members if m not in set(members)]
+        )
         self._save_document()
         self.load_document(self._document)
         self.statusBar().showMessage(
