@@ -7,8 +7,8 @@ Spec section: §6.7
 Modal dialog shown when a connection is dropped onto the centre zone of an
 already-occupied pane.  Offers four choices:
     replace      — respawn_pane with the dragged connection's launcher
-    split-right  — split_pane horizontal then send_keys
-    split-below  — split_pane vertical then send_keys
+    split-right  — split_pane horizontal then respawn_pane
+    split-below  — split_pane vertical then respawn_pane
     cancel       — abort the drop
 
 Returns the choice as a Literal string via ``exec()`` (caller reads

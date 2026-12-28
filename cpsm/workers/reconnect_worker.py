@@ -103,6 +103,10 @@ class ReconnectWorker(QThread):
     *backoff_ms* (repeating the last value once the list is exhausted and
     *max_attempts* is 0 for unlimited retries).
 
+    *launcher_command* is handed to ``respawn_pane`` as-is, so it must be the
+    result of :func:`cpsm.services.pane_command.build_pane_command`, never
+    rendered script text.
+
     Signals:
         progress:  ``(pane_id, attempt_number, max_attempts)`` — emitted before
                    each attempt.  ``max_attempts == 0`` means unlimited.

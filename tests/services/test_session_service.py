@@ -47,6 +47,7 @@ from cpsm.services.session_service import (
     _check_local_profile_guard,
 )
 from cpsm.services.template_service import TemplateService
+from tests.pane_command_utils import split_pane_command
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -240,7 +241,10 @@ class TestLaunchSingleRemote:
         svc.launch(doc_remote, "web01")
         backend.respawn_pane.assert_called_once()
         _pane_target, cmd = backend.respawn_pane.call_args.args
-        assert "bash" in cmd
+        verb, path = split_pane_command(cmd)
+        assert verb == "bash"
+        assert Path(path).parent == tmp_path
+        assert Path(path).name.startswith("cpsm-launcher-web01-")
 
 
 class TestLaunchSingleLocal:
@@ -754,8 +758,9 @@ class TestLauncherTmpfile:
         svc.launch(doc_remote, "web01")
         call_args = backend.respawn_pane.call_args
         cmd = call_args.args[1]
-        # Extract path from "bash /path/to/file.sh"
-        tmpfile_path = cmd.split("bash ", 1)[1]
+        # The command is "bash <quoted tmpfile>"
+        verb, tmpfile_path = split_pane_command(cmd)
+        assert verb == "bash"
         mode = os.stat(tmpfile_path).st_mode & 0o777
         assert mode == 0o700, f"Expected 0700, got {oct(mode)}"
 

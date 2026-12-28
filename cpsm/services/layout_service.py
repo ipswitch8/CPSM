@@ -137,8 +137,8 @@ class LayoutService:
         pane_target:
             tmux pane target (e.g. ``"session:0.2"``).
         placeholder_command:
-            Full command string for the placeholder script
-            (e.g. ``"bash /tmp/cpsm-placeholder.sh"``).
+            Pane command for the placeholder script, as returned by
+            ``cpsm.services.pane_command.build_pane_command``.
         """
         preserve = doc.settings.layout_preserve_on_remove
 

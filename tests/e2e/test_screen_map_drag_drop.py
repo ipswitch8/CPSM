@@ -27,7 +27,10 @@ This E2E file asserts the integration path: controller wired to real services.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from unittest.mock import MagicMock
+
+import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -43,6 +46,16 @@ from cpsm.data.schema import (
     Viewport,
 )
 from cpsm.services.layout_service import LayoutService
+from tests.pane_command_utils import split_pane_command
+
+
+@pytest.fixture(autouse=True)
+def _launcher_tmpfiles_in_tmp_path(tmp_path, monkeypatch):
+    """Keep launcher tmpfiles written by LayoutController inside tmp_path."""
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
 
 # ---------------------------------------------------------------------------
 # Helpers (mirrors tests/ui/test_screen_map_gestures.py pattern)
@@ -211,7 +224,9 @@ class TestDropRendersPinnedLauncher:
     def test_dropped_launcher_pins_the_identity(self, tmp_path):
         """And the launcher it produced must actually carry the pin."""
         backend, doc = self._drop(tmp_path)
-        launcher = backend.respawn_pane.call_args[0][1]
+        verb, path = split_pane_command(backend.respawn_pane.call_args[0][1])
+        assert verb == "bash"
+        launcher = Path(path).read_text(encoding="utf-8")
         assert "IdentitiesOnly=yes" in launcher, launcher[:400]
         assert doc.ssh_keys[0].private_path in launcher, launcher[:400]
 
@@ -550,7 +565,7 @@ class TestDropOnEmptySlot:
     """Acceptance §10.17: Drop on empty-slot uses respawn-pane, layout byte-stable."""
 
     def test_empty_slot_respawn_uses_placeholder_text_stable(self):
-        """Acceptance §10.17: respawn_pane command is byte-stable (same placeholder script)."""
+        """Acceptance §10.17: the launched script is byte-stable across identical drops."""
         vp = _make_viewport(vp_id="vp-01", panes=[_make_pane(None)])
         layout = _make_layout(viewports=[vp])
         ctrl, backend = _make_controller(layout=layout)
@@ -573,8 +588,15 @@ class TestDropOnEmptySlot:
         assert backend.respawn_pane.call_count == 1
         second_cmd = backend.respawn_pane.call_args[0]
 
-        # Commands must be identical (layout string byte-stable)
-        assert first_cmd == second_cmd
+        # Same pane, and the launched script is byte-identical.  Each launch
+        # writes its own tmpfile, so compare contents rather than paths.
+        assert first_cmd[0] == second_cmd[0]
+        scripts = []
+        for _target, command in (first_cmd, second_cmd):
+            verb, path = split_pane_command(command)
+            assert verb == "bash"
+            scripts.append(Path(path).read_bytes())
+        assert scripts[0] == scripts[1] == b"bash /tmp/launcher.sh"
 
 
 # ---------------------------------------------------------------------------

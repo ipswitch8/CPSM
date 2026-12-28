@@ -28,6 +28,7 @@ from cpsm.data.schema import CpsmDocument, ScreenLayout, Viewport
 from cpsm.platform.base import MultiplexerBackend
 from cpsm.services.config_service import ConfigService
 from cpsm.services.layout_service import LayoutService
+from cpsm.services.pane_command import build_pane_command
 from cpsm.services.session_service import SessionService
 from cpsm.services.template_service import TemplateService
 
@@ -215,9 +216,15 @@ class LayoutController(QObject):
         is_empty = self._pane_is_empty(target_pane_id, vp)
         window_target = vp.tmux_window_name or vp.id
 
+        def pane_command() -> str:
+            # Built only once a launch is certain, so a cancelled drop leaves
+            # no tmpfile, and before any split, so a write failure leaves no
+            # empty pane behind.
+            return build_pane_command(launcher, connection_id)
+
         if is_empty:
             # Drop on empty slot → respawn without dialog
-            self._backend.respawn_pane(target_pane_id, launcher, kill_existing=True)
+            self._backend.respawn_pane(target_pane_id, pane_command(), kill_existing=True)
             self._apply_and_lock(vp, window_target, "respawn")
 
         elif effective_zone == "center":
@@ -226,22 +233,25 @@ class LayoutController(QObject):
             if choice == "cancel":
                 return
             if choice == "replace":
-                self._backend.respawn_pane(target_pane_id, launcher, kill_existing=True)
+                self._backend.respawn_pane(target_pane_id, pane_command(), kill_existing=True)
                 self._apply_and_lock(vp, window_target, "respawn")
             elif choice == "split-right":
+                command = pane_command()
                 new_pane = self._backend.split_pane(target_pane_id, "h", before=False)
-                self._backend.send_keys(new_pane.id, launcher)
+                self._backend.respawn_pane(new_pane.id, command, kill_existing=True)
                 self._apply_and_lock(vp, window_target, "split")
             elif choice == "split-below":
+                command = pane_command()
                 new_pane = self._backend.split_pane(target_pane_id, "v", before=False)
-                self._backend.send_keys(new_pane.id, launcher)
+                self._backend.respawn_pane(new_pane.id, command, kill_existing=True)
                 self._apply_and_lock(vp, window_target, "split")
 
         else:
             # Drop on an edge → split
             direction, before = _ZONE_TO_SPLIT.get(effective_zone, ("h", False))
+            command = pane_command()
             new_pane = self._backend.split_pane(target_pane_id, direction, before=before)
-            self._backend.send_keys(new_pane.id, launcher)
+            self._backend.respawn_pane(new_pane.id, command, kill_existing=True)
             self._apply_and_lock(vp, window_target, "split")
 
     @Slot(str, str, str, int)
@@ -316,8 +326,9 @@ class LayoutController(QObject):
                 # Same-window edge → swap then respawn source as placeholder
                 self._backend.swap_panes(src_pane_id, dst_pane_id)
                 try:
-                    placeholder = self._templates.render_placeholder()
-                    self._backend.respawn_pane(src_pane_id, placeholder, kill_existing=True)
+                    self._backend.respawn_pane(
+                        src_pane_id, self._placeholder_command(src_vp), kill_existing=True
+                    )
                 except Exception as exc:
                     logger.warning("on_drop_pane: placeholder respawn failed: %s", exc)
                 self._apply_and_lock(dst_vp, window_target, "swap")
@@ -359,11 +370,13 @@ class LayoutController(QObject):
         pane_index = self._find_pane_index(pane_id, vp)
         window_target = vp.tmux_window_name or vp.id
 
-        try:
-            placeholder = self._templates.render_placeholder()
-        except Exception as exc:
-            logger.error("on_remove_pane: could not render placeholder: %s", exc)
-            placeholder = "bash"
+        # Only the preserve-geometry path respawns, so only it needs a script.
+        placeholder = "bash"
+        if doc.settings.layout_preserve_on_remove:
+            try:
+                placeholder = self._placeholder_command(vp)
+            except Exception as exc:
+                logger.error("on_remove_pane: could not render placeholder: %s", exc)
 
         layout = self._screen_layout
         new_layout = self._layout.remove_pane(
@@ -441,6 +454,10 @@ class LayoutController(QObject):
             logger.warning("%s: no active screen_layout set on LayoutController", slot_name)
             return False
         return True
+
+    def _placeholder_command(self, vp: Viewport) -> str:
+        """Return the pane command for an empty-slot placeholder in *vp*."""
+        return build_pane_command(self._templates.render_placeholder(), f"placeholder-{vp.id}")
 
     def _find_viewport_for_pane(self, pane_id: str) -> Viewport | None:
         """Return the Viewport that contains *pane_id*, or None."""

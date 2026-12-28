@@ -308,7 +308,7 @@ Built-in templates in `cpsm/resources/launcher_templates/`. User-editable via dl
 
 | Op | tmux command | Layout effect | Default trigger |
 |---|---|---|---|
-| Empty Pane | `respawn-pane -k -t <target> "bash <_placeholder.sh>"` | None — geometry preserved | "Remove from Layout"; drag-out; connection deleted |
+| Empty Pane | `respawn-pane -k -t <target> "bash <quoted tmpfile>"` (tmpfile holds `_placeholder.sh`) | None — geometry preserved | "Remove from Layout"; drag-out; connection deleted |
 | Kill Pane | `kill-pane -t <target>` | tmux redistributes per current layout | Right-click → Kill Pane; Shift+drag-out |
 
 `_placeholder.sh`:
@@ -323,7 +323,7 @@ exec sleep infinity
 
 ### 5.4–5.6 Launch Flows
 
-Single: `SessionService.launch(id)` → resolve session name → ensure session exists with `remain-on-exit on` → render launcher → `respawn-pane -k` or `split-window` → spawn terminal at viewport geometry → status poller picks up.
+Single: `SessionService.launch(id)` → resolve session name → ensure session exists with `remain-on-exit on` → render launcher to a tmpfile → `respawn-pane -k` with `bash <quoted tmpfile>` on the session's first pane → spawn terminal at viewport geometry → status poller picks up.
 
 Group: resolve `default_layout_id` → for each viewport, launch terminal at `geometry_pct` translated to absolute pixels → attach to `cpsm-<connection_id>` session(s) → null-id panes spawn as `_placeholder.sh` → apply layout (custom_layout_string or preset) → sequential honors launch_delay_ms; parallel via worker pool.
 
@@ -335,7 +335,7 @@ Detection: status poller watches `#{pane_dead}`. `remain-on-exit on` keeps dead 
 
 State: Connected (green) / Connecting (yellow) / Stale (orange) / Error (red) / Disconnected clean (gray) / Empty slot (dashed) / Host unreachable.
 
-Profile semantics: claude-* have in-pane `[r/s/q]` loop, ssh-shell/local-shell don't. GUI Reconnect always = `respawn-pane -k -t <target> "bash <launcher>"`.
+Profile semantics: claude-* have in-pane `[r/s/q]` loop, ssh-shell/local-shell don't. GUI Reconnect always = `respawn-pane -k -t <target> "bash <quoted tmpfile>"`.
 
 Auto-reconnect: walks `reconnect_backoff_ms`; gates on non-zero exit by default; `auto_reconnect_on_clean_exit: true` overrides.
 
@@ -385,14 +385,14 @@ Modifiers: Shift = force horizontal, Ctrl = force vertical, Alt = disable snap. 
 | Gesture | Operation |
 |---|---|
 | Drag viewport (move/resize) | Update geometry_pct; in Live, TerminalLauncher.move(handle, x, y, w, h) if supported |
-| Drop connection on empty-slot | `respawn-pane -k -t <target> "bash <launcher>"` (geometry exact) |
-| Drop connection on occupied edge | `split-window -h\|-v [-b] -t <target> -P -F "#{pane_id}"` + send-keys + capture/lock layout |
+| Drop connection on empty-slot | `respawn-pane -k -t <target> "bash <quoted tmpfile>"` (geometry exact) |
+| Drop connection on occupied edge | `split-window -h\|-v [-b] -t <target> -P -F "#{pane_id}"` + `respawn-pane -k -t <new pane> "bash <quoted tmpfile>"` + capture/lock layout |
 | Drop connection on occupied center | dlg_drop_disambiguation; on split, capture/lock layout |
 | Drag pane to pane (same window, center) | `swap-pane -s <src> -t <dst>` |
 | Drag pane to pane (same window, edge) | swap-pane then respawn source as placeholder (per layout_preserve_on_remove) |
 | Drag pane across viewports/monitors | break-pane source (→ placeholder), move-pane to dst, split per drop zone |
 | Drag pane out to empty space | `break-pane -s <src> -d` (new window, same session); source → placeholder |
-| Right-click → Remove from Layout | `respawn-pane -k -t <target> "bash <_placeholder.sh>"` |
+| Right-click → Remove from Layout | `respawn-pane -k -t <target> "bash <quoted tmpfile>"` (tmpfile holds `_placeholder.sh`) |
 | Right-click → Kill Pane | `kill-pane -t <target>` (warn) |
 | Shift+drag-out | Force Kill Pane on source |
 | Pane resize handle | `resize-pane -t <target> -x <w> -y <h>`; capture/lock layout |
@@ -431,7 +431,7 @@ All queries use `-F` pipe-delimited format strings. ProcessRunner.run([...], tim
 
 ### 7.6 Launcher Script Lifecycle
 
-Render template → write `/tmp/cpsm-launcher-<id>-<pid>.sh` (0700 perms Linux) or `%TEMP%\...\.sh` Windows → `respawn-pane -k -t <target> "bash <path>"` → script handles its lifecycle. Cleanup on exit; stale > 24h pruned at startup.
+Render template → write `cpsm-launcher-<id>-<random>.sh` in the system temp directory (0700 perms Linux; `%TEMP%` on Windows) → `respawn-pane -k -t <target> "bash <path>"`, with `<path>` shell-quoted except on Windows; script text is never passed to tmux or typed with `send-keys` → script handles its lifecycle. Launcher files are not removed after launch (known gap; they are owner-only).
 
 Internal templates: claude-remote.sh, claude-local.sh, ssh-shell.sh, local-shell.sh (user-editable), _placeholder.sh (read-only display).
 

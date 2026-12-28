@@ -1,0 +1,214 @@
+# Session scope isolation — how CPSM must launch sessions
+
+Status: design requirement (2026-12-28). Applies to the Linux backends (tmux and the
+external-terminal launchers in `cpsm/platform/terminal_launcher.py`).
+
+## Why this exists — the 2026-12-28 incident
+
+At 03:59:20 every overnight Claude Code session on the workstation died at once, both
+the desktop user (uid 1000) and a second local user (uid 1001). There was no reboot. From the journal:
+
+```
+systemd-oomd: Killed /user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-cpsm-5807.scope
+  due to memory used (15.8G) / total (16.6G) and swap used (14.5G) / total (14.6G) being more than 95.00%
+app-gnome-cpsm-5807.scope: Consumed 3w 3d 17h CPU time, 7.6G memory peak, 9G memory swap peak.
+su[21933]: pam_unix(su-l:session): session closed for user <second-user>
+```
+
+The trigger was a single test process. A mutation run inside one session disabled an
+expansion-budget guard and then fed the code a 2^60 doubling chain, which used about 9 GB
+of swap in 52 seconds. The trigger is not what this document is about. The design problem
+is that **one runaway child took down every session**, for two reasons:
+
+1. **Everything shared one cgroup.** The CPSM GUI's own scope (`app-gnome-cpsm-<pid>.scope`)
+   held the session workloads. Its 24 CPU-days of accounting is far more than a GUI uses.
+   systemd-oomd kills a *whole cgroup*: it picks the cgroup using the most swap and kills
+   every process in it. With one shared cgroup, "the cgroup that used the most swap" means
+   "all sessions".
+2. **The pty holders lived in that cgroup as well.** If a session's own processes sit in
+   another cgroup, they still die when the process holding their terminal (the tmux server,
+   or the terminal emulator) is killed, because SIGHUP follows. The second user's session ran in
+   its own logind scope (`user-1001.slice/session-c2.scope`) and still died, because its
+   `su -l` and its pty were owned by processes in CPSM's scope.
+
+## Facts about the platform (verified on this machine, tmux 3.4)
+
+| Behaviour | Verified by |
+|---|---|
+| A tmux **server** stays in the cgroup of whatever process started it. | Server started from `cgprobe-parent.scope` stayed in `cgprobe-parent.scope` |
+| tmux moves each **pane** into its own `tmux-spawn-<uuid>.scope`, including `new-session`, `split-window` and `respawn-pane -k` panes. | All three probe panes landed in their own `tmux-spawn-*.scope` |
+| That move is made by tmux over the user bus, and tmux reports nothing about it to its client. Whether it succeeded can only be seen in `/proc/<pane_pid>/cgroup`. Unsetting `DBUS_SESSION_BUS_ADDRESS` did **not** stop the move (sd-bus falls back to `$XDG_RUNTIME_DIR/bus`). Which failure kept the 2026-12-28 workloads in CPSM's scope could not be reconstructed after the fact, so treat the move as best-effort. | Probes above; the oomd accounting of the incident |
+| An external terminal started with `Popen` (wezterm, alacritty, kitty, konsole, xterm) inherits **CPSM's scope**, along with everything that runs inside it. | Normal cgroup inheritance on `fork` |
+| `gnome-terminal` is the exception: the window is created by `gnome-terminal-server` over D-Bus, and each tab gets its own `vte-spawn-*.scope`. | This root session runs in `app-org.gnome.Terminal.slice/vte-spawn-*.scope` |
+| `su -l` / `sudo -i` to another user creates a logind session scope under **that user's** slice, but the pty stays with the launcher. | `session-c2.scope` under `user-1001.slice` died when its `su` parent died |
+| systemd cannot track a scope it has no inotify watch for. The scope then stays "active running" after it is empty. | 10 empty `tmux-spawn-*` scopes left over; journal "Failed to add … inotify watch … No space left on device". The per-user limit has since been raised to 524288 (`/etc/sysctl.d/99-inotify.conf`). |
+
+## Requirements
+
+### R1. The tmux server must not live in the GUI's scope
+
+Start the server as its own transient **service**, not as a child of the GUI:
+
+```bash
+systemd-run --user --unit=cpsm-tmux-<socket-name> --slice=cpsm.slice \
+    --property=KillMode=process --property=OOMPolicy=continue \
+    --collect --quiet \
+    tmux -S "$SOCKET" new-session -d -s cpsm-bootstrap 'sleep infinity'
+```
+
+- **Does the server just become the new single target?** No, as long as R2 holds. cgroup v2
+  charges memory and swap to the cgroup a process is *in*, not to its parent process. Measured
+  2026-12-28: a pane holding 400 MB was charged 401 MB in its `tmux-spawn-*.scope`, while the
+  server's cgroup read 5 MB. systemd-oomd ranks **leaf** cgroups. The incident's candidate
+  list was individual scopes and services, never `app.slice`. So oomd picks the runaway
+  session's scope, and the server, with almost no memory charged, is never the biggest.
+- **The one way it *would* become the target:** a pane that was never moved out of the
+  server's cgroup (tmux's move failed, or a launch bypassed R2). That pane's memory is then
+  charged to the server unit, and an oomd kill there SIGHUPs every session: the incident
+  again, one level down. The defences are structural, because
+  `ManagedOOMPreference=avoid|omit` **is ignored for swap-based kills of user-owned
+  cgroups** (systemd.resource-control(5)), so the server cannot simply be marked "avoid":
+  1. R2 wrapping plus the R6 placement check, so no workload runs in the server's cgroup.
+  2. Hard-cap the server unit: add `--property=MemoryMax=512M --property=MemorySwapMax=0` to
+     the command above. A misplaced runaway then hits the *kernel* limit inside the server
+     cgroup, and the kernel kills the largest process there (the runaway, not the ~5 MB
+     server) long before global swap reaches oomd's 90–95% threshold.
+  3. Have CPSM's health check alert when the server unit's `memory.current` exceeds about
+     64 MB. That is the signal that something is running where it shouldn't.
+- If the server is already running, connect to it. Never start a second one from the GUI
+  process.
+- `KillMode=process` plus the panes' own scopes means stopping the service unit kills only
+  the server. The pane scopes are cleaned up by systemd once they are empty.
+- With this in place, closing, crashing or OOM-killing the GUI no longer touches any
+  session. Restarting CPSM reattaches to the live server. This is also the behaviour users
+  expect from a session manager.
+
+### R2. Every session gets its own scope, explicitly — not by tmux's best effort
+
+Wrap the launcher command of **every** session (claude-local, claude-remote, local-shell,
+ssh-shell) in a named transient scope inside `cpsm.slice`:
+
+```bash
+systemd-run --user --scope --quiet --collect \
+    --unit="cpsm-session-${CONNECTION_ID}-$(date +%s)" \
+    --slice=cpsm.slice \
+    --property=MemoryMax=6G --property=MemorySwapMax=2G \
+    --property=OOMPolicy=continue \
+    --description="CPSM session ${CONNECTION_ID}: ${PROJECT_FOLDER}" \
+    -- bash "$RENDERED_LAUNCHER"
+```
+
+Put this in the pane command that CPSM hands to `new-session` / `split-window` /
+`respawn-pane`, and in the argv given to each external terminal launcher. It does two jobs:
+
+- It no longer matters whether tmux's own move succeeded. The scope is created by CPSM,
+  and if `systemd-run` fails, CPSM sees the failure (see R6).
+- External terminals get the same isolation as tmux panes. The terminal window stays in
+  CPSM's scope, but the session runs in its own.
+
+Use a stable, readable unit name: `cpsm-session-<connection-id>-<epoch>`. That makes
+`systemctl --user status 'cpsm-session-*'` the operator's view, and lets CPSM query, stop
+and account sessions by unit instead of by PID.
+
+### R3. Cap each session, and the whole set, below physical memory
+
+- **Per session** (`MemoryMax` / `MemorySwapMax` on the session scope): a runaway hits the
+  *kernel* memory limit of its own cgroup first. The kernel then OOM-kills inside that
+  cgroup only, typically the runaway process itself. That happens long before global swap
+  reaches 95% and system-wide oomd steps in.
+- **`OOMPolicy=continue`** on the session scope: after the kernel kills the runaway test,
+  the scope (and the Claude process in it) keeps running. Under the default (`stop`)
+  systemd would tear the whole session down because one tool subprocess was too big.
+- **Aggregate** (`cpsm.slice`): install once as `~/.config/systemd/user/cpsm.slice`:
+
+  ```ini
+  [Slice]
+  MemoryMax=10G
+  MemorySwapMax=6G
+  ManagedOOMSwap=kill
+  ManagedOOMMemoryPressure=kill
+  ManagedOOMMemoryPressureLimit=80%
+  ```
+
+  With per-session leaf scopes, oomd's "kill the cgroup with the most swap" picks the one
+  bad session, not all of them.
+- Expose the per-session values in CPSM settings (defaults: 6G memory, 2G swap). Pick
+  defaults from the machine's RAM instead of hardcoding them: about 40% of RAM per session,
+  and about 65% of RAM for the slice.
+- **Never set `MemoryHigh` without `MemoryMax`.** A `MemoryHigh`-only cap throttles the
+  session indefinitely (`mem_cgroup_handle_over_high`) instead of failing it. That was seen
+  on this machine with `user-1001.slice` on 2026-12-02.
+
+### R4. Sessions run as another user go through that user's manager
+
+The `sudo_user` path in `claude-local.sh` (`sudo -u <user> -i …`), and the observed
+`su -l <second-user>`, put the target user's processes in their own logind scope. The pty and the
+`su`/`sudo` parent still belong to the launching user's tmux server, though, and the target
+user's own slice caps are bypassed. Required order of preference:
+
+1. **The target user's own user manager.** This needs `loginctl enable-linger <user>` once:
+   ```bash
+   sudo -u "$SUDO_USER" XDG_RUNTIME_DIR="/run/user/$(id -u "$SUDO_USER")" \
+       systemd-run --user --scope --slice=cpsm.slice --unit="cpsm-session-…" \
+       --property=MemoryMax=… --property=OOMPolicy=continue -- bash -ic 'cd "$1" && claude $2' -- …
+   ```
+   The session is then accounted to, capped by and OOM-handled within the *target* user's
+   slice (for example `user-1001.slice`, which already has `MemoryMax=8G`).
+2. If linger is not enabled, fall back to today's `sudo -i` path, but still wrap it in an
+   R2 scope on the launching side. Show a warning in the UI that the session is charged to
+   the launching user.
+
+Either way, R1 still applies: the pty holder (the tmux server) must not be in the GUI's
+scope.
+
+### R5. Remote sessions
+
+`claude-remote.sh` runs Claude on another host. Locally only `ssh` runs, so R2 still applies
+locally (an `ssh` client is cheap, but a stuck one should not share fate with the GUI).
+Isolation on the remote host is that host's concern. If CPSM's remote helper controls the
+command, it should wrap `claude $2` in `systemd-run --user --scope` there as well whenever
+`systemd-run` exists on the target.
+
+### R6. Fail loudly, never silently fall back to a shared cgroup
+
+- Probe at startup: `systemd-run --user --scope --quiet true`. If it fails (no user manager,
+  no D-Bus, a non-systemd distro), show a persistent banner: *"Sessions are not isolated: one
+  runaway session can take down all of them."* Then launch without wrapping. Do not hide
+  this.
+- After launching, verify placement: read `/proc/<pane_pid>/cgroup` and confirm it ends in
+  `cpsm-session-*.scope`. A session whose pane landed anywhere else, and especially in
+  `app-*-cpsm-*.scope`, is flagged in the UI the same way a dropped connection is.
+- When a session scope ends with result `oom-kill`, which appears in
+  `systemctl --user show -p Result <unit>` and the journal, show that on the session tile.
+  That makes "killed for memory" distinguishable from "exited" and "connection dropped".
+
+### R7. Leave no stale scopes
+
+Use `--collect` on every transient unit, so units that ended in failure or OOM are garbage
+collected instead of piling up. Empty `tmux-spawn-*` scopes that still show "active" are a
+sign of inotify exhaustion (see the table above). CPSM's diagnostics view can report
+`fs.inotify.max_user_watches` against current usage.
+
+## Verification checklist (manual or automated)
+
+1. Launch three sessions. Then `systemd-cgls --user-unit cpsm.slice` shows three
+   `cpsm-session-*.scope` units and one `cpsm-tmux-*.service`, and **no** session process
+   under `app-*-cpsm-*.scope`.
+2. In one session run a capped memory hog, e.g.
+   `python3 -c "b=[]; [b.append(bytearray(1<<26)) for _ in range(10**6)]"`.
+   Expected: only that Python process is killed. The Claude process in the same scope and
+   the other two sessions keep running, and the tile shows the OOM.
+3. `kill -9` the CPSM GUI. Expected: all sessions keep running, and restarting CPSM
+   reattaches to them.
+4. Launch a `sudo_user` session with the target user lingered. Expected: its scope is under
+   `user-<target-uid>.slice/user@<target-uid>.service/cpsm.slice`.
+5. Disable the user bus for a test run, or run under a non-systemd init. Expected: the R6
+   banner appears, and sessions still launch.
+
+## Out of scope
+
+- Limits *inside* a Claude session. For example, the harness that ran the mutation should
+  have capped its own subprocess. CPSM's job is to make sure that when such a cap is
+  missing, the damage stops at the session boundary.
+- Windows (`psmux`) and `itmux` backends. Job Objects would be the equivalent there; they
+  need a separate design.

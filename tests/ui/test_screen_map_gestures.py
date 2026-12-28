@@ -6,11 +6,11 @@ Spec section: §6.7, §6.8
 
 Tests cover every row in the §6.7 drop-gesture table:
   1. Drop connection on empty-slot placeholder pane → respawn_pane
-  2. Drop connection on occupied pane edge → split_pane + send_keys
+  2. Drop connection on occupied pane edge → split_pane + respawn_pane
   3. Drop connection on occupied pane center → DropDisambiguationDialog
        a. Replace → respawn_pane
-       b. Split right → split_pane(h, before=False) + send_keys
-       c. Split below → split_pane(v, before=False) + send_keys
+       b. Split right → split_pane(h, before=False) + respawn_pane
+       c. Split below → split_pane(v, before=False) + respawn_pane
        d. Cancel → no-op
   4. Same-window pane-to-pane center → swap_panes
   5. Same-window pane-to-pane edge → swap_panes + placeholder respawn
@@ -27,6 +27,7 @@ Tests cover every row in the §6.7 drop-gesture table:
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from unittest.mock import MagicMock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -44,6 +45,16 @@ from cpsm.data.schema import (
     Settings,
     Viewport,
 )
+from tests.pane_command_utils import split_pane_command
+
+
+@pytest.fixture(autouse=True)
+def _launcher_tmpfiles_in_tmp_path(tmp_path, monkeypatch):
+    """Keep launcher tmpfiles written by LayoutController inside tmp_path."""
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
 
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
@@ -136,6 +147,18 @@ def _make_controller(
     return ctrl, backend
 
 
+def _assert_launched_in_new_pane(backend: MagicMock) -> None:
+    """The new pane is respawned with a tmpfile holding the rendered launcher."""
+    backend.send_keys.assert_not_called()
+    backend.respawn_pane.assert_called_once()
+    target, command = backend.respawn_pane.call_args.args
+    assert backend.respawn_pane.call_args.kwargs == {"kill_existing": True}
+    assert target == "%99"
+    verb, path = split_pane_command(command)
+    assert verb == "bash"
+    assert Path(path).read_text(encoding="utf-8") == "bash /tmp/launcher.sh"
+
+
 # ============================================================================
 # 1. Drop connection on empty-slot pane → respawn_pane (no dialog)
 # ============================================================================
@@ -181,7 +204,7 @@ class TestDropConnectionOnEmptySlot:
 
 
 # ============================================================================
-# 2. Drop connection on occupied pane edge → split_pane + send_keys
+# 2. Drop connection on occupied pane edge → split_pane + respawn_pane
 # ============================================================================
 
 
@@ -214,7 +237,7 @@ class TestDropConnectionOnEdge:
         backend.split_pane.assert_called_once_with(
             "conn-occ", expected_direction, before=expected_before
         )
-        backend.send_keys.assert_called_once()
+        _assert_launched_in_new_pane(backend)
 
     def test_apply_change_called_after_edge_split(self) -> None:
         vp = _make_viewport(panes=[Pane(connection_id="conn-occ")])
@@ -264,7 +287,7 @@ class TestDropConnectionOnCenterOccupied:
         backend.split_pane.assert_called_once()
         call_args = backend.split_pane.call_args
         assert call_args[0][1] == "h"
-        backend.send_keys.assert_called_once()
+        _assert_launched_in_new_pane(backend)
 
     def test_split_below_calls_split_v(self) -> None:
         ctrl, backend = self._setup()
@@ -273,13 +296,14 @@ class TestDropConnectionOnCenterOccupied:
         backend.split_pane.assert_called_once()
         call_args = backend.split_pane.call_args
         assert call_args[0][1] == "v"
-        backend.send_keys.assert_called_once()
+        _assert_launched_in_new_pane(backend)
 
     def test_cancel_does_nothing(self) -> None:
         ctrl, backend = self._setup()
         ctrl._ask_disambiguation = lambda c, p: "cancel"  # type: ignore[method-assign]
         ctrl.on_drop_connection("conn-new", "conn-occ", "center", 0)
         backend.respawn_pane.assert_not_called()
+        backend.send_keys.assert_not_called()
         backend.split_pane.assert_not_called()
         ctrl._layout.apply_change.assert_not_called()
 

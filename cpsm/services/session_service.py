@@ -22,11 +22,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import logging
-import os
 import re
-import stat
-import sys
-import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +35,7 @@ from cpsm.data.schema import (
 from cpsm.platform.base import MultiplexerBackend
 from cpsm.services.config_service import ConfigService
 from cpsm.services.layout_service import LayoutService
+from cpsm.services.pane_command import build_pane_command, write_launcher_tmpfile
 from cpsm.services.template_service import TemplateService
 
 __all__ = [
@@ -253,7 +250,7 @@ class SessionService:
                 _check_local_profile_guard(rendered, profile, connection_id)
 
             # Write launcher tmpfile
-            tmpfile = self._write_launcher_tmpfile(rendered, connection_id)
+            pane_command = self._pane_command(rendered, connection_id)
 
             # Ensure session exists
             if existing_pane is None:
@@ -263,7 +260,7 @@ class SessionService:
                 pane_target = existing_pane
 
             # Respawn pane with the launcher script
-            self._backend.respawn_pane(pane_target, f"bash {tmpfile}")
+            self._backend.respawn_pane(pane_target, pane_command)
             # Tag pane for cross-session move identification (Round-late).
             import contextlib as _ctx
 
@@ -436,7 +433,7 @@ class SessionService:
         for _vp_id in layout_null_panes:
             try:
                 placeholder = self._templates.render_placeholder()
-                ph_tmp = self._write_launcher_tmpfile(placeholder, f"placeholder-{_vp_id}")
+                ph_tmp = write_launcher_tmpfile(placeholder, f"placeholder-{_vp_id}", self._tmp_dir)
                 # We don't have an exact pane target here — callers (Phase 16) wire this up
                 # per-viewport; record a warning so the caller is aware.
                 warnings.append(
@@ -801,10 +798,10 @@ class SessionService:
                         # Empty slot → placeholder
                         try:
                             placeholder = self._templates.render_placeholder()
-                            ph_tmp = self._write_launcher_tmpfile(
-                                placeholder, f"placeholder-{vp.id}"
+                            self._backend.respawn_pane(
+                                pane_target,
+                                self._pane_command(placeholder, f"placeholder-{vp.id}"),
                             )
-                            self._backend.respawn_pane(pane_target, f"bash {ph_tmp}")
                         except Exception as exc:
                             warnings.append(f"Placeholder failed for pane {pane_target}: {exc}")
                         continue
@@ -830,8 +827,9 @@ class SessionService:
                         )
                         if conn.launch_profile in _LOCAL_PROFILES:
                             _check_local_profile_guard(rendered, conn.launch_profile, conn.id)
-                        tmpfile = self._write_launcher_tmpfile(rendered, conn.id)
-                        self._backend.respawn_pane(pane_target, f"bash {tmpfile}")
+                        self._backend.respawn_pane(
+                            pane_target, self._pane_command(rendered, conn.id)
+                        )
                         with contextlib.suppress(Exception):
                             self._backend.set_pane_title(
                                 pane_target,
@@ -1094,11 +1092,10 @@ class SessionService:
         if layout_pane.connection_id is None:
             try:
                 placeholder = self._templates.render_placeholder()
-                ph_tmp = self._write_launcher_tmpfile(
-                    placeholder,
-                    f"placeholder-{vp.id}",
+                self._backend.respawn_pane(
+                    pane_target,
+                    self._pane_command(placeholder, f"placeholder-{vp.id}"),
                 )
-                self._backend.respawn_pane(pane_target, f"bash {ph_tmp}")
             except Exception as exc:
                 warnings.append(f"Placeholder failed for pane {pane_target}: {exc}")
             return
@@ -1123,8 +1120,7 @@ class SessionService:
             )
             if conn.launch_profile in _LOCAL_PROFILES:
                 _check_local_profile_guard(rendered, conn.launch_profile, conn.id)
-            tmpfile = self._write_launcher_tmpfile(rendered, conn.id)
-            self._backend.respawn_pane(pane_target, f"bash {tmpfile}")
+            self._backend.respawn_pane(pane_target, self._pane_command(rendered, conn.id))
             # Tag the pane with its connection id so cross-session moves
             # (Round-late: live tmux resync) can locate it via title.
             import contextlib as _ctx
@@ -1401,33 +1397,9 @@ class SessionService:
         else:
             logger.debug("Session '%s' already exists; reusing", name)
 
-    def _write_launcher_tmpfile(self, script_content: str, label: str) -> str:
-        """Write *script_content* to a secure tmpfile and return its path.
-
-        The file is written with 0700 permissions per §7.6.
-        """
-        tmp_dir = self._tmp_dir
-        prefix = f"cpsm-launcher-{label}-"
-        suffix = ".sh"
-
-        if tmp_dir is not None:
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-            # Manually create the temp file in the specified directory
-            fd, tmp_path_str = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=str(tmp_dir))
-        else:
-            fd, tmp_path_str = tempfile.mkstemp(prefix=prefix, suffix=suffix)
-
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(script_content)
-        except Exception:
-            os.close(fd)
-            raise
-
-        if sys.platform != "win32":
-            os.chmod(tmp_path_str, stat.S_IRWXU)  # 0700
-
-        return tmp_path_str
+    def _pane_command(self, script_content: str, label: str) -> str:
+        """Return the pane command running *script_content* (see pane_command)."""
+        return build_pane_command(script_content, label, self._tmp_dir)
 
 
 # ---------------------------------------------------------------------------
