@@ -326,9 +326,26 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return EXIT_VALIDATION_FAILED
 
 
+def _activate_isolation() -> None:
+    """Probe for per-session scopes; warn when launches will not be isolated."""
+    from cpsm.platform import scope_isolation
+
+    status = scope_isolation.activate()
+    if status.warning:
+        # stderr, so --json output on stdout stays parseable.
+        print(f"WARNING: {status.warning}", file=sys.stderr)
+
+
+def _report_placement(svc: SimpleNamespace) -> None:
+    """Re-check where launched sessions ended up; warn about any outside its scope."""
+    for problem in svc.session.placement_problems(wait=True):
+        print(f"WARNING: {problem}", file=sys.stderr)
+
+
 def cmd_launch(args: argparse.Namespace) -> int:
     """Handle: cpsm launch <connection_id> [--config PATH] [--json] [--isolation ...]."""
     svc = _make_services()
+    _activate_isolation()
     config_path = Path(args.config) if args.config else None
 
     try:
@@ -376,6 +393,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
     try:
         result = svc.session.launch(doc, args.connection_id, group_id=effective_group_id)
+        _report_placement(svc)
     except Exception as exc:
         if args.json_output:
             print(
@@ -403,7 +421,11 @@ def cmd_launch(args: argparse.Namespace) -> int:
         }
         print(json.dumps(payload))
     else:
-        if result.success:
+        if result.success and result.already_running is True:
+            print(
+                f"'{result.connection_id}' is already running in session '{result.session_name}'."
+            )
+        elif result.success:
             print(f"Launched '{result.connection_id}' in session '{result.session_name}'.")
         else:
             for err in result.errors:
@@ -415,6 +437,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
 def cmd_launch_group(args: argparse.Namespace) -> int:
     """Handle: cpsm launch-group <group_id> [--config PATH] [--json]."""
     svc = _make_services()
+    _activate_isolation()
     config_path = Path(args.config) if args.config else None
 
     try:
@@ -459,6 +482,7 @@ def cmd_launch_group(args: argparse.Namespace) -> int:
 
     try:
         result = svc.session.launch_group(doc, args.group_id)
+        _report_placement(svc)
     except Exception as exc:
         if args.json_output:
             print(
@@ -500,7 +524,10 @@ def cmd_launch_group(args: argparse.Namespace) -> int:
     else:
         for mr in result.member_results:
             status = "OK" if mr.success else "FAIL"
-            print(f"  [{status}] {mr.connection_id}")
+            note = " (already running)" if mr.already_running is True else ""
+            print(f"  [{status}] {mr.connection_id}{note}")
+            for err in mr.errors:
+                print(f"ERROR: {mr.connection_id}: {err}", file=sys.stderr)
         if result.warnings:
             for w in result.warnings:
                 print(f"  [WARN] {w}")
@@ -513,6 +540,7 @@ def cmd_launch_group(args: argparse.Namespace) -> int:
 def cmd_launch_scene(args: argparse.Namespace) -> int:
     """Handle: cpsm launch-scene <scene_id> [--config PATH] [--json]."""
     svc = _make_services()
+    _activate_isolation()
     config_path = Path(args.config) if args.config else None
 
     try:
@@ -555,6 +583,7 @@ def cmd_launch_scene(args: argparse.Namespace) -> int:
 
     try:
         result = svc.session.launch_scene(doc, args.scene_id)
+        _report_placement(svc)
     except Exception as exc:
         if args.json_output:
             print(
@@ -595,6 +624,9 @@ def cmd_launch_scene(args: argparse.Namespace) -> int:
         for gr in result.group_results:
             status = "OK" if gr.success else "FAIL"
             print(f"  [{status}] group '{gr.group_id}'")
+            for mr in gr.member_results:
+                for err in mr.errors:
+                    print(f"ERROR: {mr.connection_id}: {err}", file=sys.stderr)
         if result.warnings:
             for w in result.warnings:
                 print(f"  [WARN] {w}")

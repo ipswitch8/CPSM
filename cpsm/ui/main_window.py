@@ -33,7 +33,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
 
-from PySide6.QtCore import QByteArray, QMimeData, QPoint, Qt
+from PySide6.QtCore import QByteArray, QMimeData, QPoint, Qt, Slot
 from PySide6.QtGui import (
     QAction,
     QBrush,
@@ -321,6 +321,7 @@ class MainWindow(QMainWindow):
                     templates=self._services.templates,
                     parent=self,
                 )
+                self._layout_controller.launch_failed.connect(self._show_launch_failure)
             except Exception:
                 self._layout_controller = None
 
@@ -347,6 +348,7 @@ class MainWindow(QMainWindow):
         self._create_actions()
         self._create_menu_bar()
         self._create_toolbar()
+        self._create_isolation_banner()
         self._create_sidebar()
         self._create_tab_widget()
         self._create_inspector_dock()
@@ -695,6 +697,63 @@ class MainWindow(QMainWindow):
     # Sidebar
     # ------------------------------------------------------------------
 
+    def _create_isolation_banner(self) -> None:
+        """Show a permanent warning when sessions cannot be isolated (R6).
+
+        A toolbar that cannot be moved, hidden or closed, so the warning stays
+        for as long as the window does.
+        """
+        status = getattr(self._services, "isolation", None)
+        warning = getattr(status, "warning", None)
+        if not isinstance(warning, str):
+            return
+        self.addToolBarBreak()
+        bar = QToolBar(self)
+        bar.setObjectName("toolbar_isolation_banner")
+        bar.setAccessibleName("Isolation Warning Bar")
+        bar.setMovable(False)
+        bar.setFloatable(False)
+        bar.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+        bar.toggleViewAction().setEnabled(False)
+
+        label = QLabel(warning)
+        label.setObjectName("banner_sessions_not_isolated")
+        label.setAccessibleName(warning)
+        label.setAccessibleDescription(str(getattr(status, "reason", "")))
+        label.setToolTip(str(getattr(status, "reason", "")))
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setStyleSheet(
+            "background: #7a1f1f; color: #ffffff; font-weight: bold; padding: 4px 8px;"
+        )
+        bar.addWidget(label)
+        self.addToolBar(bar)
+
+    def _report_launch_errors(self, result: Any) -> bool:
+        """Show the errors of a launch result; return True if there were none.
+
+        Accepts single-connection, group and scene results.
+        """
+        groups = [result, *(getattr(result, "group_results", None) or [])]
+        results = [*groups]
+        for group in groups:
+            results += list(getattr(group, "member_results", None) or [])
+        errors: list[str] = []
+        for item in results:
+            if getattr(item, "success", True) is not False:
+                continue
+            who = getattr(item, "connection_id", "")
+            errors += [f"{who}: {e}" if who else str(e) for e in getattr(item, "errors", [])]
+        if not errors:
+            return True
+        self._show_launch_failure("\n".join(errors))
+        return False
+
+    @Slot(str)
+    def _show_launch_failure(self, message: str) -> None:
+        logging.getLogger(__name__).error("Launch failed: %s", message)
+        self.statusBar().showMessage("Launch failed", 5000)
+        QMessageBox.warning(self, "Launch Failed", message)
+
     def _create_sidebar(self) -> None:
         """Build the left sidebar dock containing the session tree."""
         from cpsm.ui.widgets.session_list import SessionListWidget
@@ -991,6 +1050,7 @@ class MainWindow(QMainWindow):
         if session_svc is not None and hasattr(session_svc, "cleanup_dead_panes"):
             with contextlib.suppress(Exception):
                 session_svc.cleanup_dead_panes(statuses)
+        self._report_displaced_panes(session_svc)
         # Re-render the canvas: re-running set_layout with the current data
         # walks the panes and re-evaluates _status_lookup for each.
         if hasattr(self, "_screen_map_widget") and self._screen_map_widget._layout_data:
@@ -1352,6 +1412,17 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Status bar
     # ------------------------------------------------------------------
+
+    def _report_displaced_panes(self, session_svc: Any) -> None:
+        """Say so when a launched session is found outside its scope."""
+        try:
+            problems = list(session_svc.placement_problems())
+        except Exception:
+            logging.getLogger(__name__).debug("placement check failed", exc_info=True)
+            return
+        if problems:
+            # No timeout: it stays until something else needs the status bar.
+            self.statusBar().showMessage("; ".join(problems))
 
     def _create_status_bar(self) -> None:
         """Build the status bar with four labelled sections."""
@@ -3186,7 +3257,7 @@ class MainWindow(QMainWindow):
         else:
             launch_doc = self._document
         try:
-            self._services.session.launch(launch_doc, conn.id)
+            self._report_launch_errors(self._services.session.launch(launch_doc, conn.id))
         except Exception:
             logging.getLogger(__name__).exception("Adoption launch failed for %s", conn.id)
 
@@ -4357,39 +4428,46 @@ class MainWindow(QMainWindow):
     # Launch helpers
     # ------------------------------------------------------------------
 
-    def _launch_connection(self, conn: Any) -> None:
+    def _launch_connection(self, conn: Any) -> bool | None:
         """Launch *conn* via SessionService if available; surface errors in status bar."""
         if self._services is None:
             self.statusBar().showMessage(
                 f"No services — cannot launch {conn.name or conn.id}", 3000
             )
-            return
+            return None
         session_svc = getattr(self._services, "session", None)
         if session_svc is None:
             self.statusBar().showMessage("Session service unavailable", 3000)
-            return
+            return None
         if not self._ensure_auth_for_connection(conn):
-            return
+            return None
         # Conflict check: is there an outside-CPSM session for this conn?
         resolution = self._resolve_launch_conflicts([conn.id])
         if resolution is None:
-            return  # user cancelled
+            return None  # user cancelled
         action = resolution.get(conn.id, "duplicate")
         if action == "skip":
             self.statusBar().showMessage(f"Skipped {conn.name or conn.id}", 3000)
-            return
+            return None
         if action == "adopt":
             self._adopt_discovered_session(
                 self._services.discovery.find_for_connection(self._document, conn.id),
                 conn.id,
             )
-            return
+            return None
         # action == "duplicate"
         try:
-            session_svc.launch(self._document, conn.id)
-            self.statusBar().showMessage(f"Launched {conn.name or conn.id}", 3000)
+            result = session_svc.launch(self._document, conn.id)
+            if not self._report_launch_errors(result):
+                return False
+            if getattr(result, "already_running", False) is True:
+                self.statusBar().showMessage(f"{conn.name or conn.id} is already running", 3000)
+            else:
+                self.statusBar().showMessage(f"Launched {conn.name or conn.id}", 3000)
         except Exception as exc:
             QMessageBox.warning(self, "Launch Failed", str(exc))
+            return False
+        return True
 
     def _ensure_auth_for_connection(self, conn: Any) -> bool:
         """Run the Round C auth prompt for *conn* if needed.
@@ -5047,14 +5125,20 @@ class MainWindow(QMainWindow):
             ]
             launch_doc = launch_doc.model_copy(update={"groups": new_groups})
         try:
-            session_svc.launch_group(
+            result = session_svc.launch_group(
                 launch_doc,
                 grp.id,
                 monitors=self._query_live_monitors(),
             )
+            if not self._report_launch_errors(result):
+                return
             msg = f"Launched group {grp.name}"
             if skipped:
                 msg += f" (skipped {len(skipped)})"
+            members = getattr(result, "member_results", None) or []
+            running = sum(1 for m in members if getattr(m, "already_running", False) is True)
+            if running:
+                msg += f" ({running} already running)"
             self.statusBar().showMessage(msg, 3000)
         except Exception as exc:
             QMessageBox.warning(self, "Launch Failed", str(exc))
@@ -5337,7 +5421,9 @@ class MainWindow(QMainWindow):
             scene_id, ok = QInputDialog.getItem(self, "Launch Scene", "Scene:", scene_ids, 0, False)
             if not ok or not scene_id:
                 return
-            self._services.session.launch_scene(self._document, scene_id)
+            result = self._services.session.launch_scene(self._document, scene_id)
+            if not self._report_launch_errors(result):
+                return
             self.statusBar().showMessage(f"Launched scene {scene_id}", 3000)
         except Exception as exc:
             QMessageBox.warning(self, "Launch Scene failed", str(exc))
@@ -5465,15 +5551,19 @@ class MainWindow(QMainWindow):
 
     def _reconnect_connection(self, conn: Any) -> None:
         """Kill then relaunch *conn*."""
+        killed = False
         try:
             if self._services is not None:
                 try:
                     sess_name = self._services.session.session_name(conn.id)
-                    self._services.session.kill_session(sess_name)
+                    # kill_session logs and returns False on failure.
+                    killed = self._services.session.kill_session(sess_name) is not False
                 except Exception:
                     pass
-            self._launch_connection(conn)
-            self.statusBar().showMessage(f"Reconnected {conn.id}", 3000)
+            # If the kill failed, the launch reports what actually happened
+            # (for example "already running"); don't overwrite that.
+            if self._launch_connection(conn) is True and killed:
+                self.statusBar().showMessage(f"Reconnected {conn.id}", 3000)
         except Exception as exc:
             QMessageBox.warning(self, "Reconnect failed", str(exc))
 
@@ -5532,10 +5622,12 @@ class MainWindow(QMainWindow):
         if not any(s.name.startswith(prefix) for s in sessions):
             return  # group not launched — don't auto-launch on edits
         try:
-            session_svc.launch_group(
-                self._document,
-                gid,
-                monitors=self._query_live_monitors(),
+            self._report_launch_errors(
+                session_svc.launch_group(
+                    self._document,
+                    gid,
+                    monitors=self._query_live_monitors(),
+                )
             )
         except Exception as exc:
             _dd_log.warning("resync tmux to layout failed for %s: %s", gid, exc)
@@ -6269,7 +6361,9 @@ class MainWindow(QMainWindow):
             if self._services is None:
                 self.statusBar().showMessage("No services — cannot launch scene", 3000)
                 return
-            self._services.session.launch_scene(self._document, scene.id)
+            result = self._services.session.launch_scene(self._document, scene.id)
+            if not self._report_launch_errors(result):
+                return
             self.statusBar().showMessage(f"Launched scene {scene_id}", 3000)
         except Exception as exc:
             QMessageBox.warning(self, "Launch scene failed", str(exc))

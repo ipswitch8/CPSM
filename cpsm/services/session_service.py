@@ -33,6 +33,7 @@ from cpsm.data.schema import (
     Group,
 )
 from cpsm.platform.base import MultiplexerBackend
+from cpsm.platform.tmux_backend import session_target
 from cpsm.services.config_service import ConfigService
 from cpsm.services.layout_service import LayoutService
 from cpsm.services.pane_command import build_pane_command, write_launcher_tmpfile
@@ -82,7 +83,10 @@ def _extract_cpsm_conn_id(start_command: str) -> str | None:
     """
     if not start_command:
         return None
-    m = _CPSM_LAUNCHER_RE.search(start_command)
+    # The launcher path comes last; a scope description earlier in the command
+    # is user-controlled text and must not be mistaken for it.
+    last = start_command.rfind("cpsm-launcher-")
+    m = _CPSM_LAUNCHER_RE.match(start_command, last) if last >= 0 else None
     if m is None:
         return None
     cid = m.group("id")
@@ -113,6 +117,7 @@ class LaunchResult:
     connection_id: str
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    already_running: bool = False
 
 
 @dataclass
@@ -235,6 +240,20 @@ class SessionService:
         sname = self.session_name(connection_id, eff_group_id)
         profile = conn.launch_profile
 
+        if existing_pane is None:
+            running = self._running_session(sname, connection_id)
+            if running is not None:
+                # Respawning would kill the running session and start another.
+                if not running.attached:
+                    self._spawn_terminal_for_session(sname, conn.name or connection_id)
+                return LaunchResult(
+                    success=True,
+                    session_name=sname,
+                    connection_id=connection_id,
+                    warnings=[f"'{connection_id}' is already running."],
+                    already_running=True,
+                )
+
         try:
             # Render launcher script
             rendered = self._templates.render(
@@ -250,7 +269,9 @@ class SessionService:
                 _check_local_profile_guard(rendered, profile, connection_id)
 
             # Write launcher tmpfile
-            pane_command = self._pane_command(rendered, connection_id)
+            pane_command = self._pane_command(
+                rendered, connection_id, detail=getattr(conn, "project_folder", None) or ""
+            )
 
             # Ensure session exists
             if existing_pane is None:
@@ -290,6 +311,27 @@ class SessionService:
             connection_id=connection_id,
         )
 
+    def _running_session(self, sname: str, connection_id: str) -> Any | None:
+        """Return session *sname* if *connection_id* is running in it, else None."""
+        try:
+            session = next((s for s in self._backend.list_sessions() if s.name == sname), None)
+            if session is None:
+                return None
+            for pane in self._backend.list_panes(None):
+                if (
+                    pane.session == sname
+                    and not pane.dead
+                    and _extract_cpsm_conn_id(pane.start_command or "") == connection_id
+                ):
+                    return session
+        except Exception as exc:
+            logger.warning("Could not tell whether '%s' is running: %s", connection_id, exc)
+        return None
+
+    def placement_problems(self, *, wait: bool = False) -> list[str]:
+        """Return the panes found outside their session scope since launch."""
+        return self._backend.displaced_panes(wait=wait)
+
     def _spawn_terminal_for_session(
         self,
         session_name: str,
@@ -313,7 +355,7 @@ class SessionService:
             discover_launchers,
         )
 
-        argv = ["tmux", "attach", "-t", session_name]
+        argv = ["tmux", "attach", "-t", session_target(session_name)]
         last_err: Exception | None = None
         for launcher in discover_launchers():
             if isinstance(launcher, LocalShellLauncher):
@@ -800,7 +842,9 @@ class SessionService:
                             placeholder = self._templates.render_placeholder()
                             self._backend.respawn_pane(
                                 pane_target,
-                                self._pane_command(placeholder, f"placeholder-{vp.id}"),
+                                self._pane_command(
+                                    placeholder, f"placeholder-{vp.id}", isolate=False
+                                ),
                             )
                         except Exception as exc:
                             warnings.append(f"Placeholder failed for pane {pane_target}: {exc}")
@@ -828,7 +872,12 @@ class SessionService:
                         if conn.launch_profile in _LOCAL_PROFILES:
                             _check_local_profile_guard(rendered, conn.launch_profile, conn.id)
                         self._backend.respawn_pane(
-                            pane_target, self._pane_command(rendered, conn.id)
+                            pane_target,
+                            self._pane_command(
+                                rendered,
+                                conn.id,
+                                detail=getattr(conn, "project_folder", None) or "",
+                            ),
                         )
                         with contextlib.suppress(Exception):
                             self._backend.set_pane_title(
@@ -1094,7 +1143,7 @@ class SessionService:
                 placeholder = self._templates.render_placeholder()
                 self._backend.respawn_pane(
                     pane_target,
-                    self._pane_command(placeholder, f"placeholder-{vp.id}"),
+                    self._pane_command(placeholder, f"placeholder-{vp.id}", isolate=False),
                 )
             except Exception as exc:
                 warnings.append(f"Placeholder failed for pane {pane_target}: {exc}")
@@ -1120,7 +1169,12 @@ class SessionService:
             )
             if conn.launch_profile in _LOCAL_PROFILES:
                 _check_local_profile_guard(rendered, conn.launch_profile, conn.id)
-            self._backend.respawn_pane(pane_target, self._pane_command(rendered, conn.id))
+            self._backend.respawn_pane(
+                pane_target,
+                self._pane_command(
+                    rendered, conn.id, detail=getattr(conn, "project_folder", None) or ""
+                ),
+            )
             # Tag the pane with its connection id so cross-session moves
             # (Round-late: live tmux resync) can locate it via title.
             import contextlib as _ctx
@@ -1328,13 +1382,19 @@ class SessionService:
         sname = self.session_name(connection_id)
         self.kill_session(sname)
 
-    def kill_session(self, name: str) -> None:
-        """Kill the tmux session named *name*."""
+    def kill_session(self, name: str) -> bool:
+        """Kill the tmux session named *name*.
+
+        Errors are logged, not raised; returns False when the kill failed
+        (including when no such session exists), True otherwise.
+        """
         try:
             self._backend.kill_session(name)
             logger.info("Killed session '%s'", name)
         except Exception as exc:
             logger.warning("Failed to kill session '%s': %s", name, exc)
+            return False
+        return True
 
     def cleanup_dead_panes(self, snapshot: Any) -> int:
         """Reap dead panes in cpsm-* sessions discovered in *snapshot*.
@@ -1397,9 +1457,13 @@ class SessionService:
         else:
             logger.debug("Session '%s' already exists; reusing", name)
 
-    def _pane_command(self, script_content: str, label: str) -> str:
+    def _pane_command(
+        self, script_content: str, label: str, *, detail: str = "", isolate: bool = True
+    ) -> str:
         """Return the pane command running *script_content* (see pane_command)."""
-        return build_pane_command(script_content, label, self._tmp_dir)
+        return build_pane_command(
+            script_content, label, self._tmp_dir, detail=detail, isolate=isolate
+        )
 
 
 # ---------------------------------------------------------------------------

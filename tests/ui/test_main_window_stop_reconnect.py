@@ -18,6 +18,7 @@ from cpsm.data.schema import (
     LocalShellConnection,
     Settings,
 )
+from cpsm.services.session_service import SessionService
 from cpsm.ui.main_window import MainWindow
 
 # ---------------------------------------------------------------------------
@@ -169,3 +170,42 @@ def test_reconnect_connection_kill_failure_still_launches(
     win._reconnect_connection(conn)
     # launch should still be called
     assert mock_services.session.launch.called
+
+
+def test_reconnect_kill_failure_keeps_already_running_status(
+    win: MainWindow, mock_services: SimpleNamespace, conn: LocalShellConnection
+) -> None:
+    """A failed kill leaves the session up; the launch then reports it as
+    already running, and the reconnect must not overwrite that.
+
+    Uses the real SessionService, which logs a backend failure rather than
+    raising, so the window must read its return value."""
+    backend = MagicMock()
+    backend.kill_session.side_effect = RuntimeError("no server")
+    real = SessionService(MagicMock(), backend, MagicMock(), MagicMock())
+    real.launch = MagicMock(  # type: ignore[method-assign]
+        return_value=SimpleNamespace(success=True, errors=[], already_running=True)
+    )
+    mock_services.session = real
+    win._resolve_launch_conflicts = lambda ids: {}  # type: ignore[method-assign]
+    win._ensure_auth_for_connection = lambda c: True  # type: ignore[method-assign]
+    win._report_launch_errors = lambda r: True  # type: ignore[method-assign]
+
+    win._reconnect_connection(conn)
+
+    assert win.statusBar().currentMessage().endswith("is already running")
+
+
+def test_reconnect_after_successful_kill_says_reconnected(
+    win: MainWindow, mock_services: SimpleNamespace, conn: LocalShellConnection
+) -> None:
+    mock_services.session.launch.return_value = SimpleNamespace(
+        success=True, errors=[], already_running=False
+    )
+    win._resolve_launch_conflicts = lambda ids: {}  # type: ignore[method-assign]
+    win._ensure_auth_for_connection = lambda c: True  # type: ignore[method-assign]
+    win._report_launch_errors = lambda r: True  # type: ignore[method-assign]
+
+    win._reconnect_connection(conn)
+
+    assert win.statusBar().currentMessage() == f"Reconnected {conn.id}"

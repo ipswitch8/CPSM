@@ -224,6 +224,10 @@ def run_gui(argv: list[str] | None = None, *, config_path: Path | None = None) -
     app.setOrganizationDomain("cpsm.local")
 
     services = _make_services()
+    # Probe for per-session scopes before anything can launch (R6).
+    from cpsm.platform import scope_isolation
+
+    services.isolation = scope_isolation.activate()
     _attach_monitor_service(services)  # GUI-only — needs QApplication
 
     # Fix #2 — start the status poller after QApplication exists

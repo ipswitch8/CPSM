@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 tests/lint/test_pane_launch_choke_point.py — CI lint: a static check that pane
-launches go through ``build_pane_command``.
+launches go through ``build_pane_command`` (or ``build_shell_command`` for a
+bare shell), which is where each session is wrapped in its systemd scope.
 
 ``cpsm/services/pane_command.py`` is where the command handed to the
 multiplexer is built, so it is the place to change to wrap every session.  This
@@ -26,10 +27,12 @@ It rejects:
   ``"split-window"``, and any string containing ``tmux send-keys`` or
   ``tmux respawn-pane``;
 * an assignment to a ``_launcher_command`` attribute anywhere except
-  ``ReconnectWorker.__init__``.
+  ``ReconnectWorker.__init__``;
+* an ``isolate=`` argument (which turns scope wrapping off) outside the
+  placeholder sites listed in ``_UNISOLATED``.
 
 A value is traced to the helper when it is a direct call of
-``build_pane_command``; a call of a function in the same file whose every
+``build_pane_command`` or ``build_shell_command``; a call of a function in the same file whose every
 ``return`` is such a call (a local ``def`` of that name replaces the imported
 helper); or a local name whose every plain assignment (``name = ...``) in that
 function is such a call.  Other values are rejected unless listed in
@@ -60,17 +63,32 @@ import pytest
 
 _PACKAGE = Path(__file__).resolve().parents[2] / "cpsm"
 _HELPER = "build_pane_command"
+_HELPERS = frozenset({_HELPER, "build_shell_command"})
 _HELPER_MODULE = "cpsm.services.pane_command"
 
 # (file under cpsm/, function, expression that need not come from the helper)
 _ALLOWED: frozenset[tuple[str, str, str]] = frozenset(
     {
-        # Fallback when the placeholder script cannot be written: a bare shell.
-        ("controllers/layout_controller.py", "LayoutController.on_remove_pane", "'bash'"),
         # Pass-through parameter; its callers are checked at remove_pane().
         ("services/layout_service.py", "LayoutService.remove_pane", "placeholder_command"),
         # Pass-through attribute; callers are checked at ReconnectWorker().
-        ("workers/reconnect_worker.py", "ReconnectWorker.run", "self._launcher_command"),
+        # renew_unit only replaces the scope's unit name in that same command.
+        (
+            "workers/reconnect_worker.py",
+            "ReconnectWorker.run",
+            "renew_unit(self._launcher_command)",
+        ),
+    }
+)
+
+# (file under cpsm/, function) that may pass ``isolate``: the placeholders, which
+# run only ``exec sleep infinity``, and the pass-through in SessionService.
+_UNISOLATED: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("controllers/layout_controller.py", "LayoutController._placeholder_command"),
+        ("services/session_service.py", "SessionService._launch_group_with_layout"),
+        ("services/session_service.py", "SessionService._respawn_layout_pane"),
+        ("services/session_service.py", "SessionService._pane_command"),
     }
 )
 
@@ -116,7 +134,7 @@ class _Module:
         producers: set[str] = set()
         for node in ast.walk(self.tree):
             if isinstance(node, ast.ImportFrom) and node.module == _HELPER_MODULE:
-                producers |= {a.asname or a.name for a in node.names if a.name == _HELPER}
+                producers |= {a.asname or a.name for a in node.names if a.name in _HELPERS}
         functions: dict[str, list[ast.AST]] = {}
         for node in ast.walk(self.tree):
             if isinstance(node, _FunctionNode):
@@ -245,6 +263,8 @@ class _Module:
             func = node.func
             name = getattr(func, "attr", getattr(func, "id", None))
             keywords = {k.arg: k.value for k in node.keywords}
+            if "isolate" in keywords and (self.relative, qualname) not in _UNISOLATED:
+                self._report(node, "isolate= used outside the placeholder sites")
             command: ast.expr | None = None
             wanted = False
             if name == "respawn_pane":
@@ -337,6 +357,8 @@ _IMPORT = "from cpsm.services.pane_command import build_pane_command\n"
         "import os\ndef f(s):\n    os.system('tmux send-keys ' + s)\n",
         "import os\ndef f(s):\n    os.system(f'tmux respawn-pane -k {s}')\n",
         "def f(w, s):\n    w._launcher_command = s\n",
+        _IMPORT
+        + "def f(b, s):\n    b.respawn_pane('%1', build_pane_command(s, 'a', isolate=False))\n",
         "class ReconnectWorker:\n    def retry(self, s):\n        self._launcher_command = s\n",
         # A function counts as helper-returning only if EVERY return is a helper call.
         _IMPORT + "def cmd(s, ok):\n    if ok:\n        return build_pane_command(s, 'a')\n"

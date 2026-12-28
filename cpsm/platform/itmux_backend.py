@@ -47,7 +47,14 @@ from cpsm.platform.process_runner import ProcessRunner
 
 # Parsing helpers shared with TmuxBackend (imported, not duplicated).
 # Attribution: originally written for TmuxBackend (cpsm/platform/tmux_backend.py).
-from cpsm.platform.tmux_backend import _parse_format, _parse_int, _version_at_least
+from cpsm.platform.tmux_backend import (
+    _parse_format,
+    _parse_int,
+    _version_at_least,
+    exact_target,
+    pane_list_target,
+    session_target,
+)
 
 # ---------------------------------------------------------------------------
 # ItmuxBackend
@@ -378,11 +385,11 @@ class ItmuxBackend(MultiplexerBackend):
 
     def attach_session(self, name: str) -> None:
         """Attach the current terminal to *name*.  Identical to tmux."""
-        self._run(["attach-session", "-t", name])
+        self._run(["attach-session", "-t", session_target(name)])
 
     def kill_session(self, name: str) -> None:
         """Kill the named session.  Identical to tmux."""
-        self._run(["kill-session", "-t", name])
+        self._run(["kill-session", "-t", session_target(name)])
 
     # ------------------------------------------------------------------
     # Window management
@@ -391,13 +398,13 @@ class ItmuxBackend(MultiplexerBackend):
     def list_windows(self, session: str) -> list[Window]:
         """Return all windows in *session*.  Identical argv to tmux."""
         result = self._run(
-            ["list-windows", "-t", session, "-F", self._WINDOW_FMT],
+            ["list-windows", "-t", session_target(session), "-F", self._WINDOW_FMT],
         )
         return self._parse_windows(session, result.stdout)
 
     def new_window(self, session: str, name: str | None = None) -> Window:
         """Create a new window in *session* and return it.  Identical to tmux."""
-        args = ["new-window", "-t", session, "-P", "-F", self._WINDOW_FMT]
+        args = ["new-window", "-t", session_target(session), "-P", "-F", self._WINDOW_FMT]
         if name is not None:
             args += ["-n", name]
         result = self._run(args)
@@ -408,22 +415,26 @@ class ItmuxBackend(MultiplexerBackend):
 
     def kill_window(self, target: str) -> None:
         """Kill the window identified by *target*.  Identical to tmux."""
-        self._run(["kill-window", "-t", target])
+        self._run(["kill-window", "-t", exact_target(target)])
 
     def select_layout(self, window: str, layout: str) -> None:
         """Apply a layout preset or custom string to *window*.  Identical to tmux."""
-        self._run(["select-layout", "-t", window, layout])
+        self._run(["select-layout", "-t", exact_target(window), layout])
 
     def capture_layout(self, window: str) -> str:
-        """Return the current ``#{window_layout}`` string for *window*.  Identical to tmux."""
-        result = self._run(
-            ["display-message", "-p", "-t", window, "#{window_layout}"],
-        )
+        """Return the current ``#{window_layout}`` string for *window*.  Identical to tmux.
+
+        Raises if *window* does not exist, rather than returning the layout of
+        whichever window display-message falls back to.
+        """
+        target = exact_target(window)
+        self._run(["show-options", "-p", "-t", target])
+        result = self._run(["display-message", "-p", "-t", target, "#{window_layout}"])
         return result.stdout.strip()
 
     def set_window_option(self, target: str, name: str, value: str) -> None:
         """Set a window option on *target*.  Identical to tmux."""
-        self._run(["set-window-option", "-t", target, name, value])
+        self._run(["set-window-option", "-t", exact_target(target), name, value])
 
     # ------------------------------------------------------------------
     # Pane management
@@ -437,7 +448,7 @@ class ItmuxBackend(MultiplexerBackend):
         if target is None:
             args = ["list-panes", "-a", "-F", self._PANE_FMT]
         else:
-            args = ["list-panes", "-t", target, "-F", self._PANE_FMT]
+            args = ["list-panes", "-t", pane_list_target(target), "-F", self._PANE_FMT]
         result = self._run(args)
         return self._parse_panes_from_fields(result.stdout, self._PANE_FIELDS)
 
@@ -474,7 +485,7 @@ class ItmuxBackend(MultiplexerBackend):
         if before and self.capabilities.supports_split_before:
             # Native -b flag supported.
             args.append("-b")
-        args += ["-t", target, "-P", "-F", self._SPLIT_PANE_FMT]
+        args += ["-t", exact_target(target), "-P", "-F", self._SPLIT_PANE_FMT]
 
         result = self._run(args)
         panes = self._parse_panes_from_fields(result.stdout, self._SPLIT_PANE_FIELDS)
@@ -491,15 +502,15 @@ class ItmuxBackend(MultiplexerBackend):
 
     def select_pane(self, target: str) -> None:
         """Make *target* the active pane.  Identical to tmux."""
-        self._run(["select-pane", "-t", target])
+        self._run(["select-pane", "-t", exact_target(target)])
 
     def swap_panes(self, src: str, dst: str) -> None:
         """Swap the positions of *src* and *dst* panes.  Identical to tmux."""
-        self._run(["swap-pane", "-s", src, "-t", dst])
+        self._run(["swap-pane", "-s", exact_target(src), "-t", exact_target(dst)])
 
     def break_pane(self, src: str, detached: bool = True) -> Window:
         """Break *src* pane into its own window.  Identical to tmux."""
-        args = ["break-pane", "-s", src]
+        args = ["break-pane", "-s", exact_target(src)]
         if detached:
             args.append("-d")
         args += ["-P", "-F", self._WINDOW_FMT]
@@ -511,7 +522,7 @@ class ItmuxBackend(MultiplexerBackend):
 
     def move_pane(self, src: str, dst_window: str) -> None:
         """Move *src* pane into *dst_window*.  Identical to tmux."""
-        self._run(["move-pane", "-s", src, "-t", dst_window])
+        self._run(["move-pane", "-s", exact_target(src), "-t", exact_target(dst_window)])
 
     def resize_pane(self, target: str, width: int, height: int) -> None:
         """Resize *target* pane to *width* x *height* cells.
@@ -534,7 +545,9 @@ class ItmuxBackend(MultiplexerBackend):
             px_width = width
             px_height = height
 
-        self._run(["resize-pane", "-t", target, "-x", str(px_width), "-y", str(px_height)])
+        self._run(
+            ["resize-pane", "-t", exact_target(target), "-x", str(px_width), "-y", str(px_height)]
+        )
 
     def send_keys(self, target: str, keys: str, enter: bool = True) -> None:
         """Send *keys* to *target* pane.
@@ -542,14 +555,14 @@ class ItmuxBackend(MultiplexerBackend):
         Identical to tmux.  *keys* is passed as a single positional argument.
         When *enter* is True the literal string ``"Enter"`` is appended.
         """
-        args = ["send-keys", "-t", target, keys]
+        args = ["send-keys", "-t", exact_target(target), keys]
         if enter:
             args.append("Enter")
         self._run(args)
 
     def kill_pane(self, target: str) -> None:
         """Kill *target* pane.  Identical to tmux."""
-        self._run(["kill-pane", "-t", target])
+        self._run(["kill-pane", "-t", exact_target(target)])
 
     def respawn_pane(
         self,
@@ -557,7 +570,10 @@ class ItmuxBackend(MultiplexerBackend):
         command: str,
         kill_existing: bool = True,
     ) -> None:
-        """Respawn *target* pane running *command*.  Identical to tmux.
+        """Respawn *target* pane running *command*.
+
+        Like tmux for plain commands.  Unlike ``TmuxBackend.respawn_pane`` it
+        does not verify session-scope placement, which only applies on Linux.
 
         When *kill_existing* is True, ``-k`` is passed to ``respawn-pane``.
         *command* is passed as a single positional argument.
@@ -565,7 +581,7 @@ class ItmuxBackend(MultiplexerBackend):
         args = ["respawn-pane"]
         if kill_existing:
             args.append("-k")
-        args += ["-t", target, command]
+        args += ["-t", exact_target(target), command]
         self._run(args)
 
     def capture_pane(self, target: str, lines: int = 200) -> str:
@@ -574,6 +590,6 @@ class ItmuxBackend(MultiplexerBackend):
         Identical to tmux: uses ``capture-pane -p -S -<lines>``.
         """
         result = self._run(
-            ["capture-pane", "-p", "-t", target, "-S", f"-{lines}"],
+            ["capture-pane", "-p", "-t", exact_target(target), "-S", f"-{lines}"],
         )
         return result.stdout

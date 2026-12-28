@@ -22,13 +22,14 @@ import contextlib
 import logging
 from typing import TYPE_CHECKING, Literal
 
-from PySide6.QtCore import QObject, Slot
+from PySide6.QtCore import QObject, Signal, Slot
 
 from cpsm.data.schema import CpsmDocument, ScreenLayout, Viewport
 from cpsm.platform.base import MultiplexerBackend
+from cpsm.platform.scope_isolation import ScopeLaunchError
 from cpsm.services.config_service import ConfigService
 from cpsm.services.layout_service import LayoutService
-from cpsm.services.pane_command import build_pane_command
+from cpsm.services.pane_command import build_pane_command, build_shell_command
 from cpsm.services.session_service import SessionService
 from cpsm.services.template_service import TemplateService
 
@@ -99,6 +100,9 @@ class LayoutController(QObject):
     parent:
         Optional Qt parent object.
     """
+
+    launch_failed: Signal = Signal(str)
+    """Emitted with a message when a launch did not get its session scope."""
 
     def __init__(
         self,
@@ -172,7 +176,19 @@ class LayoutController(QObject):
         """
         if not self._check_ready("on_drop_connection"):
             return
+        try:
+            self._drop_connection(connection_id, target_pane_id, zone, modifiers)
+        except ScopeLaunchError as exc:
+            self._report_launch_failure(connection_id, exc)
 
+    def _report_launch_failure(self, what: str, exc: ScopeLaunchError) -> None:
+        logger.error("Launch of '%s' failed: %s", what, exc)
+        self.launch_failed.emit(f"{what}: {exc}")
+
+    def _drop_connection(
+        self, connection_id: str, target_pane_id: str, zone: str, modifiers: int
+    ) -> None:
+        """Body of :meth:`on_drop_connection`."""
         effective_zone = _zone_for_modifiers(zone, modifiers)
         logger.debug(
             "on_drop_connection conn=%s target=%s zone=%s (effective=%s)",
@@ -220,7 +236,9 @@ class LayoutController(QObject):
             # Built only once a launch is certain, so a cancelled drop leaves
             # no tmpfile, and before any split, so a write failure leaves no
             # empty pane behind.
-            return build_pane_command(launcher, connection_id)
+            return build_pane_command(
+                launcher, connection_id, detail=getattr(conn, "project_folder", None) or ""
+            )
 
         if is_empty:
             # Drop on empty slot → respawn without dialog
@@ -342,7 +360,16 @@ class LayoutController(QObject):
             # Apply split at drop zone if not center
             if effective_zone != "center":
                 direction, before = _ZONE_TO_SPLIT.get(effective_zone, ("h", False))
-                self._backend.split_pane(dst_pane_id, direction, before=before)
+                new_pane = self._backend.split_pane(dst_pane_id, direction, before=before)
+                # The split starts a bare shell outside any session scope;
+                # restart it inside one.  Without isolation the command is
+                # plain "bash" and the user's default shell is left alone.
+                shell = build_shell_command(f"shell-{dst_vp.id}")
+                if shell != "bash":
+                    try:
+                        self._backend.respawn_pane(new_pane.id, shell, kill_existing=True)
+                    except ScopeLaunchError as exc:
+                        self._report_launch_failure(new_pane.id, exc)
             self._apply_and_lock(dst_vp, window_target, "split")
             # Also capture source window if still valid
             with contextlib.suppress(Exception):
@@ -371,7 +398,7 @@ class LayoutController(QObject):
         window_target = vp.tmux_window_name or vp.id
 
         # Only the preserve-geometry path respawns, so only it needs a script.
-        placeholder = "bash"
+        placeholder = build_shell_command(f"shell-{vp.id}")
         if doc.settings.layout_preserve_on_remove:
             try:
                 placeholder = self._placeholder_command(vp)
@@ -379,15 +406,19 @@ class LayoutController(QObject):
                 logger.error("on_remove_pane: could not render placeholder: %s", exc)
 
         layout = self._screen_layout
-        new_layout = self._layout.remove_pane(
-            doc,
-            layout,
-            vp,
-            pane_index,
-            window_target=window_target,
-            pane_target=pane_id,
-            placeholder_command=placeholder,
-        )
+        try:
+            new_layout = self._layout.remove_pane(
+                doc,
+                layout,
+                vp,
+                pane_index,
+                window_target=window_target,
+                pane_target=pane_id,
+                placeholder_command=placeholder,
+            )
+        except ScopeLaunchError as exc:
+            self._report_launch_failure(pane_id, exc)
+            return
         self._screen_layout = new_layout
         self._dirty = True
         logger.debug("on_remove_pane: pane '%s' removed", pane_id)
@@ -457,7 +488,9 @@ class LayoutController(QObject):
 
     def _placeholder_command(self, vp: Viewport) -> str:
         """Return the pane command for an empty-slot placeholder in *vp*."""
-        return build_pane_command(self._templates.render_placeholder(), f"placeholder-{vp.id}")
+        return build_pane_command(
+            self._templates.render_placeholder(), f"placeholder-{vp.id}", isolate=False
+        )
 
     def _find_viewport_for_pane(self, pane_id: str) -> Viewport | None:
         """Return the Viewport that contains *pane_id*, or None."""

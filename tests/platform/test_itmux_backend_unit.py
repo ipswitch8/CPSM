@@ -20,6 +20,8 @@ import subprocess
 from typing import Any
 from unittest.mock import MagicMock
 
+import pytest
+
 from cpsm.platform.itmux_backend import ItmuxBackend
 
 # ---------------------------------------------------------------------------
@@ -291,14 +293,14 @@ class TestAttachKillSession:
         runner.run.return_value = _make_result()
         backend.attach_session("mysess")
         argv = runner.run.call_args[0][0]
-        assert argv == ["itmux", "attach-session", "-t", "mysess"]
+        assert argv == ["itmux", "attach-session", "-t", "=mysess:"]
 
     def test_kill_argv(self) -> None:
         backend, runner = _make_backend()
         runner.run.return_value = _make_result()
         backend.kill_session("mysess")
         argv = runner.run.call_args[0][0]
-        assert argv == ["itmux", "kill-session", "-t", "mysess"]
+        assert argv == ["itmux", "kill-session", "-t", "=mysess:"]
 
 
 # ---------------------------------------------------------------------------
@@ -318,7 +320,7 @@ class TestListWindows:
             "itmux",
             "list-windows",
             "-t",
-            "mysession",
+            "=mysession:",
             "-F",
             backend._WINDOW_FMT,
         ]
@@ -349,7 +351,7 @@ class TestNewWindow:
             "itmux",
             "new-window",
             "-t",
-            "mysess",
+            "=mysess:",
             "-P",
             "-F",
             backend._WINDOW_FMT,
@@ -378,7 +380,7 @@ class TestKillWindow:
         runner.run.return_value = _make_result()
         backend.kill_window("mysess:1")
         argv = runner.run.call_args[0][0]
-        assert argv == ["itmux", "kill-window", "-t", "mysess:1"]
+        assert argv == ["itmux", "kill-window", "-t", "=mysess:1"]
 
 
 # ---------------------------------------------------------------------------
@@ -392,22 +394,32 @@ class TestLayoutMethods:
         runner.run.return_value = _make_result()
         backend.select_layout("mysess:1", "tiled")
         argv = runner.run.call_args[0][0]
-        assert argv == ["itmux", "select-layout", "-t", "mysess:1", "tiled"]
+        assert argv == ["itmux", "select-layout", "-t", "=mysess:1", "tiled"]
 
     def test_capture_layout_argv(self) -> None:
         backend, runner = _make_backend()
         runner.run.return_value = _make_result("tiled,80x24,0,0{}\n")
         layout = backend.capture_layout("mysess:1")
-        argv = runner.run.call_args[0][0]
-        assert argv == [
-            "itmux",
-            "display-message",
-            "-p",
-            "-t",
-            "mysess:1",
-            "#{window_layout}",
+        calls = [c[0][0] for c in runner.run.call_args_list]
+        assert calls == [
+            ["itmux", "show-options", "-p", "-t", "=mysess:1"],
+            ["itmux", "display-message", "-p", "-t", "=mysess:1", "#{window_layout}"],
         ]
         assert layout == "tiled,80x24,0,0{}"
+
+    def test_capture_layout_of_a_missing_window_raises(self) -> None:
+        """display-message would answer with the active window's layout."""
+        backend, runner = _make_backend()
+        missing = subprocess.CalledProcessError(1, ["itmux"], stderr="no such window")
+
+        def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if "show-options" in argv:
+                raise missing
+            return _make_result("other,80x24,0,0{}\n")
+
+        runner.run.side_effect = run
+        with pytest.raises(subprocess.CalledProcessError):
+            backend.capture_layout("mysess:7")
 
     def test_set_window_option_argv(self) -> None:
         backend, runner = _make_backend()
@@ -418,7 +430,7 @@ class TestLayoutMethods:
             "itmux",
             "set-window-option",
             "-t",
-            "mysess:1",
+            "=mysess:1",
             "remain-on-exit",
             "on",
         ]
@@ -444,7 +456,7 @@ class TestListPanes:
         runner.run.return_value = _make_result(_PANE_OUTPUT)
         backend.list_panes(target="s1")
         argv = runner.run.call_args[0][0]
-        assert argv == ["itmux", "list-panes", "-t", "s1", "-F", backend._PANE_FMT]
+        assert argv == ["itmux", "list-panes", "-t", "=s1:", "-F", backend._PANE_FMT]
 
     def test_parses_panes(self) -> None:
         backend, runner = _make_backend()
@@ -721,7 +733,7 @@ class TestBreakMovePane:
         runner.run.return_value = _make_result()
         backend.move_pane("%2", "mysess:1")
         argv = runner.run.call_args[0][0]
-        assert argv == ["itmux", "move-pane", "-s", "%2", "-t", "mysess:1"]
+        assert argv == ["itmux", "move-pane", "-s", "%2", "-t", "=mysess:1"]
 
 
 # ---------------------------------------------------------------------------

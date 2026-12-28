@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 from PySide6.QtCore import QThread, Signal
 
 from cpsm.platform.base import MultiplexerBackend
+from cpsm.platform.scope_isolation import renew_unit
 
 # ---------------------------------------------------------------------------
 # Thread-safe atomic flag
@@ -179,7 +180,7 @@ class ReconnectWorker(QThread):
                 launcher_command=self._launcher_command,
                 respawn_fn=lambda: self._backend.respawn_pane(
                     target=self._pane_id,
-                    command=self._launcher_command,
+                    command=renew_unit(self._launcher_command),
                     kill_existing=True,
                 ),
                 list_panes_fn=lambda: self._backend.list_panes(self._pane_id),

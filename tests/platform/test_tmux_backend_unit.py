@@ -21,6 +21,8 @@ from cpsm.platform.tmux_backend import (
     _parse_format,
     _parse_int,
     _version_at_least,
+    exact_target,
+    pane_list_target,
 )
 
 # ---------------------------------------------------------------------------
@@ -293,7 +295,7 @@ class TestListWindows:
             "tmux",
             "list-windows",
             "-t",
-            "mysession",
+            "=mysession:",
             "-F",
             backend._WINDOW_FMT,
         ]
@@ -331,7 +333,7 @@ class TestListPanes:
         runner.run.return_value = _make_result(_PANE_OUTPUT)
         backend.list_panes(target="s1")
         argv = runner.run.call_args[0][0]
-        assert argv == ["tmux", "list-panes", "-t", "s1", "-F", backend._PANE_FMT]
+        assert argv == ["tmux", "list-panes", "-t", "=s1:", "-F", backend._PANE_FMT]
 
     def test_parses_panes(self) -> None:
         backend, runner = _make_backend()
@@ -404,14 +406,14 @@ class TestAttachKillSession:
         runner.run.return_value = _make_result()
         backend.attach_session("mysess")
         argv = runner.run.call_args[0][0]
-        assert argv == ["tmux", "attach-session", "-t", "mysess"]
+        assert argv == ["tmux", "attach-session", "-t", "=mysess:"]
 
     def test_kill_argv(self) -> None:
         backend, runner = _make_backend()
         runner.run.return_value = _make_result()
         backend.kill_session("mysess")
         argv = runner.run.call_args[0][0]
-        assert argv == ["tmux", "kill-session", "-t", "mysess"]
+        assert argv == ["tmux", "kill-session", "-t", "=mysess:"]
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +431,7 @@ class TestNewWindow:
             "tmux",
             "new-window",
             "-t",
-            "mysess",
+            "=mysess:",
             "-P",
             "-F",
             backend._WINDOW_FMT,
@@ -463,7 +465,7 @@ class TestKillWindow:
         runner.run.return_value = _make_result()
         backend.kill_window("mysess:1")
         argv = runner.run.call_args[0][0]
-        assert argv == ["tmux", "kill-window", "-t", "mysess:1"]
+        assert argv == ["tmux", "kill-window", "-t", "=mysess:1"]
 
 
 # ---------------------------------------------------------------------------
@@ -477,7 +479,7 @@ class TestLayoutMethods:
         runner.run.return_value = _make_result()
         backend.select_layout("mysess:1", "tiled")
         argv = runner.run.call_args[0][0]
-        assert argv == ["tmux", "select-layout", "-t", "mysess:1", "tiled"]
+        assert argv == ["tmux", "select-layout", "-t", "=mysess:1", "tiled"]
 
     def test_capture_layout_argv(self) -> None:
         backend, runner = _make_backend()
@@ -489,7 +491,7 @@ class TestLayoutMethods:
             "display-message",
             "-p",
             "-t",
-            "mysess:1",
+            "=mysess:1",
             "#{window_layout}",
         ]
         assert layout == "tiled,80x24,0,0{}"
@@ -503,7 +505,7 @@ class TestLayoutMethods:
             "tmux",
             "set-window-option",
             "-t",
-            "mysess:1",
+            "=mysess:1",
             "remain-on-exit",
             "on",
         ]
@@ -635,7 +637,7 @@ class TestBreakMovePane:
         runner.run.return_value = _make_result()
         backend.move_pane("%2", "mysess:1")
         argv = runner.run.call_args[0][0]
-        assert argv == ["tmux", "move-pane", "-s", "%2", "-t", "mysess:1"]
+        assert argv == ["tmux", "move-pane", "-s", "%2", "-t", "=mysess:1"]
 
 
 # ---------------------------------------------------------------------------
@@ -736,3 +738,55 @@ class TestTimeout:
         backend.kill_pane("%0")
         call_kwargs = runner.run.call_args[1]
         assert call_kwargs.get("timeout", 5.0) == 5.0
+
+
+# ---------------------------------------------------------------------------
+# Exact session targets
+# ---------------------------------------------------------------------------
+
+
+class TestExactSessionTargets:
+    @pytest.mark.parametrize(
+        ("target", "expected"),
+        [
+            ("cpsm-web:0", "=cpsm-web:0"),
+            ("cpsm-web:0.1", "=cpsm-web:0.1"),
+            ("=cpsm-web:0", "=cpsm-web:0"),
+            ("%3", "%3"),
+            ("@2", "@2"),
+            ("$1", "$1"),
+            ("main", "main"),
+            (":0", ":0"),
+        ],
+    )
+    def test_exact_target(self, target: str, expected: str) -> None:
+        assert exact_target(target) == expected
+
+    @pytest.mark.parametrize(
+        ("target", "expected"),
+        [("cpsm-web", "=cpsm-web:"), ("cpsm-web:1", "=cpsm-web:1"), ("%3", "%3")],
+    )
+    def test_pane_list_target(self, target: str, expected: str) -> None:
+        assert pane_list_target(target) == expected
+
+    @pytest.mark.parametrize(
+        ("method", "args"),
+        [
+            ("split_pane", ("s:0", "h")),
+            ("select_pane", ("s:0",)),
+            ("set_pane_title", ("s:0", "title")),
+            ("join_pane", ("%1", "s:0", "h")),
+            ("swap_panes", ("%1", "s:0")),
+            ("resize_pane", ("s:0", 80, 24)),
+            ("send_keys", ("s:0", "x")),
+            ("kill_pane", ("s:0",)),
+            ("respawn_pane", ("s:0", "true")),
+            ("capture_pane", ("s:0",)),
+        ],
+    )
+    def test_pane_commands_use_exact_session(self, method: str, args: tuple[object, ...]) -> None:
+        backend, runner = _make_backend()
+        runner.run.return_value = _make_result(_SPLIT_PANE_OUTPUT)
+        getattr(backend, method)(*args)
+        argv = runner.run.call_args[0][0]
+        assert argv[argv.index("-t") + 1] == "=s:0"

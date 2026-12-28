@@ -235,6 +235,13 @@ class MultiplexerBackend(ABC):
         """Kill *target* pane."""
         ...
 
+    def displaced_panes(self, *, wait: bool = False) -> list[str]:
+        """Report panes found outside their session scope after launch.
+
+        Backends without session scopes have none.
+        """
+        return []
+
     @abstractmethod
     def respawn_pane(
         self,

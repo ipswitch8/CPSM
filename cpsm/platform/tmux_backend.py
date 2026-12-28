@@ -7,8 +7,12 @@ Spec: §7.1, §7.2, §5.7, §5.3
 
 from __future__ import annotations
 
+import logging
 import re
 import subprocess
+import threading
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar, Literal
@@ -21,6 +25,16 @@ from cpsm.platform.base import (
     Window,
 )
 from cpsm.platform.process_runner import ProcessRunner
+from cpsm.platform.scope_isolation import (
+    PLACEMENT_RECHECK_S,
+    journal_unit_started,
+    placement_problem,
+    read_pid_cgroup,
+    scope_unit_of,
+    verify_launch,
+)
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -94,6 +108,38 @@ def _version_at_least(version_string: str, min_version: str) -> bool:
         return False
     min_major, min_minor = int(min_match.group(1)), int(min_match.group(2))
     return (major, minor) >= (min_major, min_minor)
+
+
+def session_target(name: str, rest: str = "") -> str:
+    """Return a ``-t`` target that matches session *name* exactly.
+
+    tmux resolves a bare name by prefix, so ``cpsm-web`` would reach
+    ``cpsm-web01``.  The ``=`` prefix turns that off, but window and pane
+    commands only honour it when the ``:`` is present, so it always is.
+    *rest* is the ``window`` or ``window.pane`` part.
+    """
+    return f"={name}:{rest}"
+
+
+def exact_target(target: str) -> str:
+    """Return *target* with its ``session:`` part, if any, matched exactly.
+
+    Ids (``%N``, ``@N``, ``$N``), targets that are already exact and targets
+    that name no session are returned unchanged.
+    """
+    if target.startswith(("%", "@", "$", "=")):
+        return target
+    name, separator, rest = target.partition(":")
+    if not name or not separator:
+        return target
+    return session_target(name, rest)
+
+
+def pane_list_target(target: str) -> str:
+    """Like :func:`exact_target`, where a bare name means a session."""
+    if ":" not in target and not target.startswith(("%", "@", "$", "=")):
+        return session_target(target)
+    return exact_target(target)
 
 
 # ---------------------------------------------------------------------------
@@ -185,8 +231,20 @@ class TmuxBackend(MultiplexerBackend):
         socket_path: Path | None = None,
         runner: ProcessRunner | None = None,
         tmux_binary: str = "tmux",
+        cgroup_reader: Callable[[int], str] = read_pid_cgroup,
+        unit_started: Callable[[str], bool] = journal_unit_started,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._tmux = tmux_binary
+        self._read_cgroup = cgroup_reader
+        self._unit_started = unit_started
+        self._clock = clock
+        self._sleep = sleep
+        # Launched panes awaiting their second placement check:
+        # (due time, pane id, unit, pane pid).
+        self._placements: list[tuple[float, str, str, int]] = []
+        self._placements_lock = threading.Lock()
         self._socket_path = socket_path
         self._runner = runner or ProcessRunner()
         self.capabilities: BackendCapabilities = self._probe_capabilities()
@@ -335,11 +393,11 @@ class TmuxBackend(MultiplexerBackend):
 
     def attach_session(self, name: str) -> None:
         """Attach the current terminal to *name*."""
-        self._run(["attach-session", "-t", name])
+        self._run(["attach-session", "-t", session_target(name)])
 
     def kill_session(self, name: str) -> None:
         """Kill the named session."""
-        self._run(["kill-session", "-t", name])
+        self._run(["kill-session", "-t", session_target(name)])
 
     # ------------------------------------------------------------------
     # Window management
@@ -348,13 +406,13 @@ class TmuxBackend(MultiplexerBackend):
     def list_windows(self, session: str) -> list[Window]:
         """Return all windows in *session*."""
         result = self._run(
-            ["list-windows", "-t", session, "-F", self._WINDOW_FMT],
+            ["list-windows", "-t", session_target(session), "-F", self._WINDOW_FMT],
         )
         return self._parse_windows(session, result.stdout)
 
     def new_window(self, session: str, name: str | None = None) -> Window:
         """Create a new window in *session* and return it."""
-        args = ["new-window", "-t", session, "-P", "-F", self._WINDOW_FMT]
+        args = ["new-window", "-t", session_target(session), "-P", "-F", self._WINDOW_FMT]
         if name is not None:
             args += ["-n", name]
         result = self._run(args)
@@ -365,22 +423,26 @@ class TmuxBackend(MultiplexerBackend):
 
     def kill_window(self, target: str) -> None:
         """Kill the window identified by *target*."""
-        self._run(["kill-window", "-t", target])
+        self._run(["kill-window", "-t", exact_target(target)])
 
     def select_layout(self, window: str, layout: str) -> None:
         """Apply a layout preset or custom string to *window*."""
-        self._run(["select-layout", "-t", window, layout])
+        self._run(["select-layout", "-t", exact_target(window), layout])
 
     def capture_layout(self, window: str) -> str:
-        """Return the current ``#{window_layout}`` string for *window*."""
-        result = self._run(
-            ["display-message", "-p", "-t", window, "#{window_layout}"],
-        )
+        """Return the current ``#{window_layout}`` string for *window*.
+
+        Raises if *window* does not exist, rather than returning the layout of
+        whichever window display-message falls back to.
+        """
+        target = exact_target(window)
+        self._run(["show-options", "-p", "-t", target])
+        result = self._run(["display-message", "-p", "-t", target, "#{window_layout}"])
         return result.stdout.strip()
 
     def set_window_option(self, target: str, name: str, value: str) -> None:
         """Set a window option on *target* (e.g. ``remain-on-exit on``)."""
-        self._run(["set-window-option", "-t", target, name, value])
+        self._run(["set-window-option", "-t", exact_target(target), name, value])
 
     # ------------------------------------------------------------------
     # Pane management
@@ -391,7 +453,7 @@ class TmuxBackend(MultiplexerBackend):
         if target is None:
             args = ["list-panes", "-a", "-F", self._PANE_FMT]
         else:
-            args = ["list-panes", "-t", target, "-F", self._PANE_FMT]
+            args = ["list-panes", "-t", pane_list_target(target), "-F", self._PANE_FMT]
         result = self._run(args)
         return self._parse_panes_from_fields(result.stdout, self._PANE_FIELDS)
 
@@ -414,7 +476,7 @@ class TmuxBackend(MultiplexerBackend):
             args.append("-v")
         if before:
             args.append("-b")
-        args += ["-t", target, "-P", "-F", self._SPLIT_PANE_FMT]
+        args += ["-t", exact_target(target), "-P", "-F", self._SPLIT_PANE_FMT]
         result = self._run(args)
         panes = self._parse_panes_from_fields(result.stdout, self._SPLIT_PANE_FIELDS)
         if panes:
@@ -423,7 +485,7 @@ class TmuxBackend(MultiplexerBackend):
 
     def select_pane(self, target: str) -> None:
         """Make *target* the active pane."""
-        self._run(["select-pane", "-t", target])
+        self._run(["select-pane", "-t", exact_target(target)])
 
     def set_pane_title(self, target: str, title: str) -> None:
         """Set the displayed title of *target* pane (``select-pane -T``).
@@ -434,7 +496,7 @@ class TmuxBackend(MultiplexerBackend):
         NOT a reliable identification mechanism — ownership is
         determined from ``pane_start_command`` instead.
         """
-        self._run(["select-pane", "-t", target, "-T", title])
+        self._run(["select-pane", "-t", exact_target(target), "-T", title])
 
     def join_pane(
         self,
@@ -454,7 +516,7 @@ class TmuxBackend(MultiplexerBackend):
         successful join, *src* no longer exists in its original session.
         Returns the moved Pane in its new location.
         """
-        args = ["join-pane", "-s", src, "-t", target]
+        args = ["join-pane", "-s", exact_target(src), "-t", exact_target(target)]
         args.append("-h" if direction == "h" else "-v")
         if before:
             args.append("-b")
@@ -467,11 +529,11 @@ class TmuxBackend(MultiplexerBackend):
 
     def swap_panes(self, src: str, dst: str) -> None:
         """Swap the positions of *src* and *dst* panes."""
-        self._run(["swap-pane", "-s", src, "-t", dst])
+        self._run(["swap-pane", "-s", exact_target(src), "-t", exact_target(dst)])
 
     def break_pane(self, src: str, detached: bool = True) -> Window:
         """Break *src* pane into its own window.  Returns the new window."""
-        args = ["break-pane", "-s", src]
+        args = ["break-pane", "-s", exact_target(src)]
         if detached:
             args.append("-d")
         args += ["-P", "-F", self._WINDOW_FMT]
@@ -485,11 +547,11 @@ class TmuxBackend(MultiplexerBackend):
 
     def move_pane(self, src: str, dst_window: str) -> None:
         """Move *src* pane into *dst_window*."""
-        self._run(["move-pane", "-s", src, "-t", dst_window])
+        self._run(["move-pane", "-s", exact_target(src), "-t", exact_target(dst_window)])
 
     def resize_pane(self, target: str, width: int, height: int) -> None:
         """Resize *target* pane to *width* x *height* cells."""
-        self._run(["resize-pane", "-t", target, "-x", str(width), "-y", str(height)])
+        self._run(["resize-pane", "-t", exact_target(target), "-x", str(width), "-y", str(height)])
 
     def send_keys(self, target: str, keys: str, enter: bool = True) -> None:
         """Send *keys* to *target* pane.
@@ -498,14 +560,14 @@ class TmuxBackend(MultiplexerBackend):
         interpretation by tmux's argument parser.  When *enter* is True the
         literal string ``"Enter"`` is appended as a separate argument.
         """
-        args = ["send-keys", "-t", target, keys]
+        args = ["send-keys", "-t", exact_target(target), keys]
         if enter:
             args.append("Enter")
         self._run(args)
 
     def kill_pane(self, target: str) -> None:
         """Kill *target* pane."""
-        self._run(["kill-pane", "-t", target])
+        self._run(["kill-pane", "-t", exact_target(target)])
 
     def respawn_pane(
         self,
@@ -517,12 +579,103 @@ class TmuxBackend(MultiplexerBackend):
 
         When *kill_existing* is True, ``-k`` is passed to ``respawn-pane``.
         *command* is passed as a single positional argument.
+
+        When *command* asks for a session scope, wait for the pane to be in it
+        and raise ``ScopeLaunchError`` if ``systemd-run`` failed.
         """
+        target = exact_target(target)
         args = ["respawn-pane"]
         if kill_existing:
             args.append("-k")
-        args += ["-t", target, command]
-        self._run(args)
+        unit = scope_unit_of(command)
+        if unit is None:
+            self._run([*args, "-t", target, command])
+            return
+
+        # display-message falls back to the active pane when the window or pane
+        # in *target* is missing, which would respawn some other (possibly
+        # live) pane.  show-options fails for a missing target, so check first.
+        self._run(["show-options", "-p", "-t", target])
+        # Pin the pane id, and keep a failed pane long enough to read why.  The
+        # pane-level remain-on-exit is only for that, so it is always restored.
+        pane_id = self._display(target, "#{pane_id}") or target
+        previous = self._run(
+            ["show-options", "-p", "-v", "-t", pane_id, "remain-on-exit"], check=False
+        ).stdout.strip()
+        self._run(["set-option", "-p", "-t", pane_id, "remain-on-exit", "on"], check=False)
+        respawned = False
+        try:
+            self._run([*args, "-t", pane_id, command])
+            respawned = True
+            pid = verify_launch(
+                unit,
+                pane_state=lambda: self._pane_state(pane_id),
+                capture=lambda: (
+                    self._run(
+                        ["capture-pane", "-p", "-J", "-t", pane_id, "-S", "-50"], check=False
+                    ).stdout
+                ),
+                read_cgroup=self._read_cgroup,
+                unit_started=self._unit_started,
+            )
+        finally:
+            self._restore_remain_on_exit(pane_id, previous, respawned)
+        if pid is not None:
+            with self._placements_lock:
+                due = self._clock() + PLACEMENT_RECHECK_S
+                self._placements.append((due, pane_id, unit, pid))
+
+    def _restore_remain_on_exit(self, pane_id: str, previous: str, respawned: bool) -> None:
+        """Put the pane option back, and drop a pane only it was keeping."""
+        if previous:
+            restore = ["set-option", "-p", "-t", pane_id, "remain-on-exit", previous]
+        else:
+            restore = ["set-option", "-p", "-u", "-t", pane_id, "remain-on-exit"]
+        self._run(restore, check=False)
+        if not respawned:
+            return
+        # A pane that died while the option was on stays dead after unsetting it.
+        state = self._pane_state(pane_id)
+        if state is None or not state[1]:
+            return
+        keep = self._display(pane_id, "#{remain-on-exit}")
+        if keep in ("off", "0") or (keep == "failed" and state[2] == 0):
+            self._run(["kill-pane", "-t", pane_id], check=False)
+
+    def displaced_panes(self, *, wait: bool = False) -> list[str]:
+        """Re-check launched panes once tmux's own pane move has had time to land.
+
+        Returns one message for each pane found outside its session scope.
+        Only checks that are due are made, unless *wait* is True, which sleeps
+        until all of them are.
+        """
+        with self._placements_lock:
+            if wait and self._placements:
+                remaining = max(due for due, *_ in self._placements) - self._clock()
+                if remaining > 0:
+                    self._sleep(remaining)
+            now = self._clock()
+            ready = [p for p in self._placements if wait or p[0] <= now]
+            self._placements = [p for p in self._placements if p not in ready]
+        problems: list[str] = []
+        for _due, pane_id, unit, pid in ready:
+            problem = placement_problem(unit, pid, self._pane_state(pane_id), self._read_cgroup)
+            if problem:
+                logger.error("Pane %s: %s", pane_id, problem)
+                problems.append(problem)
+        return problems
+
+    def _display(self, target: str, fmt: str) -> str:
+        result = self._run(["display-message", "-p", "-t", exact_target(target), fmt], check=False)
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    def _pane_state(self, pane_id: str) -> tuple[int | None, bool, int | None] | None:
+        """Return ``(pid, dead, exit_status)`` for *pane_id*, None if it is gone."""
+        line = self._display(pane_id, "#{pane_id}|#{pane_pid}|#{pane_dead}|#{pane_dead_status}")
+        parts = line.split("|")
+        if len(parts) != 4 or parts[0] != pane_id:
+            return None
+        return _parse_int(parts[1]), _parse_bool(parts[2]), _parse_int(parts[3])
 
     def capture_pane(self, target: str, lines: int = 200) -> str:
         """Return the last *lines* lines of output from *target* pane.
@@ -530,6 +683,6 @@ class TmuxBackend(MultiplexerBackend):
         Uses ``capture-pane -p -S -<lines>`` per §7.2.
         """
         result = self._run(
-            ["capture-pane", "-p", "-t", target, "-S", f"-{lines}"],
+            ["capture-pane", "-p", "-t", exact_target(target), "-S", f"-{lines}"],
         )
         return result.stdout

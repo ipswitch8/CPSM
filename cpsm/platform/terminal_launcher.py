@@ -24,6 +24,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 from cpsm.platform.child_env import child_env
+from cpsm.platform.scope_isolation import wrap_terminal_argv
 
 
 class TerminalLauncher(ABC):
@@ -108,6 +109,7 @@ class LocalShellLauncher(TerminalLauncher):
         that need to wait should retain the returned PID and use
         ``os.waitpid`` or pass it to StatusPoller.
         """
+        argv = wrap_terminal_argv(argv, title)
         # child_env() strips the library paths PyInstaller points at our own
         # bundle. Without it a spawned terminal resolves Qt/OpenSSL out of
         # CPSM's bundle and can fail to start outright -- konsole dies with a
@@ -229,6 +231,7 @@ class WezTermLauncher(TerminalLauncher):
         monitor_index: int | None = None,
         cwd: Path | None = None,
     ) -> int:
+        argv = wrap_terminal_argv(argv, title)
         token = _unique_token("cpsm-wezterm")
         cmd: list[str] = ["wezterm", "start", "--class", token, "--", *argv]
         proc = subprocess.Popen(cmd, cwd=cwd, close_fds=True, env=child_env())
@@ -253,6 +256,7 @@ class AlacrittyLauncher(TerminalLauncher):
         monitor_index: int | None = None,
         cwd: Path | None = None,
     ) -> int:
+        argv = wrap_terminal_argv(argv, title)
         cmd: list[str] = ["alacritty"]
         if title:
             cmd += ["--title", title]
@@ -294,6 +298,7 @@ class KittyLauncher(TerminalLauncher):
         monitor_index: int | None = None,
         cwd: Path | None = None,
     ) -> int:
+        argv = wrap_terminal_argv(argv, title)
         token = _unique_token("cpsm-kitty")
         cmd: list[str] = ["kitty", "--class", token]
         if title:
@@ -322,6 +327,7 @@ class KonsoleLauncher(TerminalLauncher):
         monitor_index: int | None = None,
         cwd: Path | None = None,
     ) -> int:
+        argv = wrap_terminal_argv(argv, title)
         cmd: list[str] = ["konsole"]
         if title:
             cmd += ["-p", f"tabtitle={title}"]
@@ -350,6 +356,7 @@ class GnomeTerminalLauncher(TerminalLauncher):
         monitor_index: int | None = None,
         cwd: Path | None = None,
     ) -> int:
+        argv = wrap_terminal_argv(argv, title)
         # Use a unique title suffix so wmctrl can pick our window out of
         # the list. The user's title remains as a prefix.
         import uuid as _uuid
@@ -380,6 +387,7 @@ class XtermLauncher(TerminalLauncher):
         monitor_index: int | None = None,
         cwd: Path | None = None,
     ) -> int:
+        argv = wrap_terminal_argv(argv, title)
         cmd: list[str] = ["xterm"]
         if title:
             cmd += ["-title", title]

@@ -713,7 +713,7 @@ class TestKillSession:
     def test_kill_session_calls_backend(self, doc_local: CpsmDocument, tmp_path: Path) -> None:
         backend = _mock_backend()
         svc = _make_service(doc_local, backend=backend, tmp_dir=tmp_path)
-        svc.kill_session("cpsm-dotfiles")
+        assert svc.kill_session("cpsm-dotfiles") is True
         backend.kill_session.assert_called_once_with("cpsm-dotfiles")
 
     def test_kill_session_logs_warning_on_error(
@@ -722,8 +722,8 @@ class TestKillSession:
         backend = _mock_backend()
         backend.kill_session.side_effect = RuntimeError("session not found")
         svc = _make_service(doc_local, backend=backend, tmp_dir=tmp_path)
-        # Should not raise
-        svc.kill_session("nonexistent")
+        # Should not raise, but must say the kill failed.
+        assert svc.kill_session("nonexistent") is False
 
     def test_close_kills_shared_session(self, doc_local: CpsmDocument, tmp_path: Path) -> None:
         backend = _mock_backend()
@@ -1571,3 +1571,16 @@ class TestExtractCpsmConnId:
         assert _extract_cpsm_conn_id("ssh user@host") is None
         assert _extract_cpsm_conn_id("") is None
         assert _extract_cpsm_conn_id("/bin/bash") is None
+
+
+class TestTerminalAttachTarget:
+    def test_attach_argv_names_the_session_exactly(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        launcher = MagicMock()
+        monkeypatch.setattr(
+            "cpsm.platform.terminal_launcher.discover_launchers", lambda: [launcher]
+        )
+        service = _make_service(CpsmDocument())
+
+        service._spawn_terminal_for_session("cpsm-web", "web")
+
+        assert launcher.spawn.call_args[0][0] == ["tmux", "attach", "-t", "=cpsm-web:"]
