@@ -8,6 +8,7 @@ Spec: §7.1, §7.5
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -54,6 +55,9 @@ class Pane:
     dead_status: int | None = (
         None  # exit status of dead pane (#{pane_dead_status}); None if unknown
     )
+    # Signal that ended a dead pane (#{pane_dead_signal}, tmux 3.3+); None if
+    # it exited by itself or tmux does not say.
+    dead_signal: int | None = None
     title: str = ""  # pane_title — set via ``select-pane -T``. CPSM tags
     # panes with ``cpsm:<connection_id>`` for user-visible labeling, but
     # running processes (claude, ssh) overwrite this via terminal escape
@@ -265,8 +269,20 @@ class MultiplexerBackend(ABC):
         return self.list_sessions()
 
     def list_panes_available(self) -> list[Pane]:
-        """The panes of every server that answers (see :meth:`list_sessions_available`)."""
+        """The panes of every server that answers, for display and polling.
+
+        Like :meth:`list_sessions_available`, and more lenient: CPSM's own
+        server is also left out, without raising, when its listing times out
+        or cannot be run.
+        """
         return self.list_panes(None)
+
+    def set_launch_listener(self, listener: Callable[[str, float], None]) -> None:
+        """Call *listener* with the command and start time of each successful respawn.
+
+        Backends that cannot report launches ignore it.
+        """
+        return None
 
     def server_problems(self) -> list[str]:
         """Describe each server that is there but answers only with errors."""
@@ -279,6 +295,10 @@ class MultiplexerBackend(ABC):
     def relocate_legacy_servers(self) -> list[str]:
         """Move old servers out of a CPSM GUI cgroup; return the units made."""
         return []
+
+    def check_server_memory(self) -> None:
+        """Look for a server holding too much memory (may run a subprocess)."""
+        return None
 
     def displaced_panes(self, *, wait: bool = False) -> list[str]:
         """Report panes found outside their session scope after launch.

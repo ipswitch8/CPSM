@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Literal
 
 from PySide6.QtCore import QByteArray, QMimeData, QPoint, QPointF, QRectF, Qt, Signal
@@ -68,6 +69,7 @@ from cpsm.services.layout_reconciler import (
     reconcile_layout_with_monitors,
 )
 from cpsm.services.monitor_service import MonitorInfo
+from cpsm.services.session_health import PRE_UPGRADE_NOTE
 
 logger = logging.getLogger(__name__)
 
@@ -116,10 +118,13 @@ _PANE_BRUSH_COLOR = QColor("#2a2a2a")
 #   amber  — dropped   (pane alive but SSH not running; reconnect-loop wait)
 #   blue   — disconnected (terminal closed, pane gone, or clean exit)
 #   red    — error     (pane died with non-zero exit code)
+#   purple — oom       (killed for memory, until the next launch)
 _PANE_PEN_CONNECTED = QColor("#22c55e")  # green
 _PANE_PEN_DROPPED = QColor("#f59e0b")  # amber
 _PANE_PEN_DISCONNECTED = QColor("#3b82f6")  # blue
 _PANE_PEN_ERROR = QColor("#ef4444")  # red
+_PANE_PEN_OOM = QColor("#a855f7")  # purple
+_OOM_LABEL = "Killed for memory"
 _PANE_EMPTY_PEN_COLOR = QColor("#555577")
 _PANE_EMPTY_BRUSH_COLOR = QColor("#111122")
 _GHOST_BRUSH_COLOR = QColor(50, 60, 80, 140)
@@ -495,6 +500,7 @@ def _draw_pane(
     connection_lookup: Callable[[str], Connection | None],
     parent_item: QGraphicsRectItem,
     status_lookup: Callable[[str], str] | None = None,
+    note_lookup: Callable[[str], str] | None = None,
 ) -> QGraphicsRectItem | None:
     """Draw a single pane rect as a child of *parent_item*.
 
@@ -515,6 +521,8 @@ def _draw_pane(
         pen_color = _PANE_PEN_DROPPED
     elif status == "error":
         pen_color = _PANE_PEN_ERROR
+    elif status == "oom":
+        pen_color = _PANE_PEN_OOM
     else:  # disconnected, untracked, unknown — blue
         pen_color = _PANE_PEN_DISCONNECTED
     pen = _make_pen(pen_color, 3.0)
@@ -553,6 +561,21 @@ def _draw_pane(
     )
     label_item.setZValue(4.0)
 
+    if status == "oom":
+        pane_rect.setToolTip(_OOM_LABEL)
+        reason_item = _add_text(scene, _OOM_LABEL, px + 2, py + ph * 0.75, _PANE_PEN_OOM)
+        reason_item.setZValue(4.0)
+
+    # Secondary marks, which leave the status colour alone.
+    note = note_lookup(cid) if note_lookup is not None else ""
+    if note:
+        pane_rect.setToolTip(note)
+        if PRE_UPGRADE_NOTE in note:
+            note_item = _add_text(
+                scene, PRE_UPGRADE_NOTE, px + 2, py + ph * 0.85, _LABEL_COLOR, font_size=6
+            )
+            note_item.setZValue(4.0)
+
     return pane_rect
 
 
@@ -566,6 +589,7 @@ def _draw_viewport(
     connection_lookup: Callable[[str], Connection | None],
     parent_item: QGraphicsRectItem,
     status_lookup: Callable[[str], str] | None = None,
+    note_lookup: Callable[[str], str] | None = None,
 ) -> QGraphicsRectItem:
     """Draw a viewport rect and its panes as children of *parent_item*."""
     vp_rect = QGraphicsRectItem(vp_x, vp_y, vp_w, vp_h, parent_item)
@@ -596,6 +620,7 @@ def _draw_viewport(
                 connection_lookup,
                 vp_rect,
                 status_lookup,
+                note_lookup,
             )
     else:
         n_panes = len(viewport.panes)
@@ -621,6 +646,7 @@ def _draw_viewport(
                     connection_lookup,
                     vp_rect,
                     status_lookup,
+                    note_lookup,
                 )
 
     return vp_rect
@@ -732,6 +758,7 @@ def _build_scene(
     monitors: list[MonitorInfo],
     connection_lookup: Callable[[str], Connection | None],
     status_lookup: Callable[[str], str] | None = None,
+    note_lookup: Callable[[str], str] | None = None,
 ) -> None:
     """Populate *scene* from *layout* and *monitors*."""
     scene.clear()
@@ -808,7 +835,16 @@ def _build_scene(
                 vp_w = (gp.w / 100.0) * bw
                 vp_h = (gp.h / 100.0) * bh
                 _draw_viewport(
-                    scene, vp_x, vp_y, vp_w, vp_h, vp, connection_lookup, mon_rect, status_lookup
+                    scene,
+                    vp_x,
+                    vp_y,
+                    vp_w,
+                    vp_h,
+                    vp,
+                    connection_lookup,
+                    mon_rect,
+                    status_lookup,
+                    note_lookup,
                 )
 
         else:
@@ -946,6 +982,7 @@ def _build_scene_with_registry(
     monitors: list[MonitorInfo],
     connection_lookup: Callable[[str], Connection | None],
     status_lookup: Callable[[str], str] | None = None,
+    note_lookup: Callable[[str], str] | None = None,
 ) -> list[_PaneRecord]:
     """Build the scene AND return a pane registry for hit-testing.
 
@@ -953,7 +990,7 @@ def _build_scene_with_registry(
     ``_PaneRecord`` objects.  The geometry calculation must stay in sync
     with ``_build_scene``.
     """
-    _build_scene(scene, layout, monitors, connection_lookup, status_lookup)
+    _build_scene(scene, layout, monitors, connection_lookup, status_lookup, note_lookup)
 
     records: list[_PaneRecord] = []
 
@@ -1344,6 +1381,8 @@ class ScreenMapWidget(QWidget):
         connection_lookup: Callable[[str], Connection | None] | None = None,
         parent: QWidget | None = None,
         status_lookup: Callable[[str], str] | None = None,
+        note_lookup: Callable[[str], str] | None = None,
+        render_pass: Callable[[], AbstractContextManager[Any]] = nullcontext,
     ) -> None:
         super().__init__(parent)
 
@@ -1355,6 +1394,9 @@ class ScreenMapWidget(QWidget):
             connection_lookup if connection_lookup is not None else lambda _: None
         )
         self._status_lookup: Callable[[str], str] | None = status_lookup
+        self._note_lookup: Callable[[str], str] | None = note_lookup
+        # Wraps each scene build, so its lookups can share one reading.
+        self._render_pass = render_pass
         self._layout_data: ScreenLayout | None = None
         self._monitors: list[MonitorInfo] = []
         self._mode: Literal["live", "preview"] = "live"
@@ -2040,13 +2082,15 @@ class ScreenMapWidget(QWidget):
             self._pane_registry = []
             self._ghost_registry = []
             return
-        self._pane_registry = _build_scene_with_registry(
-            self._scene,
-            self._layout_data,
-            self._monitors,
-            self._connection_lookup,
-            self._status_lookup,
-        )
+        with self._render_pass():
+            self._pane_registry = _build_scene_with_registry(
+                self._scene,
+                self._layout_data,
+                self._monitors,
+                self._connection_lookup,
+                self._status_lookup,
+                self._note_lookup,
+            )
         self._ghost_registry = _collect_ghost_records(self._layout_data, self._monitors)
         self._view.fitInView(self._scene.itemsBoundingRect(), Qt.AspectRatioMode.KeepAspectRatio)
 
@@ -2131,13 +2175,15 @@ class ScreenMapWidget(QWidget):
 
             # Build pane registry only for edit target (or all if no target set)
             if is_edit and self._edit_target_id == gid:
-                registry = _build_scene_with_registry(
-                    QGraphicsScene(),  # throw-away scene — we only want the registry
-                    layout,
-                    self._monitors,
-                    self._connection_lookup,
-                    self._status_lookup,
-                )
+                with self._render_pass():
+                    registry = _build_scene_with_registry(
+                        QGraphicsScene(),  # throw-away scene — we only want the registry
+                        layout,
+                        self._monitors,
+                        self._connection_lookup,
+                        self._status_lookup,
+                        self._note_lookup,
+                    )
                 self._pane_registry = registry
                 self._ghost_registry = _collect_ghost_records(layout, self._monitors)
 

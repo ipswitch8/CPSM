@@ -16,12 +16,13 @@ import subprocess
 import tempfile
 import uuid
 from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from cpsm.platform import scope_isolation, terminal_launcher, tmux_server
+from cpsm.platform import scope_isolation, slice_unit, terminal_launcher, tmux_server
 
 _TERMINALS = frozenset(
     {"wezterm", "alacritty", "kitty", "konsole", "gnome-terminal", "xterm", "wt", "wt.exe"}
@@ -47,6 +48,20 @@ def spawned_terminals(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     guarded.Popen = _popen
     monkeypatch.setattr(terminal_launcher, "subprocess", guarded)
     return launched
+
+
+@pytest.fixture(autouse=True)
+def slice_reloads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[list[str]]:
+    """Keep cpsm.slice out of the user's unit directory, and systemctl unrun."""
+    calls: list[list[str]] = []
+
+    def _fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(slice_unit, "default_unit_dir", lambda: tmp_path / "systemd-user")
+    monkeypatch.setattr(slice_unit, "_run_systemctl", _fake)
+    return calls
 
 
 @pytest.fixture(autouse=True)

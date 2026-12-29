@@ -17,7 +17,7 @@ from typing import Any
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap
 
-from cpsm.data.schema import CpsmDocument
+from cpsm.data.schema import SESSION_CAP_KEYS, CpsmDocument
 
 logger = logging.getLogger(__name__)
 
@@ -254,6 +254,11 @@ def _merge_model_into_raw(document: CpsmDocument, raw: CommentedMap) -> None:
     for key in _DOC_FOLDER_KEYS:
         if key not in plain and key in raw:
             del raw[key]
+    settings = raw.get("settings")
+    if settings is not None:
+        for key in SESSION_CAP_KEYS:
+            if key in settings and key not in plain.get("settings", {}):
+                del settings[key]
 
 
 _DOC_FOLDER_KEYS = ("connection_folders", "group_folders")

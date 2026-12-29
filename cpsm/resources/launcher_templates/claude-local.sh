@@ -31,12 +31,45 @@ _connect() {
     fi
 }
 
+# Where the kernel's OOM-kill counter for this shell's cgroup is read from.
+_PROC_CGROUP=/proc/self/cgroup
+_CGROUP_ROOT=/sys/fs/cgroup
+
+# Print that counter; print nothing where it cannot be read.
+_oom_kills() {
+    local line path="" name value
+    [ -r "${_PROC_CGROUP}" ] || return 0
+    while IFS= read -r line; do
+        case "${line}" in 0::*) path="${line#0::}" ;; esac
+    done < "${_PROC_CGROUP}"
+    [ -n "${path}" ] && [ -r "${_CGROUP_ROOT}${path}/memory.events" ] || return 0
+    while read -r name value; do
+        if [ "${name}" = "oom_kill" ]; then echo "${value}"; fi
+    done < "${_CGROUP_ROOT}${path}/memory.events"
+}
+
+# $1 = exit status, $2 = the counter before the run.  True for status 137
+# (SIGKILL) unless a readable counter shows that the OOM killer did nothing.
+_was_oom_kill() {
+    local after
+    [ "$1" -eq 137 ] || return 1
+    after=$(_oom_kills)
+    [ -z "$2" ] || [ -z "${after}" ] || [ "${after}" -gt "$2" ]
+}
+
 # [r/s/q] reconnect loop — mirrors claude-multi-manager.sh
+# Not offered after an OOM kill: the launcher exits with 137 so that the tile
+# can show "killed for memory".
 while true; do
+    _oom_before=$(_oom_kills)
     _connect
     _result=$?
 
     echo ""
+    if _was_oom_kill "${_result}" "${_oom_before}"; then
+        echo "Claude was killed by the out-of-memory killer (exit: 137)."
+        exit 137
+    fi
     if [ "${_result}" -eq 0 ]; then
         echo "Session ended normally"
     else

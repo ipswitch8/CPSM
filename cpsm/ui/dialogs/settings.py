@@ -15,12 +15,15 @@ Binds every field of the Settings model to a type-correct widget:
   - layout_conflict_default → QComboBox
   - layout_preserve_on_remove → QCheckBox
   - log_level              → QComboBox
+  - session_memory_max_mb  → QSpinBox (minimum means automatic)
+  - session_swap_max_mb    → QSpinBox (minimum means automatic)
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -61,6 +64,7 @@ _TERMINAL_OPTIONS = [
 _SSH_BINARY_OPTIONS = ["auto", "openssh", "plink"]
 _CONFLICT_OPTIONS = ["move", "keep", "error"]
 _LOG_LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR"]
+_MIN_MEMORY_MB = 256
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +192,33 @@ class SettingsDialog(QDialog):
 
         layout.addWidget(misc_box)
 
+        # ----- Per-session memory caps -----
+        caps_box = QGroupBox("Session Memory Limits")
+        caps_box.setObjectName("group_session_caps")
+        caps_form = QFormLayout(caps_box)
+        self._spin_memory = self._cap_spin(
+            "spin_session_memory_max_mb",
+            "Session memory limit in MB",
+            0,
+            "Automatic (about 40% of RAM)",
+        )
+        caps_form.addRow("Memory per session:", self._spin_memory)
+        self._spin_swap = self._cap_spin(
+            "spin_session_swap_max_mb",
+            "Session swap limit in MB",
+            -1,
+            "Automatic (up to 2048 MB)",
+        )
+        caps_form.addRow("Swap per session:", self._spin_swap)
+        self._caps_error = QLabel()
+        self._caps_error.setObjectName("label_session_caps_error")
+        self._caps_error.setAccessibleName("Session limit error")
+        self._caps_error.setTextFormat(Qt.TextFormat.PlainText)
+        self._caps_error.setStyleSheet("color: #ef4444;")
+        self._caps_error.hide()
+        caps_form.addRow(self._caps_error)
+        layout.addWidget(caps_box)
+
         # ----- Button box -----
         self._buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -199,6 +230,24 @@ class SettingsDialog(QDialog):
 
         # Populate from model
         self._load_settings()
+
+    def _cap_spin(self, name: str, accessible: str, automatic: int, text: str) -> QSpinBox:
+        """A MiB spin box whose minimum, *automatic*, means "not set"."""
+        spin = QSpinBox()
+        spin.setObjectName(name)
+        spin.setAccessibleName(accessible)
+        spin.setRange(automatic, 64 * 1024**2)
+        spin.setSingleStep(256)
+        spin.setSuffix(" MB")
+        spin.setSpecialValueText(text)
+        return spin
+
+    def _cap_values(self) -> tuple[int | None, int | None]:
+        memory, swap = (
+            None if spin.value() == spin.minimum() else spin.value()
+            for spin in (self._spin_memory, self._spin_swap)
+        )
+        return memory, swap
 
     # ------------------------------------------------------------------
     # Load / save
@@ -237,6 +286,13 @@ class SettingsDialog(QDialog):
         # Numeric
         self._spin_poll.setValue(max(1000, min(30000, s.status_poll_interval_ms)))
 
+        # Session caps
+        for spin, value in (
+            (self._spin_memory, s.session_memory_max_mb),
+            (self._spin_swap, s.session_swap_max_mb),
+        ):
+            spin.setValue(spin.minimum() if value is None else value)
+
         # Combos
         idx = self._combo_conflict.findText(s.layout_conflict_default)
         self._combo_conflict.setCurrentIndex(max(0, idx))
@@ -254,7 +310,10 @@ class SettingsDialog(QDialog):
             (k for k, rb in self._ssh_radios.items() if rb.isChecked()),
             "auto",
         )
+        memory, swap = self._cap_values()
         return {
+            "session_memory_max_mb": memory,
+            "session_swap_max_mb": swap,
             "default_multiplexer": mux,
             "default_terminal": self._combo_terminal.currentText(),
             "ssh_binary": ssh_bin,
@@ -270,6 +329,15 @@ class SettingsDialog(QDialog):
     def _on_accept(self) -> None:
         """Write widget values back to the Settings model and accept."""
         s = self._settings
+        memory, swap = self._cap_values()
+        if memory is not None and memory < _MIN_MEMORY_MB:
+            self._caps_error.setText(
+                f"A session needs at least {_MIN_MEMORY_MB} MB (0 means automatic)."
+            )
+            self._caps_error.show()
+            return
+        s.session_memory_max_mb = memory
+        s.session_swap_max_mb = swap
         # Use object.__setattr__ to bypass mypy Literal type checks on Pydantic model fields.
         # Runtime validation is still enforced by the model on the next save/load cycle.
         object.__setattr__(

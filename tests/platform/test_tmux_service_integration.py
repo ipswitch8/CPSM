@@ -1497,3 +1497,40 @@ def test_an_own_server_that_refuses_is_not_replaced_or_emptied(servers: Servers)
     assert servers.dedicated().server_pid() == server
     assert _running(healthy) == before
     assert [s.name for s in healthy.list_sessions()] == ["cpsm-old"]
+
+
+def test_later_windows_of_a_group_keep_a_failed_launcher_pane(servers: Servers) -> None:
+    """Window 0 keeps dead panes; without this a 137 elsewhere is never seen."""
+    doc = _document()
+    (monitor,) = doc.screen_layouts[0].monitors
+    first = monitor.viewports[0].model_copy(
+        update={
+            "panes": [Pane(connection_id="old")],
+            "geometry_pct": GeometryPct(x=0, y=0, w=50, h=100),
+        }
+    )
+    second = first.model_copy(
+        update={
+            "id": "vp2",
+            "panes": [Pane(connection_id="other")],
+            "geometry_pct": GeometryPct(x=50, y=0, w=50, h=100),
+        }
+    )
+    layout = doc.screen_layouts[0].model_copy(
+        update={"monitors": [Monitor(viewports=[first, second])]}
+    )
+    doc = doc.model_copy(update={"screen_layouts": [layout]})
+    backend = servers.router()
+    service = _service(backend, doc, servers.tmp)
+
+    def _kept(session: str) -> str:
+        argv = ["tmux", "-L", servers.socket, "show-options", "-wv", "-t", f"={session}:1"]
+        return _run(*argv, "remain-on-exit").stdout.strip()
+
+    assert service.launch_group(doc, "grp").success
+    (session,) = [s.name for s in backend.list_sessions()]
+    assert _kept(session) == "failed"  # a window made by a first launch
+
+    backend.kill_window(f"{session}:1")
+    assert service.launch_group(doc, "grp").success
+    assert _kept(session) == "failed"  # and one added back by a reconcile

@@ -66,6 +66,10 @@ settings:
   layout_conflict_default: move       # move|keep|error
   layout_preserve_on_remove: true     # empty-slot placeholder vs kill+redistribute
   log_level: INFO
+  # session_memory_max_mb: 6144       # optional, >=256; unset = about 40% of RAM
+  # session_swap_max_mb: 2048         # optional, >=0; unset = min(2048, memory/3)
+  # The two session_* keys are written only when set: builds older than them
+  # reject unknown settings (extra="forbid") and would not load the file.
 
 ssh_keys:
   - id: key-prod-2026
@@ -437,6 +441,19 @@ All queries use `-F` pipe-delimited format strings. ProcessRunner.run([...], tim
 - Known issue (older than this work): in live mode the screen map passes its own `__pane_N` serials to the pane drag handler, which expects tmux pane ids, so dragging one pane onto another does not reach tmux.
 - On a legacy server CPSM kills a pane or session only on an explicit user action (stop, reconnect, kill pane, remove pane, or a drop that replaces a pane). Group launch, single launch and the dead-pane reaper leave legacy panes in place.
 - Attach: `tmux -L <socket> attach -t =<session>:`, with the socket that owns the session.
+
+#### Memory caps and OOM reporting (Linux)
+
+- `cpsm.slice` (`MemoryMax` about 65% of RAM, `MemorySwapMax` 3/8 of RAM, `ManagedOOMSwap=kill`, `ManagedOOMMemoryPressure=kill`, `ManagedOOMMemoryPressureLimit=80%`) is written to the user unit directory at startup (GUI and CLI) when isolation works, followed by `daemon-reload` only if it changed. A file without CPSM's header and matching hash is the user's: it is left alone with a warning.
+- Session caps come from `settings.session_memory_max_mb` / `session_swap_max_mb`, else from RAM. `MemoryHigh` is never set.
+- Each poll reads the cgroup and `memory.events` of every launcher pane. A pane on CPSM's own server, launched by CPSM, that is outside a `cpsm-session-*.scope` for 3 s or more is flagged like a dropped connection.
+- Sessions on a legacy server (`~<n>` pane ids), moved or not, were started before the upgrade. They are never flagged for that: they keep their real status, with a separate mark (sidebar `ⓘ`, a line on the screen map tile) and the tooltip "not isolated (started before upgrade)". Running ones are never interrupted. The reason a session is not isolated is logged once per session.
+- "Killed for memory" is recorded per connection from `memory.events` `oom_kill`, from the user journal's OOM lines (the only trace once a scope is collected; only the user manager's own entries are read, matched on the fields journald sets itself: `_TRANSPORT=journal`, `_SYSTEMD_USER_UNIT=init.scope`, `_COMM=systemd`), or from a claude launcher pane dead with status 137. It outlives the pane and is cleared by the connection's next successful launch, or by "Clear memory warning" in the connection's or tile's context menu, which does nothing to the session. This state is held in memory only: after CPSM restarts, the warning of a session that has ended is gone (unless its dead pane is still there with status 137), and a session still running whose scope counts an `oom_kill` above zero shows the warning again, even if it was cleared before. A later error or drop is shown instead of it, and the kill stays in the tooltip. A dead pane counts as the kill itself only with exit status 137 or signal 9 (`#{pane_dead_signal}`, tmux 3.3+). Where tmux reports neither status nor signal, as before 3.3, any such death still shows as "Killed for memory". `Result=oom-kill` is never set for these scopes (`SESSION-SCOPE-PROBE.md`).
+- `claude-local` and `claude-remote` exit 137 without the `[r/s/q]` prompt after status 137, unless a readable `oom_kill` counter shows no kill. The remote helper does the same instead of dropping to a shell, and tells the launching side with exit status 86; a 137 from `ssh` itself keeps the prompt, and nothing done in the fallback shell can produce 86.
+- Known limit: if a subprocess of claude was OOM-killed and claude is later ended with SIGKILL for another reason in the same run, the launcher cannot tell the two apart and takes it for an OOM kill.
+- Known limit: `sudo -i` may put claude in a logind session scope of its own, where the launcher's counter does not see the kill. Sessions run as another user are handled in phase 5.
+- Windows CPSM adds to a session after window 0 get `remain-on-exit failed` (tmux 3.2 or later), so that a launcher exit status of 137 is seen before the pane goes. Pane options are not changed. A window made by dragging a pane out of another does not get it; there the counter or journal is the evidence. tmux 3.4 can show a pane dead before it has reaped it, with no status or signal: a listing that finds one runs `run-shell true` and lists once more, and the reaper leaves such a pane until its status shows or for four passes (removing it on the fifth, about 12 s later). Such dead panes are removed by the GUI's reaper; with CLI-only use they stay until the GUI next runs or the session is stopped.
+- The server unit's `memory.current` above 64 MB raises an alert. inotify watch usage is logged at GUI startup when scope isolation is available (a warning from 80% of `fs.inotify.max_user_watches`).
 
 ### 7.3 itmux (Windows): tmux-compatible; pixel vs cell geometry; sockets via named pipes.
 

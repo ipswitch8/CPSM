@@ -17,8 +17,10 @@ from pydantic import (
     ConfigDict,
     Discriminator,
     Field,
+    SerializerFunctionWrapHandler,
     Tag,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -147,6 +149,9 @@ def _validate_id_slug(value: str, field_name: str = "id") -> str:
 # ---------------------------------------------------------------------------
 
 
+SESSION_CAP_KEYS = ("session_memory_max_mb", "session_swap_max_mb")
+
+
 class Settings(BaseModel):
     """Global CPSM settings (§2.2 settings block)."""
 
@@ -164,6 +169,19 @@ class Settings(BaseModel):
     layout_conflict_default: Literal["move", "keep", "error"] = "move"
     layout_preserve_on_remove: bool = True
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    # Per-session caps in MiB; None means automatic (from physical RAM).  Left
+    # out of the file when unset, because builds without these fields reject a
+    # config that has them (extra="forbid").
+    session_memory_max_mb: int | None = Field(default=None, ge=256, le=64 * 1024**2)
+    session_swap_max_mb: int | None = Field(default=None, ge=0, le=64 * 1024**2)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_caps(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        for key in SESSION_CAP_KEYS:
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 # ---------------------------------------------------------------------------

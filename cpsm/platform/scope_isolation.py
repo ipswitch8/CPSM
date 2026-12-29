@@ -16,6 +16,7 @@ services, controllers and backends can all use it.
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import logging
 import os
@@ -41,15 +42,18 @@ __all__ = [
     "SessionCaps",
     "activate",
     "active_isolation",
+    "configure_caps",
     "deactivate",
     "is_tmux_attach_only",
     "journal_unit_started",
     "placement_problem",
+    "read_meminfo",
     "renew_unit",
     "safe_description",
     "scope_unit_of",
     "session_unit_name",
     "set_active",
+    "total_ram_bytes",
     "verify_launch",
     "wrap_terminal_argv",
 ]
@@ -63,6 +67,7 @@ _UNIT_PREFIX = "cpsm-session-"
 # systemd limits unit names to 255 characters; leave room for prefix and suffix.
 _MAX_ID_CHARS = 160
 _MAX_DESCRIPTION_CHARS = 200
+_MIB = 1024**2
 _GIB = 1024**3
 _MEMORY_FRACTION = 0.40
 _SWAP_CEILING = 2 * _GIB
@@ -94,8 +99,21 @@ class ScopeLaunchError(RuntimeError):
 # ---------------------------------------------------------------------------
 
 
-def _read_proc_meminfo() -> str:
+def read_meminfo() -> str:
+    """Return the text of ``/proc/meminfo``."""
     return Path("/proc/meminfo").read_text(encoding="ascii", errors="replace")
+
+
+def total_ram_bytes(meminfo: Callable[[], str] = read_meminfo) -> int | None:
+    """Return the size of physical RAM, or None if it cannot be read."""
+    try:
+        match = re.search(r"^MemTotal:\s+(\d+)\s+kB", meminfo(), re.MULTILINE)
+    except OSError as exc:
+        logger.warning("Could not read physical RAM size: %s", exc)
+        return None
+    if match is None or int(match.group(1)) <= 0:
+        return None
+    return int(match.group(1)) * 1024
 
 
 @dataclass(frozen=True)
@@ -106,17 +124,25 @@ class SessionCaps:
     memory_swap_max: int
 
     @classmethod
-    def from_meminfo(cls, meminfo: Callable[[], str] = _read_proc_meminfo) -> SessionCaps:
+    def from_meminfo(cls, meminfo: Callable[[], str] = read_meminfo) -> SessionCaps:
         """Return ~40% of physical RAM, with swap ``min(2 GiB, memory_max / 3)``."""
-        memory_max = _FALLBACK_MEMORY_MAX
-        try:
-            match = re.search(r"^MemTotal:\s+(\d+)\s+kB", meminfo(), re.MULTILINE)
-        except OSError as exc:
-            logger.warning("Could not read physical RAM size: %s", exc)
-            match = None
-        if match and int(match.group(1)) > 0:
-            memory_max = int(int(match.group(1)) * 1024 * _MEMORY_FRACTION)
-        return cls(memory_max, min(_SWAP_CEILING, memory_max // 3))
+        return cls.configured(None, None, meminfo)
+
+    @classmethod
+    def configured(
+        cls,
+        memory_mb: int | None,
+        swap_mb: int | None,
+        meminfo: Callable[[], str] = read_meminfo,
+    ) -> SessionCaps:
+        """Return the caps for the settings' values in MiB, None meaning automatic."""
+        if memory_mb is None:
+            ram = total_ram_bytes(meminfo)
+            memory_max = _FALLBACK_MEMORY_MAX if ram is None else int(ram * _MEMORY_FRACTION)
+        else:
+            memory_max = memory_mb * _MIB
+        swap = min(_SWAP_CEILING, memory_max // 3) if swap_mb is None else swap_mb * _MIB
+        return cls(memory_max, swap)
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +214,7 @@ class ScopeIsolation:
     """Builds ``systemd-run --user --scope`` invocations with fixed caps."""
 
     caps: SessionCaps
+    slice_name: str = _SLICE
 
     def argv(self, unit: str, description: str) -> list[str]:
         """Return the ``systemd-run`` argv up to and including ``--``."""
@@ -197,7 +224,7 @@ class ScopeIsolation:
             "--scope",
             "--quiet",
             "--collect",
-            f"--slice={_SLICE}",
+            f"--slice={self.slice_name}",
             f"--unit={unit}",
             "-p",
             f"MemoryMax={self.caps.memory_max}",
@@ -240,6 +267,8 @@ class IsolationStatus:
 Runner = Callable[[list[str]], "subprocess.CompletedProcess[str]"]
 
 _active: ScopeIsolation | None = None
+# What was activated, before any caps from the settings.
+_automatic: ScopeIsolation | None = None
 
 
 def _platform() -> str:
@@ -261,15 +290,14 @@ def _run_probe(argv: list[str]) -> subprocess.CompletedProcess[str]:
 def activate(
     *,
     runner: Runner | None = None,
-    meminfo: Callable[[], str] = _read_proc_meminfo,
+    meminfo: Callable[[], str] = read_meminfo,
 ) -> IsolationStatus:
     """Probe ``systemd-run`` and, if it works, wrap every later launch.
 
     The probe runs ``true`` with the same properties as a real launch, so an
     unsupported property is found here rather than in a user's pane.
     """
-    global _active
-    _active = None
+    set_active(None)
     if not _platform().startswith("linux"):
         return IsolationStatus(supported=False, available=False)
 
@@ -281,7 +309,7 @@ def activate(
         reason = str(exc)
     else:
         if result.returncode == 0:
-            _active = isolation
+            set_active(isolation)
             return IsolationStatus(supported=True, available=True)
         reason = (result.stderr or "").strip() or f"systemd-run exited {result.returncode}"
     logger.warning("%s (%s)", ISOLATION_WARNING, reason)
@@ -294,9 +322,29 @@ def active_isolation() -> ScopeIsolation | None:
 
 
 def set_active(isolation: ScopeIsolation | None) -> None:
-    """Replace the isolation applied to launches (tests)."""
+    """Replace the isolation applied to launches."""
+    global _active, _automatic
+    _active = _automatic = isolation
+
+
+def configure_caps(
+    memory_mb: int | None,
+    swap_mb: int | None,
+    meminfo: Callable[[], str] = read_meminfo,
+) -> None:
+    """Apply the settings' session caps (MiB) to later launches.
+
+    None for a value restores its automatic default.  Does nothing while
+    launches are not isolated.
+    """
     global _active
-    _active = isolation
+    if _automatic is None:
+        return
+    if memory_mb is None and swap_mb is None:
+        _active = _automatic
+        return
+    caps = SessionCaps.configured(memory_mb, swap_mb, meminfo)
+    _active = dataclasses.replace(_automatic, caps=caps)
 
 
 def deactivate() -> None:
@@ -335,7 +383,8 @@ def wrap_terminal_argv(argv: list[str], title: str) -> list[str]:
     isolation = _active
     if isolation is None or is_tmux_attach_only(argv):
         return argv
-    return [*isolation.argv(session_unit_name("terminal"), f"CPSM terminal: {title}"), *argv]
+    # "_" cannot occur in a connection id, so this is never taken for a session.
+    return [*isolation.argv(session_unit_name("_terminal"), f"CPSM terminal: {title}"), *argv]
 
 
 # ---------------------------------------------------------------------------
@@ -350,10 +399,13 @@ _FAILURE_RE = re.compile(
 )
 
 
-def read_pid_cgroup(pid: int) -> str:
+def read_pid_cgroup(pid: int, proc_root: Path = Path("/proc")) -> str:
     """Return the contents of ``/proc/<pid>/cgroup``, or "" if unreadable."""
+    # A plain string path: this runs for every pane on every poll, and pathlib
+    # interns each new component.
     try:
-        return Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace")
+        with open(f"{proc_root}/{pid}/cgroup", encoding="utf-8", errors="replace") as handle:
+            return handle.read()
     except OSError:
         return ""
 

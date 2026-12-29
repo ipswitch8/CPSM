@@ -35,8 +35,12 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 from cpsm import version_string
+
+if TYPE_CHECKING:
+    from cpsm.data.schema import CpsmDocument
 
 __all__ = ["dispatch"]
 
@@ -328,12 +332,25 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 def _activate_isolation() -> None:
     """Probe for per-session scopes; warn when launches will not be isolated."""
-    from cpsm.platform import scope_isolation
+    from cpsm.platform import scope_isolation, slice_unit
 
     status = scope_isolation.activate()
     if status.warning:
         # stderr, so --json output on stdout stays parseable.
         print(f"WARNING: {status.warning}", file=sys.stderr)
+    if status.available:
+        problem = slice_unit.install_slice()
+        if problem:
+            print(f"WARNING: {problem}", file=sys.stderr)
+
+
+def _apply_session_caps(doc: CpsmDocument) -> None:
+    """Make later launches use the config's session memory caps."""
+    from cpsm.platform import scope_isolation
+
+    scope_isolation.configure_caps(
+        doc.settings.session_memory_max_mb, doc.settings.session_swap_max_mb
+    )
 
 
 def _report_placement(svc: SimpleNamespace) -> None:
@@ -392,6 +409,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
     effective_group_id: str | None = group_id if isolation == "per-group" else None
 
     try:
+        _apply_session_caps(doc)
         result = svc.session.launch(doc, args.connection_id, group_id=effective_group_id)
         _report_placement(svc)
     except Exception as exc:
@@ -483,6 +501,7 @@ def cmd_launch_group(args: argparse.Namespace) -> int:
         return EXIT_NOT_FOUND
 
     try:
+        _apply_session_caps(doc)
         result = svc.session.launch_group(doc, args.group_id)
         _report_placement(svc)
     except Exception as exc:
@@ -589,6 +608,7 @@ def cmd_launch_scene(args: argparse.Namespace) -> int:
         return EXIT_NOT_FOUND
 
     try:
+        _apply_session_caps(doc)
         result = svc.session.launch_scene(doc, args.scene_id)
         _report_placement(svc)
     except Exception as exc:

@@ -1602,3 +1602,53 @@ def test_no_terminal_for_a_backend_that_gives_no_attach_command(
 
     assert spawned_terminals == []
     assert "no terminal opened" in caplog.text
+
+
+class TestReaperWaitsForTheExitStatus:
+    """A pane tmux has not reaped yet has no status; killing it would lose it."""
+
+    def _status(
+        self, pane_id: str = "%5", code: int | None = None, signal: int | None = None
+    ) -> Any:
+        from datetime import UTC, datetime
+
+        from cpsm.workers.status_poller import PaneState, PaneStatus
+
+        return PaneStatus(
+            pane_id=pane_id,
+            session="cpsm-web",
+            state=PaneState.ERROR,
+            last_seen=datetime.now(tz=UTC),
+            exit_code=code,
+            last_output_tail=None,
+            exit_signal=signal,
+        )
+
+    def _service(self) -> tuple[Any, Any]:
+        from cpsm.data.schema import CpsmDocument
+
+        backend = _mock_backend()
+        return _make_service(CpsmDocument(), backend=backend), backend
+
+    def test_it_is_reaped_only_on_the_fifth_pass_without_a_status(self) -> None:
+        service, backend = self._service()
+
+        assert [service.cleanup_dead_panes([self._status()]) for _ in range(5)] == [0, 0, 0, 0, 1]
+        assert backend.kill_pane.call_count == 1
+
+    @pytest.mark.parametrize(("code", "signal"), [(137, None), (None, 9)])
+    def test_it_is_reaped_as_soon_as_it_is_known(
+        self, code: int | None, signal: int | None
+    ) -> None:
+        service, _backend = self._service()
+        assert service.cleanup_dead_panes([self._status()]) == 0
+
+        assert service.cleanup_dead_panes([self._status(code=code, signal=signal)]) == 1
+
+    def test_passes_are_counted_per_pane_and_forgotten_with_it(self) -> None:
+        service, _backend = self._service()
+        for _ in range(4):
+            service.cleanup_dead_panes([self._status("%5")])
+        service.cleanup_dead_panes([])  # gone by other means
+        # The same id again, on a restarted server, starts from nothing.
+        assert service.cleanup_dead_panes([self._status("%5"), self._status("%6")]) == 0

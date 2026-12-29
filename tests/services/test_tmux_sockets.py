@@ -94,12 +94,59 @@ def test_server_memory_alert(memory: str, alerted: bool) -> None:
     backend = TmuxBackend(socket_name="s", dedicated=True, runner=runner, clock=lambda: now[0])
     scope_isolation.set_active(ScopeIsolation(SessionCaps(1, 0)))
 
-    problems = backend.displaced_panes()
+    def looked() -> list[str]:
+        backend.check_server_memory()  # the poller thread's part
+        return backend.displaced_panes()  # the GUI thread's part
+
+    problems = looked()
 
     assert bool(problems) is alerted
-    assert backend.displaced_panes() == []  # not looked at again so soon
+    assert looked() == []  # not looked at again so soon
     now[0] += 61
-    assert bool(backend.displaced_panes()) is alerted
+    assert bool(looked()) is alerted
+
+
+def _systemctl_calls(runner: MagicMock) -> int:
+    return sum(call.args[0][0] == "systemctl" for call in runner.run.call_args_list)
+
+
+@pytest.mark.parametrize("wait", [False, True])
+def test_only_a_waiting_caller_runs_systemctl_for_the_server_memory(wait: bool) -> None:
+    """The GUI never waits; the CLI does, and has no poller to look for it."""
+    runner = MagicMock()
+    runner.run.side_effect = lambda argv, **kw: _done(
+        "tmux 3.4" if argv[-1] == "-V" else f"{100 * 1024**2}\n"
+    )
+    backend = TmuxBackend(socket_name="s", dedicated=True, runner=runner)
+    scope_isolation.set_active(ScopeIsolation(SessionCaps(1, 0)))
+
+    problems = backend.displaced_panes(wait=wait)
+
+    assert bool(problems) is wait
+    assert _systemctl_calls(runner) == int(wait)
+
+
+def test_the_poller_thread_looks_at_the_server_memory(qapp) -> None:
+    import threading
+
+    from cpsm.workers.status_poller import StatusPoller
+
+    seen: list[threading.Thread] = []
+    backend = MagicMock()
+    backend.list_panes.return_value = []
+    backend.list_sessions.return_value = []
+    poller = StatusPoller(backend, interval_ms=10)
+    backend.check_server_memory.side_effect = lambda: (
+        seen.append(threading.current_thread()),
+        poller.stop(),
+    )
+
+    poller.start()
+    stopped = poller.wait(3000)
+    poller.stop()
+    assert poller.wait(5000)
+
+    assert stopped and seen[0] is not threading.main_thread()
 
 
 @pytest.mark.parametrize("current", ["", "other", "default", "dedicated"])
@@ -803,3 +850,33 @@ def test_a_launch_that_loses_the_exiting_server_tries_again(reply: str) -> None:
     _dedicated(runner).new_session("cpsm-web", 200, 50)
 
     assert len(sent) == 2
+
+
+@pytest.mark.parametrize(
+    ("memory", "alerted"), [(64 * 1024**2, False), (64 * 1024**2 + 1, True)], ids=["at", "over"]
+)
+def test_the_server_alert_starts_just_over_64_mb(memory: int, alerted: bool) -> None:
+    runner = MagicMock()
+    runner.run.side_effect = lambda argv, **kw: _done(f"{memory}\n")
+
+    assert (tmux_server.server_memory_problem("s", runner) is not None) is alerted
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [subprocess.TimeoutExpired(["tmux"], 5.0), FileNotFoundError("tmux"), OSError("no")],
+    ids=["timeout", "missing", "cannot-run"],
+)
+def test_listing_available_panes_leaves_out_an_own_server_that_cannot_answer(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    legacy = _Server(broken=False)
+    backend = _own(_Server(), legacy)
+
+    def _fail(target: str | None = None) -> list[object]:
+        raise failure
+
+    monkeypatch.setattr(backend.primary, "list_panes", _fail)
+
+    assert backend.list_panes_available() == []
+    assert "list-panes" in legacy.commands(), "the legacy server was not asked"

@@ -161,8 +161,37 @@ Every id must match `^[a-z0-9][a-z0-9-]{1,62}$`.
 | `layout_conflict_default` | `move` | `move` / `keep` / `error` when re-launching with a different layout |
 | `layout_preserve_on_remove` | `true` | Removing a pane leaves an empty placeholder so neighbors don't shift |
 | `log_level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
+| `session_memory_max_mb` | unset (about 40% of RAM) | Memory cap of each session, at least 256. Linux with systemd user scopes |
+| `session_swap_max_mb` | unset (a third of the memory cap, at most 2048) | Swap cap of each session; `0` allows none |
 
 All of these are editable from **Tools → Settings**.
+
+**Older builds:** CPSM rejects settings it does not know. A config that sets
+`session_memory_max_mb` or `session_swap_max_mb` does not load in a build from
+before these two keys existed. Unset keys are never written, so a config that
+leaves both automatic stays loadable everywhere.
+
+### Memory limits on Linux
+
+- Every session runs in its own capped systemd scope. New caps apply to the
+  next launch, not to running sessions.
+- All sessions together are capped by `cpsm.slice` (about 65% of RAM), which
+  CPSM writes to `~/.config/systemd/user/`. Edit that file and CPSM leaves it
+  alone from then on, and says so.
+- A tile shows **Killed for memory** after the OOM killer acted in a session,
+  until the connection is launched again or you choose **Clear memory
+  warning** from its context menu. CPSM keeps this in memory only: restart it
+  and the warning of an ended session is gone, while a session that is still
+  running and has had an OOM kill shows it again, even if you had cleared it.
+- When `claude` itself is what was killed, the `claude-local` and
+  `claude-remote` launchers exit instead of offering to reconnect. For a
+  remote session without a readable counter, any SIGKILL of claude (exit 137)
+  is taken for an OOM kill.
+- A session found outside its scope is flagged amber, like a dropped
+  connection.
+- Sessions started before the upgrade, and still running, keep their normal
+  status and show **not isolated (started before upgrade)** (`ⓘ` in the
+  sidebar) until they are next launched afresh. They are not interrupted.
 
 ---
 

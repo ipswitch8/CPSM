@@ -790,3 +790,63 @@ class TestExactSessionTargets:
         getattr(backend, method)(*args)
         argv = runner.run.call_args[0][0]
         assert argv[argv.index("-t") + 1] == "=s:0"
+
+
+def _dead_row(pane: int, status: str = "", signal: str = "") -> str:
+    return f"s1|0|{pane}|%{pane}|1234|1|bash|80|24|{status}|{signal}\n"
+
+
+class TestListPanesNudgesAnUnreapedPane:
+    def _backend(self, *listings: str) -> tuple[Any, list[str]]:
+        backend, runner = _make_backend()
+        replies = list(listings)
+        commands: list[str] = []
+
+        def _run(argv: list[str], **_kwargs: object) -> Any:
+            commands.append(argv[1])
+            if argv[1] != "list-panes":
+                return _make_result("")
+            return _make_result(replies.pop(0))
+
+        runner.run.side_effect = _run
+        return backend, commands
+
+    def test_it_nudges_once_and_lists_again(self) -> None:
+        backend, commands = self._backend(
+            _dead_row(0) + _dead_row(1), _dead_row(0, "137") + _dead_row(1, signal="9")
+        )
+
+        panes = backend.list_panes()
+
+        assert commands == ["list-panes", "run-shell", "list-panes"]
+        assert [(p.dead_status, p.dead_signal) for p in panes] == [(137, None), (None, 9)]
+
+    def test_it_asks_only_once_when_the_status_stays_unknown(self) -> None:
+        backend, commands = self._backend(_dead_row(0), _dead_row(0))
+
+        (pane,) = backend.list_panes()
+
+        assert commands == ["list-panes", "run-shell", "list-panes"]
+        assert pane.dead and pane.dead_status is None
+
+    @pytest.mark.parametrize(
+        "row", [_dead_row(0, "0"), _dead_row(0, signal="15"), "s1|0|0|%0|1234|0|bash|80|24\n"]
+    )
+    def test_nothing_extra_runs_otherwise(self, row: str) -> None:
+        backend, commands = self._backend(row)
+
+        backend.list_panes()
+
+        assert commands == ["list-panes"]
+
+    def test_a_failed_second_listing_keeps_the_first(self) -> None:
+        backend, runner = _make_backend()
+        runner.run.side_effect = [
+            _make_result(_dead_row(0)),
+            _make_result(""),
+            subprocess.TimeoutExpired(["tmux"], 5.0),
+        ]
+
+        (pane,) = backend.list_panes()
+
+        assert pane.id == "%0"

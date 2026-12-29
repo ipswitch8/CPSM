@@ -626,3 +626,32 @@ def test_a_refused_live_drop_is_shown_and_leaves_the_document(
     assert [_rendered(text) for text in shown] == [_REFUSAL]
     assert followed_up.mock_calls == []
     window.close()
+
+
+@pytest.mark.parametrize("available", [True, False], ids=["isolated", "not-isolated"])
+def test_gui_startup_reports_inotify_usage_only_with_isolation(
+    qapp, fake_services, tmp_path, empty_doc, monkeypatch, available
+) -> None:
+    from types import SimpleNamespace
+
+    from cpsm import app
+
+    config_path = tmp_path / ".cpsm.yaml"
+    config_path.write_text("schema_version: 1\nsettings: {}\n", encoding="utf-8")
+    fake_services.config.load.return_value = empty_doc
+    reported: list[bool] = []
+
+    def _isolation(services) -> None:
+        services.isolation = SimpleNamespace(available=available, warning=None)
+        services.slice_warning = None
+
+    monkeypatch.setattr(app, "_start_isolation", _isolation)
+    monkeypatch.setattr(app, "_report_inotify_in_background", lambda: reported.append(True))
+    with (
+        patch("cpsm.app._make_services", return_value=fake_services),
+        patch("cpsm.ui.main_window.MainWindow"),
+        patch.object(qapp, "exec", return_value=0),
+    ):
+        assert app.run_gui(config_path=config_path) == 0
+
+    assert reported == ([True] if available else [])

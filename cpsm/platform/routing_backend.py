@@ -20,7 +20,7 @@ import logging
 import os
 import re
 import subprocess
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -107,7 +107,7 @@ class RoutingTmuxBackend(MultiplexerBackend):
                 "The existing tmux server on %s is not responding (%s); its sessions "
                 "are hidden and nothing is sent to it",
                 _socket_of(self._legacy[index]),
-                str(exc.stderr).strip(),
+                _tmux_mod.brief_error(exc.stderr),
             )
         self._errors[index] = exc
 
@@ -148,9 +148,13 @@ class RoutingTmuxBackend(MultiplexerBackend):
     def own_server_problem(self) -> str | None:
         return self.primary.own_server_problem()
 
+    def set_launch_listener(self, listener: Callable[[str, float], None]) -> None:
+        for backend in (self.primary, *self._legacy):
+            backend.set_launch_listener(listener)
+
     def server_problems(self) -> list[str]:
         return self.primary.server_problems() + [
-            f"socket {_socket_of(self._legacy[index])}: {str(exc.stderr).strip()}"
+            f"socket {_socket_of(self._legacy[index])}: {_tmux_mod.brief_error(exc.stderr)}"
             for index, exc in list(self._errors.items())
         ]
 
@@ -402,6 +406,9 @@ class RoutingTmuxBackend(MultiplexerBackend):
     def capture_pane(self, target: str, lines: int = 200) -> str:
         backend, local = self._route(target)
         return backend.capture_pane(local, lines=lines)
+
+    def check_server_memory(self) -> None:
+        self.primary.check_server_memory()
 
     def displaced_panes(self, *, wait: bool = False) -> list[str]:
         problems = list(self.primary.displaced_panes(wait=wait))

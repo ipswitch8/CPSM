@@ -76,6 +76,10 @@ _LOCAL_PROFILES = frozenset({"claude-local", "local-shell"})
 _CPSM_LAUNCHER_RE = re.compile(r"cpsm-launcher-(?P<id>.+?)-[A-Za-z0-9_]{6,16}\.sh")
 
 
+# Reaper passes a dead pane with no exit status survives before it is removed.
+_UNKNOWN_EXIT_PASSES = 5
+
+
 def _extract_cpsm_conn_id(start_command: str) -> str | None:
     """Return the connection_id encoded in *start_command*, or None.
 
@@ -225,6 +229,8 @@ class SessionService:
         self._templates = templates
         self._layout = layout
         self._tmp_dir = launcher_tmp_dir
+        # Dead pane id -> reaper passes it has been seen with no exit status.
+        self._unreaped: dict[str, int] = {}
 
     # ------------------------------------------------------------------
     # Session naming (§5.1)
@@ -1065,7 +1071,7 @@ class SessionService:
                     target_window = f"{mon_session}:0"
                 else:
                     try:
-                        new_w = self._backend.new_window(mon_session, name=window_name)
+                        new_w = self._add_window(mon_session, window_name)
                         target_window = f"{mon_session}:{new_w.index}"
                     except Exception as exc:
                         warnings.append(
@@ -1239,10 +1245,7 @@ class SessionService:
                     warnings.append(f"Reconcile: window 0 missing on {mon_session}; skipping vp")
                     continue
                 try:
-                    new_w = self._backend.new_window(
-                        mon_session,
-                        name=vp.tmux_window_name or vp.id,
-                    )
+                    new_w = self._add_window(mon_session, vp.tmux_window_name or vp.id)
                     target_window = f"{mon_session}:{new_w.index}"
                 except Exception as exc:
                     warnings.append(f"Reconcile: could not add window for vp {vp.id}: {exc}")
@@ -1679,6 +1682,13 @@ class SessionService:
             return False
         return True
 
+    def session_exists(self, name: str) -> bool:
+        """True if a server that answers holds session *name*.
+
+        Raises when the servers cannot be asked.
+        """
+        return any(s.name == name for s in self._backend.list_sessions())
+
     def cleanup_dead_panes(self, snapshot: Any) -> int:
         """Reap dead panes in cpsm-* sessions discovered in *snapshot*.
 
@@ -1688,6 +1698,12 @@ class SessionService:
         connection's status stuck on red/blue from the dead pane.  This method
         kills any dead pane in a cpsm-* session so the next poll cycle observes
         no pane → connection naturally resolves to ``disconnected`` (blue).
+
+        A pane with neither exit status nor signal has not been reaped by tmux
+        yet, and killing it would lose the status (137 may be the only sign of
+        an OOM kill).  It is left until one shows, or until the
+        ``_UNKNOWN_EXIT_PASSES``-th pass in a row, which with the 3 s poll is
+        about 12 s after the first.
 
         When the killed pane was the last in its session, tmux tears the
         session down naturally — no separate kill_session call needed.
@@ -1702,6 +1718,7 @@ class SessionService:
 
         dead_states = (PaneState.DISCONNECTED_CLEAN, PaneState.ERROR)
         killed = 0
+        waiting, self._unreaped = self._unreaped, {}
         for st in snapshot or ():
             sess = getattr(st, "session", "") or ""
             if not sess.startswith("cpsm-"):
@@ -1712,6 +1729,15 @@ class SessionService:
             pane_id = getattr(st, "pane_id", "") or ""
             if not pane_id or self._is_legacy(pane_id):
                 continue
+            if (
+                state is PaneState.ERROR
+                and getattr(st, "exit_code", None) is None
+                and getattr(st, "exit_signal", None) is None
+            ):
+                passes = waiting.get(pane_id, 0) + 1
+                if passes < _UNKNOWN_EXIT_PASSES:
+                    self._unreaped[pane_id] = passes
+                    continue
             try:
                 self._backend.kill_pane(pane_id)
                 killed += 1
@@ -1739,6 +1765,19 @@ class SessionService:
             logger.debug("Created session '%s'", name)
         else:
             logger.debug("Session '%s' already exists; reusing", name)
+
+    def _add_window(self, session: str, name: str) -> Any:
+        """Add a window that keeps a launcher pane which exits non-zero.
+
+        An OOM kill the launcher reports as status 137 is then still readable,
+        as it is in window 0.  A clean exit still closes the pane.
+        """
+        window = self._backend.new_window(session, name=name)
+        try:
+            self._backend.set_window_option(f"{session}:{window.index}", "remain-on-exit", "failed")
+        except Exception as exc:  # tmux older than 3.2 has no "failed"
+            logger.debug("Window %s of '%s' keeps no failed pane: %s", window.index, session, exc)
+        return window
 
     def _pane_command(
         self, script_content: str, label: str, *, detail: str = "", isolate: bool = True

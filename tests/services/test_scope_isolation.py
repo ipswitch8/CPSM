@@ -1012,7 +1012,7 @@ def test_terminal_workload_argv_is_wrapped_and_attach_is_not(
         "--collect",
         "--slice=cpsm.slice",
     ]
-    assert spawned[start + 6].startswith("--unit=cpsm-session-terminal-")
+    assert spawned[start + 6].startswith("--unit=cpsm-session-_terminal-")
     assert "MemoryMax=123456789" in spawned and "OOMPolicy=continue" in spawned
     assert spawned[-5:] == ["--", *ssh]
 

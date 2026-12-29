@@ -29,6 +29,7 @@ import logging
 import os
 import re
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -87,6 +88,7 @@ from cpsm.data.schema import (
     ScreenLayout,
     SshShellConnection,
 )
+from cpsm.services.session_health import PRE_UPGRADE_NOTE, OomCause
 
 # ---------------------------------------------------------------------------
 # Drag-drop diagnostic logger (cpsm.ui.dragdrop)
@@ -135,11 +137,15 @@ _REMOTE_PROFILES = frozenset({"ssh-shell", "claude-remote"})
 # means the SSH process is no longer running.
 _REMOTE_LIVE_COMMANDS = frozenset({"ssh", "sshpass", "mosh", "mosh-client", "scp", "sftp", "plink"})
 
+# Launchers that exit 137 only for what they take to be an OOM kill.
+_CLAUDE_PROFILES = frozenset({"claude-local", "claude-remote"})
+
 # Sidebar status dot per external status value. Disconnected is treated as
 # the "show no problems" baseline — but we still render a blue dot so the
 # user knows the connection has been launched and is currently offline,
 # rather than mistaking the absence of a dot for "not yet launched".
 _STATUS_DOT: dict[str, str] = {
+    "oom": "🟣",
     "connected": "🟢",
     "dropped": "🟡",
     "disconnected": "🔵",
@@ -154,6 +160,8 @@ def _derive_external_status(pane_status: Any, profile: str) -> str:
 
     Rules:
       * State ERROR → ``error``.
+      * Alive but outside its session scope → ``dropped`` (R6: flagged the
+        same way, whether or not a client is attached).
       * State DISCONNECTED_CLEAN / UNKNOWN / EMPTY_SLOT → ``disconnected``.
       * Alive (CONNECTED / STALE) but session has no attached client →
         ``disconnected`` — the user has closed the terminal window.
@@ -170,6 +178,9 @@ def _derive_external_status(pane_status: Any, profile: str) -> str:
     if sv in ("disconnected_clean", "unknown", "empty_slot"):
         return "disconnected"
 
+    if getattr(pane_status, "unisolated", False) is True:
+        return "dropped"
+
     attached = bool(getattr(pane_status, "attached", True))
     if not attached:
         return "disconnected"
@@ -180,6 +191,90 @@ def _derive_external_status(pane_status: Any, profile: str) -> str:
             return "dropped"
 
     return "connected"
+
+
+class _StatusView:
+    """One reading of the snapshot and document, indexed by connection.
+
+    Built at most once per render pass (see ``MainWindow._status_pass``), so a
+    poll costs connections plus panes, not their product.  Nothing is kept
+    after the pass, so it cannot go stale.
+    """
+
+    def __init__(self, window: Any) -> None:
+        self._window = window
+        self._indexed = False
+        self.snapshot: list[Any] = []
+        self._connections: dict[str, Any] | None = None
+        self._slots: dict[str, list[tuple[str, int, int]]] = {}
+        self._by_key: dict[tuple[str, int, int], Any] = {}
+        self._by_launcher: dict[str, list[Any]] = {}
+        self.killed: dict[str, bool] = {}
+        self.notes: dict[str, str] = {}
+
+    def connection(self, connection_id: str) -> Any | None:
+        if self._connections is None:
+            document = self._window._document
+            self._connections = {c.id: c for c in reversed(document.connections)}
+        return self._connections.get(connection_id)
+
+    def panes(self, connection_id: str) -> list[Any]:
+        """Return the panes of *connection_id*: those in its layout slots, else
+        the first whose launcher names it."""
+        self._index()
+        found = [
+            self._by_key[key] for key in self._slots.get(connection_id, ()) if key in self._by_key
+        ]
+        if found:
+            return found
+        # A connection running in its own ``cpsm-<conn_id>`` session while its
+        # layout slot expects ``cpsm-group-…`` is still found by its launcher.
+        return self._by_launcher.get(connection_id, [])[:1]
+
+    def launched(self, connection_id: str) -> list[Any]:
+        """Return every pane whose launcher names *connection_id*."""
+        self._index()
+        return self._by_launcher.get(connection_id, [])
+
+    def _index(self) -> None:
+        if self._indexed:
+            return
+        self._indexed = True
+        from cpsm.data.schema import _flatten_split_tree_leaves
+        from cpsm.services.session_service import _extract_cpsm_conn_id
+
+        poller = getattr(self._window._services, "status_poller", None)
+        self.snapshot = list(getattr(poller, "last_snapshot", None) or [])
+        document = self._window._document
+        if not self.snapshot or document is None:
+            return
+        for st in self.snapshot:
+            sess = getattr(st, "session", None)
+            wi = getattr(st, "window_index", -1)
+            pi = getattr(st, "pane_index", -1)
+            if sess and wi >= 0 and pi >= 0:
+                self._by_key[(sess, wi, pi)] = st
+            cid = _extract_cpsm_conn_id(getattr(st, "start_command", "") or "")
+            if cid:
+                self._by_launcher.setdefault(cid, []).append(st)
+        for grp in document.groups:
+            if not grp.default_layout_id:
+                continue
+            layout = self._window._find_layout_by_id(grp.default_layout_id)
+            if layout is None:
+                continue
+            for mon_idx, monitor in enumerate(layout.monitors):
+                session_name = f"cpsm-group-{grp.id}-mon-{mon_idx}"
+                for vp_idx, vp in enumerate(monitor.viewports):
+                    if vp.split_tree is not None:
+                        leaves = _flatten_split_tree_leaves(vp.split_tree)
+                    else:
+                        leaves = list(vp.panes)
+                    for leaf_idx, pane in enumerate(leaves):
+                        if pane.connection_id is not None:
+                            self._slots.setdefault(pane.connection_id, []).append(
+                                (session_name, vp_idx, leaf_idx)
+                            )
 
 
 _ID_SLUG_RE = re.compile(r"[^a-z0-9-]+")
@@ -303,6 +398,8 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__(parent)
         self._services = services
+        # Set only while a render pass is running (see _status_pass).
+        self._status_view: _StatusView | None = None
         self._document: CpsmDocument = document if document is not None else CpsmDocument()
         # Temp groups (created via "Launch selected as temporary group") are
         # held in self._document.groups for normal rendering/launch flow but
@@ -366,6 +463,7 @@ class MainWindow(QMainWindow):
 
         # Populate from initial document
         self.load_document(self._document)
+        self._show_slice_warning()
 
     # ------------------------------------------------------------------
     # Actions (§3.3)
@@ -737,6 +835,14 @@ class MainWindow(QMainWindow):
         bar.addWidget(label)
         self.addToolBar(bar)
 
+    def _show_slice_warning(self) -> None:
+        """Say so when cpsm.slice could not be brought up to date (R3)."""
+        warning = getattr(self._services, "slice_warning", None)
+        if isinstance(warning, str) and warning:
+            self._slice_notice = self._show_server_notice(
+                "cpsm.slice was not updated", warning, "message_slice_not_updated"
+            )
+
     def _report_launch_errors(self, result: Any) -> bool:
         """Show the errors of a launch result; return True if there were none.
 
@@ -1064,6 +1170,8 @@ class MainWindow(QMainWindow):
             else None,
             connection_lookup=connection_lookup,
             status_lookup=self._lookup_connection_status,
+            note_lookup=self._connection_note,
+            render_pass=self._status_pass,
         )
         widget.setObjectName("widget_screen_map")
         widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -1145,14 +1253,16 @@ class MainWindow(QMainWindow):
         self._notify_server_problems(session_svc)
         # Re-render the canvas: re-running set_layout with the current data
         # walks the panes and re-evaluates _status_lookup for each.
-        if hasattr(self, "_screen_map_widget") and self._screen_map_widget._layout_data:
-            self._screen_map_widget.set_layout(
-                self._screen_map_widget._layout_data,
-                self._query_live_monitors(),
-            )
-        # Refresh sidebar status dots (member highlights also re-apply since
-        # they touch the same items).
-        self._refresh_sidebar_status_dots()
+        # Both redraws share one reading of the snapshot and document.
+        with self._status_pass():
+            if hasattr(self, "_screen_map_widget") and self._screen_map_widget._layout_data:
+                self._screen_map_widget.set_layout(
+                    self._screen_map_widget._layout_data,
+                    self._query_live_monitors(),
+                )
+            # Refresh sidebar status dots (member highlights also re-apply
+            # since they touch the same items).
+            self._refresh_sidebar_status_dots()
 
     def _on_sidebar_tree_rebuilt(self) -> None:
         """SessionListWidget rebuilt its tree (search edited or sort
@@ -1177,19 +1287,26 @@ class MainWindow(QMainWindow):
             return
         # iter_leaf_items descends through folders and already excludes folder
         # rows, the separator and discovered sub-rows.
-        for item in self._session_list.iter_leaf_items("category_cat_connections"):
-            conn_id: str = item.data(0, Qt.ItemDataRole.UserRole) or ""
-            if not conn_id:
-                continue
-            conn = self._find_connection_by_id(conn_id)
-            base = (conn.name or conn_id) if conn is not None else conn_id
-            status = self._lookup_connection_status(conn_id)
-            dot = _STATUS_DOT.get(status)
-            item.setText(0, f"{dot} {base}" if dot else base)
+        with self._status_pass() as view:
+            for item in self._session_list.iter_leaf_items("category_cat_connections"):
+                conn_id: str = item.data(0, Qt.ItemDataRole.UserRole) or ""
+                if not conn_id:
+                    continue
+                conn = view.connection(conn_id)
+                base = (conn.name or conn_id) if conn is not None else conn_id
+                status = self._lookup_connection_status(conn_id)
+                dot = _STATUS_DOT.get(status)
+                note = self._connection_note(conn_id)
+                text = f"{dot} {base}" if dot else base
+                item.setText(0, f"{text} ⓘ" if PRE_UPGRADE_NOTE in note else text)
+                item.setToolTip(0, note)
 
     def _lookup_connection_status(self, connection_id: str) -> str:
         """Return one of {"connected", "dropped", "disconnected", "error",
-        "untracked"} for *connection_id*. ``"untracked"`` means no live
+        "untracked", "oom"} for *connection_id*. ``"oom"`` (killed for
+        memory) outlives the pane, until the next successful launch or the
+        user clears it; a later "error" or "dropped" wins over it.
+        ``"untracked"`` means no live
         pane in the StatusPoller snapshot matches this connection — i.e.
         the connection has not been launched (or its session has been
         torn down).
@@ -1223,24 +1340,12 @@ class MainWindow(QMainWindow):
         """
         if self._services is None or self._document is None:
             return "disconnected"
-        poller = getattr(self._services, "status_poller", None)
-        if poller is None:
-            return "disconnected"
-        snap = getattr(poller, "last_snapshot", None)
-        if not snap:
-            return "disconnected"
+        view = self._view()
+        conn = view.connection(connection_id)
+        profile = getattr(conn, "launch_profile", "") if conn is not None else ""
+        panes = view.panes(connection_id)
 
-        from cpsm.data.schema import _flatten_split_tree_leaves
-
-        # Index the snapshot by (session, window_index, pane_index)
-        snap_by_key: dict[tuple[str, int, int], Any] = {}
-        for st in snap:
-            sess = getattr(st, "session", None)
-            wi = getattr(st, "window_index", -1)
-            pi = getattr(st, "pane_index", -1)
-            if sess and wi >= 0 and pi >= 0:
-                snap_by_key[(sess, wi, pi)] = st
-
+        # Aggregation is worst-wins.
         result_priority = {
             "error": 4,
             "dropped": 3,
@@ -1248,58 +1353,96 @@ class MainWindow(QMainWindow):
             "connected": 1,
             "untracked": 0,
         }
-        best = "untracked"
-        best_rank = result_priority[best]
-
-        conn = self._find_connection_by_id(connection_id)
-        profile = getattr(conn, "launch_profile", "") if conn is not None else ""
-
-        for grp in self._document.groups:
-            if not grp.default_layout_id:
-                continue
-            layout = self._find_layout_by_id(grp.default_layout_id)
-            if layout is None:
-                continue
-            for mon_idx, monitor in enumerate(layout.monitors):
-                session_name = f"cpsm-group-{grp.id}-mon-{mon_idx}"
-                for vp_idx, vp in enumerate(monitor.viewports):
-                    if vp.split_tree is not None:
-                        leaves = _flatten_split_tree_leaves(vp.split_tree)
-                    else:
-                        leaves = list(vp.panes)
-                    for leaf_idx, pane in enumerate(leaves):
-                        if pane.connection_id != connection_id:
-                            continue
-                        key = (session_name, vp_idx, leaf_idx)
-                        st = snap_by_key.get(key)
-                        if st is None:
-                            # Layout claims this slot but no matching pane
-                            # is in the live snapshot — group hasn't been
-                            # launched (or has been torn down).
-                            continue
-                        mapped = _derive_external_status(st, profile)
-                        rank = result_priority[mapped]
-                        if rank > best_rank:
-                            best = mapped
-                            best_rank = rank
-
-        if best_rank > 0:
+        best = max(
+            (_derive_external_status(st, profile) for st in panes),
+            key=result_priority.__getitem__,
+            default="untracked" if view.snapshot else "disconnected",
+        )
+        if not self._killed_for_memory(connection_id):
             return best
+        # A problem that came after the kill wins; the kill stays in the note.
+        # A pane ended by SIGKILL is the kill itself: status 137, or signal 9.
+        # Where tmux reports neither (before 3.3), any death without a status.
+        # Any other death, on any pane of the connection, is a later problem.
+        if best == "error":
+            for st in (*panes, *view.launched(connection_id)):
+                if getattr(st.state, "value", st.state) != "error":
+                    continue
+                if st.exit_code != 137 and not (
+                    st.exit_code is None and st.exit_signal in (9, None)
+                ):
+                    return best
+        if best == "dropped":
+            return best
+        return "oom"
 
-        # Fallback: positional match found nothing. Scan the snapshot for any
-        # pane whose start_command references this connection_id — catches the
-        # case where the connection is running in a single-launch session
-        # ``cpsm-<conn_id>`` while its layout slot expects ``cpsm-group-…``.
-        # The screen map will show the live status; the next group launch
-        # will join-pane it into the group session and the positional path
-        # will succeed thereafter.
-        from cpsm.services.session_service import _extract_cpsm_conn_id
+    @contextlib.contextmanager
+    def _status_pass(self) -> Iterator[_StatusView]:
+        """Share one :class:`_StatusView` among the lookups made inside."""
+        outer = self._status_view
+        self._status_view = outer or _StatusView(self)
+        try:
+            yield self._status_view
+        finally:
+            self._status_view = outer
 
-        for st in snap:
-            sc = getattr(st, "start_command", "") or ""
-            if _extract_cpsm_conn_id(sc) == connection_id:
-                return _derive_external_status(st, profile)
-        return best
+    def _view(self) -> _StatusView:
+        """Return the current pass's view, or a fresh one outside a pass."""
+        return self._status_view or _StatusView(self)
+
+    def _connection_note(self, connection_id: str) -> str:
+        """Return what the tooltips of *connection_id* add to its status."""
+        if self._document is None:
+            return ""
+        view = self._view()
+        if connection_id not in view.notes:
+            notes = []
+            if self._killed_for_memory(connection_id):
+                notes.append("Killed for memory")
+            panes = view.panes(connection_id)
+            if any(getattr(st, "pre_upgrade", False) is True for st in panes):
+                notes.append(PRE_UPGRADE_NOTE)
+            view.notes[connection_id] = "\n".join(notes)
+        return view.notes[connection_id]
+
+    def _add_clear_warning_action(self, menu: QMenu, connection_id: str) -> None:
+        """Offer to forget a memory kill; nothing is done to the session."""
+        if not self._killed_for_memory(connection_id):
+            return
+        action = QAction("Clear memory warning", menu)
+        action.setObjectName("action_ctx_clear_memory_warning")
+        action.setWhatsThis("Clear memory warning")
+        action.triggered.connect(
+            lambda _c=False, cid=connection_id: self._clear_memory_warning(cid)
+        )
+        menu.addAction(action)
+
+    def _clear_memory_warning(self, connection_id: str) -> None:
+        health = getattr(self._services, "session_health", None)
+        if health is None:
+            return
+        health.dismiss(connection_id)
+        self._refresh_sidebar_status_dots()
+        widget = getattr(self, "_screen_map_widget", None)
+        if widget is not None and widget._layout_data:
+            widget.set_layout(widget._layout_data, self._query_live_monitors())
+
+    def _killed_for_memory(self, connection_id: str) -> bool:
+        """True while *connection_id* has an uncleared OOM kill."""
+        view = self._view()
+        if connection_id not in view.killed:
+            view.killed[connection_id] = self._has_memory_cause(view, connection_id)
+        return view.killed[connection_id]
+
+    def _has_memory_cause(self, view: _StatusView, connection_id: str) -> bool:
+        health = getattr(self._services, "session_health", None)
+        cause = health.cause(connection_id) if health is not None else None
+        if not isinstance(cause, OomCause):
+            return False
+        if not cause.from_exit_status:
+            return True
+        conn = view.connection(connection_id)
+        return getattr(conn, "launch_profile", "") in _CLAUDE_PROFILES
 
     def _build_connections_tab(self) -> QWidget:
         """Return the Connections tab widget (QTreeView over document connections)."""
@@ -1582,6 +1725,7 @@ class MainWindow(QMainWindow):
             The ``CpsmDocument`` to render.
         """
         self._document = doc
+        self._apply_session_caps()
         self._session_list.load_document(doc, temp_group_ids=self._temp_group_ids)
         self._populate_connections_tree(doc)
         self._populate_groups_list(doc)
@@ -1614,6 +1758,13 @@ class MainWindow(QMainWindow):
         # matches an existing process flips it from unmatched to matched.
         if hasattr(self, "_refresh_discovered_sessions"):
             self._refresh_discovered_sessions()
+
+    def _apply_session_caps(self) -> None:
+        """Make later launches use the document's session memory caps."""
+        from cpsm.platform import scope_isolation
+
+        settings = self._document.settings
+        scope_isolation.configure_caps(settings.session_memory_max_mb, settings.session_swap_max_mb)
 
     def _refresh_screens_active_mode(self) -> None:
         """Re-render whichever Screens tab mode is currently selected."""
@@ -2101,6 +2252,7 @@ class MainWindow(QMainWindow):
                     )
                 )
                 menu.addAction(act_clear)
+                self._add_clear_warning_action(menu, pane.connection_id)
                 menu.addSeparator()
 
         # "Re-detect Screens" is offered from every canvas position, including
@@ -3690,6 +3842,7 @@ class MainWindow(QMainWindow):
         act_stop.setWhatsThis("Stop Connection")
         act_stop.triggered.connect(lambda _c=False, c=conn: self._stop_connection(c))
         menu.addAction(act_stop)
+        self._add_clear_warning_action(menu, conn.id)
 
         act_dup = QAction("Duplicate", self)
         act_dup.setObjectName("action_ctx_duplicate_connection")
@@ -4560,7 +4713,7 @@ class MainWindow(QMainWindow):
             else:
                 self.statusBar().showMessage(f"Launched {conn.name or conn.id}", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Launch Failed", str(exc))
+            QMessageBox.warning(self, "Launch Failed", _literal(str(exc)))
             return False
         return True
 
@@ -4940,7 +5093,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "Could not prepare deploy",
-                f"Error preparing to deploy {chosen.get('private_path', '?')}:\n\n{exc}",
+                _literal(f"Error preparing to deploy {chosen.get('private_path', '?')}:\n\n{exc}"),
             )
             return False
 
@@ -4966,7 +5119,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "Could not open Deploy dialog",
-                f"Failed to open the Deploy SSH Key dialog:\n\n{exc}",
+                _literal(f"Failed to open the Deploy SSH Key dialog:\n\n{exc}"),
             )
             return False
         from PySide6.QtWidgets import QDialog
@@ -5236,7 +5389,7 @@ class MainWindow(QMainWindow):
                 msg += f" ({running} already running)"
             self.statusBar().showMessage(msg, 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Launch Failed", str(exc))
+            QMessageBox.warning(self, "Launch Failed", _literal(str(exc)))
 
     def _resolve_launch_conflicts(self, connection_ids: list[str]) -> dict[str, str] | None:
         """Detect outside-CPSM sessions for each id and ask the user how to
@@ -5316,7 +5469,7 @@ class MainWindow(QMainWindow):
             self._save_document()
             self.statusBar().showMessage(f"Saved to {self._config_path()}", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Save Config failed", str(exc))
+            QMessageBox.warning(self, "Save Config failed", _literal(str(exc)))
 
     def _on_open_config_action(self) -> None:
         """Open a .cpsm.yaml file and load it into the window."""
@@ -5338,7 +5491,7 @@ class MainWindow(QMainWindow):
             self.load_document(doc)
             self.statusBar().showMessage(f"Opened {path}", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Open Config failed", str(exc))
+            QMessageBox.warning(self, "Open Config failed", _literal(str(exc)))
 
     def _on_import_action(self) -> None:
         """Import a legacy .claude-projects.yaml file."""
@@ -5412,7 +5565,7 @@ class MainWindow(QMainWindow):
                 self.load_document(doc)
             self.statusBar().showMessage(f"Imported from {path}", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Import failed", str(exc))
+            QMessageBox.warning(self, "Import failed", _literal(str(exc)))
 
     def _on_validate_action(self) -> None:
         """Validate the current document and show results."""
@@ -5428,7 +5581,7 @@ class MainWindow(QMainWindow):
             else:
                 self.statusBar().showMessage("✓ valid", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Validate failed", str(exc))
+            QMessageBox.warning(self, "Validate failed", _literal(str(exc)))
 
     def _get_selected_item(self) -> Any:
         """Return the currently selected Connection or Group, or None."""
@@ -5473,7 +5626,7 @@ class MainWindow(QMainWindow):
             else:
                 self.statusBar().showMessage("Select a connection or group to launch", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Launch failed", str(exc))
+            QMessageBox.warning(self, "Launch failed", _literal(str(exc)))
 
     def _on_stop_action(self) -> None:
         """Stop the selected connection or group session."""
@@ -5486,7 +5639,7 @@ class MainWindow(QMainWindow):
             else:
                 self.statusBar().showMessage("Select a connection or group to stop", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Stop failed", str(exc))
+            QMessageBox.warning(self, "Stop failed", _literal(str(exc)))
 
     def _on_reconnect_action(self) -> None:
         """Reconnect the selected connection."""
@@ -5499,7 +5652,7 @@ class MainWindow(QMainWindow):
             else:
                 self.statusBar().showMessage("Select a connection to reconnect", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Reconnect failed", str(exc))
+            QMessageBox.warning(self, "Reconnect failed", _literal(str(exc)))
 
     def _on_launch_scene_action(self) -> None:
         """Launch a scene chosen from a list dialog."""
@@ -5521,7 +5674,7 @@ class MainWindow(QMainWindow):
                 return
             self.statusBar().showMessage(f"Launched scene {scene_id}", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Launch Scene failed", str(exc))
+            QMessageBox.warning(self, "Launch Scene failed", _literal(str(exc)))
 
     def _on_launcher_templates_action(self) -> None:
         """Open the Launcher Templates dialog."""
@@ -5541,7 +5694,7 @@ class MainWindow(QMainWindow):
                 parent=self,
             ).exec()
         except Exception as exc:
-            QMessageBox.warning(self, "Launcher Templates failed", str(exc))
+            QMessageBox.warning(self, "Launcher Templates failed", _literal(str(exc)))
 
     def _on_find_action(self) -> None:
         """Focus the sidebar filter or the sidebar tree."""
@@ -5552,7 +5705,7 @@ class MainWindow(QMainWindow):
             else:
                 self._session_list.tree.setFocus()
         except Exception as exc:
-            QMessageBox.warning(self, "Find failed", str(exc))
+            QMessageBox.warning(self, "Find failed", _literal(str(exc)))
 
     def _on_toggle_live_preview_action(self) -> None:
         """Toggle the Live/Preview radio button in the Screens tab."""
@@ -5563,7 +5716,7 @@ class MainWindow(QMainWindow):
             else:
                 self._radio_screens_preview.setChecked(True)
         except Exception as exc:
-            QMessageBox.warning(self, "Toggle Live/Preview failed", str(exc))
+            QMessageBox.warning(self, "Toggle Live/Preview failed", _literal(str(exc)))
 
     def _on_manage_keys_action(self) -> None:
         """Open the SSH Key Manager dialog."""
@@ -5581,7 +5734,7 @@ class MainWindow(QMainWindow):
             ).exec()
             self._save_document()
         except Exception as exc:
-            QMessageBox.warning(self, "Keys dialog failed", str(exc))
+            QMessageBox.warning(self, "Keys dialog failed", _literal(str(exc)))
 
     def _on_settings_action(self) -> None:
         """Open the Settings dialog."""
@@ -5603,9 +5756,10 @@ class MainWindow(QMainWindow):
                         with __import__("contextlib").suppress(Exception):
                             object.__setattr__(new_settings, k, v)
                 self._document = self._document.model_copy(update={"settings": new_settings})
+                self._apply_session_caps()
                 self._save_document()
         except Exception as exc:
-            QMessageBox.warning(self, "Settings dialog failed", str(exc))
+            QMessageBox.warning(self, "Settings dialog failed", _literal(str(exc)))
 
     # ------------------------------------------------------------------
     # Fix #3 — Stop methods
@@ -5618,12 +5772,38 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("No services — cannot stop", 3000)
                 return
             sess_name = self._services.session.session_name(conn.id)
-            killed = self._services.session.kill_session(sess_name)
-            if killed is False and self._own_server_refuses("Stop failed"):
-                return
+            if self._services.session.kill_session(sess_name) is False:
+                if self._own_server_refuses("Stop failed"):
+                    return
+                failure = self._stop_failure(sess_name)
+                if failure:
+                    QMessageBox.warning(self, "Stop failed", _literal(failure))
+                    return
             self.statusBar().showMessage(f"Stopped {conn.id}", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Stop failed", str(exc))
+            QMessageBox.warning(self, "Stop failed", _literal(str(exc)))
+
+    def _stop_failure(self, session_name: str) -> str | None:
+        """Why a refused kill of *session_name* cannot be taken as "not running".
+
+        None when every server answers and none of them has the session.
+        """
+        session = getattr(self._services, "session", None)
+        if session is None:
+            return None
+        try:
+            exists = session.session_exists(session_name) is True
+            problems = session.server_problems()
+        except Exception as exc:
+            return f"Could not tell whether {session_name} is still running: {exc}"
+        if exists:
+            return f"Could not stop {session_name}"
+        if isinstance(problems, list) and problems:
+            return (
+                f"Could not stop {session_name}: a tmux server that may hold it is not "
+                "responding.\n" + "\n".join(problems)
+            )
+        return None
 
     def _stop_group(self, grp: Any) -> None:
         """Stop tmux sessions for all members of *grp*."""
@@ -5631,18 +5811,21 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("No services — cannot stop group", 3000)
             return
         errors: list[str] = []
-        failed = False
+        failed: list[str] = []
         for cid in grp.members:
             try:
                 sess_name = self._services.session.session_name(cid)
                 # kill_session logs and returns False on failure.
                 if self._services.session.kill_session(sess_name) is False:
-                    failed = True
+                    failed.append(sess_name)
             except Exception as exc:
                 errors.append(f"{cid}: {exc}")
         own = self._own_server_problem() if failed else None
         if own:
             errors.append(own)
+        else:
+            # One message per cause: an erroring server explains all of them.
+            errors += dict.fromkeys(filter(None, map(self._stop_failure, failed)))
         if errors:
             QMessageBox.warning(self, "Stop group — partial failure", _literal("\n".join(errors)))
         else:
@@ -5671,7 +5854,7 @@ class MainWindow(QMainWindow):
             if self._launch_connection(conn) is True and killed:
                 self.statusBar().showMessage(f"Reconnected {conn.id}", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Reconnect failed", str(exc))
+            QMessageBox.warning(self, "Reconnect failed", _literal(str(exc)))
 
     # ------------------------------------------------------------------
     # Fix #4 — ScreenMapWidget drop handlers
@@ -6482,7 +6665,7 @@ class MainWindow(QMainWindow):
                 return
             self.statusBar().showMessage(f"Launched scene {scene_id}", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Launch scene failed", str(exc))
+            QMessageBox.warning(self, "Launch scene failed", _literal(str(exc)))
 
     def _show_about(self) -> None:
         """Open the About dialog."""

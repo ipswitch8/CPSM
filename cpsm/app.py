@@ -46,7 +46,11 @@ def _make_services() -> SimpleNamespace:
     from cpsm.workers.status_poller import StatusPoller
 
     key_service = KeyService()
-    status_poller = StatusPoller(backend, interval_ms=3000)
+    from cpsm.services.session_health import SessionHealth
+
+    session_health = SessionHealth()
+    backend.set_launch_listener(session_health.note_launch)
+    status_poller = StatusPoller(backend, interval_ms=3000, health=session_health)
     from cpsm.services.correlation_service import CorrelationService
     from cpsm.services.discovery_service import DiscoveryService
 
@@ -62,6 +66,7 @@ def _make_services() -> SimpleNamespace:
         monitor_service=None,  # populated by run_gui after QApplication exists
         config_path=None,  # populated by run_gui after config is resolved
         status_poller=status_poller,
+        session_health=session_health,
         discovery=discovery,
         correlation=correlation,
     )
@@ -100,6 +105,30 @@ def _relocate_legacy_servers(services: SimpleNamespace) -> threading.Thread:
             logger.warning("Could not move the legacy tmux server", exc_info=True)
 
     thread = threading.Thread(target=_move, name="cpsm-legacy-move", daemon=True)
+    thread.start()
+    return thread
+
+
+def _start_isolation(services: SimpleNamespace) -> None:
+    """Probe for per-session scopes (R6) and, if they work, prepare for them."""
+    from cpsm.platform import scope_isolation, slice_unit
+
+    services.isolation = scope_isolation.activate()
+    services.slice_warning = None
+    if services.isolation.available:
+        services.slice_warning = slice_unit.install_slice()
+        if services.slice_warning:
+            logger.warning("%s", services.slice_warning)
+        _relocate_legacy_servers(services)
+
+
+def _report_inotify_in_background() -> threading.Thread:
+    """Log inotify watch usage (R7); it reads many files, so off the GUI thread."""
+    from cpsm.platform import inotify_diag
+
+    thread = threading.Thread(
+        target=inotify_diag.report_inotify_usage, name="cpsm-inotify-report", daemon=True
+    )
     thread.start()
     return thread
 
@@ -241,12 +270,9 @@ def run_gui(argv: list[str] | None = None, *, config_path: Path | None = None) -
     app.setOrganizationDomain("cpsm.local")
 
     services = _make_services()
-    # Probe for per-session scopes before anything can launch (R6).
-    from cpsm.platform import scope_isolation
-
-    services.isolation = scope_isolation.activate()
+    _start_isolation(services)  # before anything can launch
     if services.isolation.available:
-        _relocate_legacy_servers(services)
+        _report_inotify_in_background()
     _attach_monitor_service(services)  # GUI-only — needs QApplication
 
     # Fix #2 — start the status poller after QApplication exists

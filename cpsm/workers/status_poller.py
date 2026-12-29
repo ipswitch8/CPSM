@@ -9,16 +9,20 @@ Spec: §1.5, §5.7
 from __future__ import annotations
 
 import contextlib
+import logging
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
+from typing import Any
 
 from PySide6.QtCore import QThread, Signal
 
 from cpsm.platform.base import MultiplexerBackend, Pane
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Thread-safe atomic flag
@@ -92,6 +96,15 @@ class PaneStatus:
     # match (e.g. a connection running in its own ``cpsm-<conn_id>`` session
     # before being moved into a group session).
     start_command: str = ""
+    # tmux ``pane_pid``, None once the pane is gone.
+    pid: int | None = None
+    # True when the pane was found outside its session scope (R6).
+    unisolated: bool = False
+    # On a server from before the upgrade (a ``~<n>`` pane id): not isolated,
+    # by design, and never flagged for it.
+    pre_upgrade: bool = False
+    # Signal that ended a dead pane; None if none did or tmux does not say.
+    exit_signal: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -148,12 +161,14 @@ def _classify(
             state=state,
             last_seen=now,
             exit_code=dead_status,
+            exit_signal=getattr(pane, "dead_signal", None),
             last_output_tail=last_output_tail if state is PaneState.ERROR else None,
             window_index=pane.window_index,
             pane_index=pane.pane_index,
             current_command=pane.current_command,
             attached=attached,
             start_command=getattr(pane, "start_command", "") or "",
+            pid=pane.pid,
         )
 
     # ── Alive pane ────────────────────────────────────────────────────────
@@ -170,6 +185,7 @@ def _classify(
             current_command=pane.current_command,
             attached=attached,
             start_command=getattr(pane, "start_command", "") or "",
+            pid=pane.pid,
         )
 
     # Stale: alive but no activity for >= 2x interval.
@@ -194,6 +210,7 @@ def _classify(
                 current_command=pane.current_command,
                 attached=attached,
                 start_command=getattr(pane, "start_command", "") or "",
+                pid=pane.pid,
             )
 
     return PaneStatus(
@@ -208,6 +225,7 @@ def _classify(
         current_command=pane.current_command,
         attached=attached,
         start_command=getattr(pane, "start_command", "") or "",
+        pid=pane.pid,
     )
 
 
@@ -299,10 +317,13 @@ class StatusPoller(QThread):
         *,
         interval_ms: int = 3000,
         parent: object = None,
+        health: Any = None,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
         self._backend = backend
         self._interval_ms = interval_ms
+        # Optional :class:`~cpsm.services.session_health.SessionHealth`.
+        self._health = health
         # Atomic stop flag: 0 = running, 1 = stop requested
         self._stop = _AtomicInt(0)
         # pane_id -> last known PaneStatus
@@ -330,6 +351,7 @@ class StatusPoller(QThread):
         interval_s = self._interval_ms / 1000.0
 
         while not self._stop.loadRelaxed():
+            listed_at = self._health.now() if self._health is not None else None
             try:
                 panes: list[Pane] = self._backend.list_panes()
             except Exception:
@@ -402,6 +424,18 @@ class StatusPoller(QThread):
                 )
                 all_statuses.append(unknown_status)
                 self.state_changed.emit(unknown_status)
+
+            # Here because it runs systemctl, which may hang for seconds.
+            try:
+                self._backend.check_server_memory()
+            except Exception:
+                logger.warning("Server memory check failed", exc_info=True)
+
+            if self._health is not None:
+                try:
+                    all_statuses = self._health.annotate(all_statuses, listed_at)
+                except Exception:
+                    logger.warning("Session health check failed", exc_info=True)
 
             # Cache before emitting so any synchronous handler can read
             # it via poller.last_snapshot.

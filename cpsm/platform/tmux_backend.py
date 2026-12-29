@@ -53,7 +53,15 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 _NUMERIC_FIELDS = frozenset(
-    {"pane_pid", "pane_width", "pane_height", "window_index", "pane_index", "pane_dead_status"}
+    {
+        "pane_pid",
+        "pane_width",
+        "pane_height",
+        "window_index",
+        "pane_index",
+        "pane_dead_status",
+        "pane_dead_signal",
+    }
 )
 _BOOL_FIELDS = frozenset({"pane_dead", "session_attached"})
 
@@ -154,11 +162,23 @@ def pane_list_target(target: str) -> str:
     return exact_target(target)
 
 
+# How much of tmux's error output goes into a message.
+_MAX_ERROR_CHARS = 500
+
+
+def brief_error(stderr: object) -> str:
+    """Return tmux's *stderr*, stripped and cut to a length fit for a message."""
+    text = str(stderr or "").strip()
+    if len(text) <= _MAX_ERROR_CHARS:
+        return text
+    return f"{text[:_MAX_ERROR_CHARS]}..."
+
+
 class ServerQueryError(subprocess.CalledProcessError):
     """A tmux server is there but did not say what it holds."""
 
     def __str__(self) -> str:
-        return f"{' '.join(self.cmd)} failed: {str(self.stderr).strip()}"
+        return f"{' '.join(self.cmd)} failed: {brief_error(self.stderr)}"
 
 
 OWN_SERVER_PROBLEM = "CPSM's tmux server is not responding"
@@ -172,7 +192,7 @@ class DedicatedServerError(ServerQueryError):
         self.socket = socket
 
     def __str__(self) -> str:
-        reply = str(self.stderr or "").strip() or f"exit {self.returncode}"
+        reply = brief_error(self.stderr) or f"exit {self.returncode}"
         return (
             f"{OWN_SERVER_PROBLEM} ({reply}). Its sessions can't be managed until it "
             f"exits; attach manually with `tmux {self.socket}` or end it."
@@ -244,13 +264,14 @@ class TmuxBackend(MultiplexerBackend):
         "pane_width",
         "pane_height",
         "pane_dead_status",
+        "pane_dead_signal",
         "pane_title",
         "pane_start_command",
     ]
     _PANE_FMT: ClassVar[str] = (
         "#{session_name}|#{window_index}|#{pane_index}|#{pane_id}"
         "|#{pane_pid}|#{pane_dead}|#{pane_current_command}"
-        "|#{pane_width}|#{pane_height}|#{pane_dead_status}|#{pane_title}"
+        "|#{pane_width}|#{pane_height}|#{pane_dead_status}|#{pane_dead_signal}|#{pane_title}"
         "|#{pane_start_command}"
     )
 
@@ -266,13 +287,14 @@ class TmuxBackend(MultiplexerBackend):
         "pane_width",
         "pane_height",
         "pane_dead_status",
+        "pane_dead_signal",
         "pane_title",
         "pane_start_command",
     ]
     _SPLIT_PANE_FMT: ClassVar[str] = (
         "#{pane_id}|#{session_name}|#{window_index}|#{pane_index}"
         "|#{pane_pid}|#{pane_dead}|#{pane_current_command}"
-        "|#{pane_width}|#{pane_height}|#{pane_dead_status}|#{pane_title}"
+        "|#{pane_width}|#{pane_height}|#{pane_dead_status}|#{pane_dead_signal}|#{pane_title}"
         "|#{pane_start_command}"
     )
 
@@ -295,6 +317,8 @@ class TmuxBackend(MultiplexerBackend):
         self._unit_started = unit_started
         self._clock = clock
         self._sleep = sleep
+        # Told of each successful respawn: (command, epoch it was started).
+        self.launch_listener: Callable[[str, float], None] | None = None
         # Launched panes awaiting their second placement check:
         # (due time, pane id, unit, pane pid).
         self._placements: list[tuple[float, str, str, int]] = []
@@ -306,6 +330,7 @@ class TmuxBackend(MultiplexerBackend):
         self._dedicated = dedicated and socket_name is not None
         self._may_start = start_server
         self._memory_checked: float | None = None
+        self._alerts: list[str] = []
         self._runner = runner or ProcessRunner()
         # ``-N`` (never start a server) appeared in tmux 3.2.
         self._has_no_start = False
@@ -506,6 +531,7 @@ class TmuxBackend(MultiplexerBackend):
         for row in _parse_format(output, fields):
             pid_raw = row.get("pane_pid")
             dead_status_raw = row.get("pane_dead_status")
+            dead_signal_raw = row.get("pane_dead_signal")
             panes.append(
                 Pane(
                     id=str(row.get("pane_id") or ""),
@@ -518,6 +544,7 @@ class TmuxBackend(MultiplexerBackend):
                     width=int(row.get("pane_width") or 0),
                     height=int(row.get("pane_height") or 0),
                     dead_status=dead_status_raw if isinstance(dead_status_raw, int) else None,
+                    dead_signal=dead_signal_raw if isinstance(dead_signal_raw, int) else None,
                     title=str(row.get("pane_title") or ""),
                     start_command=str(row.get("pane_start_command") or ""),
                 )
@@ -675,6 +702,24 @@ class TmuxBackend(MultiplexerBackend):
                     return []
                 raise self._query_error(exc) from None
             raise
+        panes = self._parse_panes_from_fields(result.stdout, self._PANE_FIELDS)
+        if any(p.dead and p.dead_status is None and p.dead_signal is None for p in panes):
+            panes = self._list_again_after_reaping(args) or panes
+        return panes
+
+    def _list_again_after_reaping(self, args: list[str]) -> list[Pane]:
+        """Nudge tmux to reap its exited children, then run *args* once more.
+
+        tmux 3.4 can leave a pane dead with no exit status until another child
+        of the server exits.  Once per listing, however many panes wait.  Empty
+        when it could not be done.
+        """
+        try:
+            self._run(["run-shell", "true"])
+            result = self._run(args)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("Could not nudge tmux to reap: %s", exc)
+            return []
         return self._parse_panes_from_fields(result.stdout, self._PANE_FIELDS)
 
     def split_pane(
@@ -813,7 +858,16 @@ class TmuxBackend(MultiplexerBackend):
         When *command* asks for a session scope, wait for the pane to be in it
         and raise ``ScopeLaunchError`` if ``systemd-run`` failed.
         """
-        target = exact_target(target)
+        started_at = time.time()
+        self._respawn(exact_target(target), command, kill_existing)
+        if self.launch_listener is not None:
+            self.launch_listener(command, started_at)
+
+    def set_launch_listener(self, listener: Callable[[str, float], None]) -> None:
+        self.launch_listener = listener
+
+    def _respawn(self, target: str, command: str, kill_existing: bool) -> None:
+        """Do the work of :meth:`respawn_pane` on an exact *target*."""
         self._sync_environment(target)
         args = ["respawn-pane"]
         if kill_existing:
@@ -873,6 +927,25 @@ class TmuxBackend(MultiplexerBackend):
         if keep in ("off", "0") or (keep == "failed" and state[2] == 0):
             self._run(["kill-pane", "-t", pane_id], check=False)
 
+    def check_server_memory(self) -> None:
+        """Once a minute, ask systemd how much the server unit holds.
+
+        Runs ``systemctl``, so the GUI leaves this to its poller thread; the
+        alert is returned by the next :meth:`displaced_panes`.
+        """
+        if not self._managed():
+            return
+        last = self._memory_checked
+        if last is not None and self._clock() - last < _SERVER_MEMORY_CHECK_S:
+            return
+        self._memory_checked = self._clock()
+        assert self._socket_name is not None
+        alert = server_memory_problem(self._socket_name, self._runner)
+        if alert:
+            logger.error(alert)
+            with self._placements_lock:
+                self._alerts.append(alert)
+
     def displaced_panes(self, *, wait: bool = False) -> list[str]:
         """Re-check launched panes once tmux's own pane move has had time to land.
 
@@ -880,17 +953,11 @@ class TmuxBackend(MultiplexerBackend):
         Only checks that are due are made, unless *wait* is True, which sleeps
         until all of them are.
         """
-        problems: list[str] = []
-        if self._managed():
-            last = self._memory_checked
-            if last is None or self._clock() - last >= _SERVER_MEMORY_CHECK_S:
-                self._memory_checked = self._clock()
-                assert self._socket_name is not None
-                alert = server_memory_problem(self._socket_name, self._runner)
-                if alert:
-                    logger.error(alert)
-                    problems.append(alert)
+        if wait:
+            # A caller that waits (the CLI) has no poller to look for it.
+            self.check_server_memory()
         with self._placements_lock:
+            problems, self._alerts = self._alerts, []
             if wait and self._placements:
                 remaining = max(due for due, *_ in self._placements) - self._clock()
                 if remaining > 0:

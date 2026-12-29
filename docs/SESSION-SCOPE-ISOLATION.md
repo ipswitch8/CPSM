@@ -181,6 +181,10 @@ command, it should wrap `claude $2` in `systemd-run --user --scope` there as wel
 - After launching, verify placement: read `/proc/<pane_pid>/cgroup` and confirm it ends in
   `cpsm-session-*.scope`. A session whose pane landed anywhere else, and especially in
   `app-*-cpsm-*.scope`, is flagged in the UI the same way a dropped connection is.
+  - Decision: this applies to panes CPSM launched on its own server. Sessions already
+    running on the previously used server when CPSM was upgraded, moved or not, are not
+    flagged this way and are never interrupted. They keep their real status and carry a
+    separate mark, "not isolated (started before upgrade)".
 - When a session scope ends with result `oom-kill`, which appears in
   `systemctl --user show -p Result <unit>` and the journal, show that on the session tile.
   That makes "killed for memory" distinguishable from "exited" and "connection dropped".
