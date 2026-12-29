@@ -27,6 +27,13 @@ def _tree(tmp: Path, limit: int, watches: dict[int, list[int]]) -> Path:
     return tmp
 
 
+@pytest.fixture(autouse=True)
+def _uid_of_the_fake_tree(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Make "this user" the owner of the fake tree, also where os has no getuid."""
+    owner = tmp_path.stat().st_uid
+    monkeypatch.setattr(os, "getuid", lambda: owner, raising=False)
+
+
 def test_watches_of_this_users_processes_are_counted(tmp_path: Path) -> None:
     root = _tree(tmp_path, 1000, {10: [3, 0], 11: [4]})
 

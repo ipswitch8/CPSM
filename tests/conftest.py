@@ -24,6 +24,12 @@ import pytest
 
 from cpsm.platform import scope_isolation, slice_unit, terminal_launcher, tmux_server
 
+# Imported for pytest to register: the hooks must live in a conftest to be called.
+from tests.visual_skip_control import (  # noqa: F401
+    pytest_collection_finish,
+    pytest_itemcollected,
+)
+
 _TERMINALS = frozenset(
     {"wezterm", "alacritty", "kitty", "konsole", "gnome-terminal", "xterm", "wt", "wt.exe"}
 )

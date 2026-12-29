@@ -69,7 +69,9 @@ import hashlib
 import ipaddress
 import re
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -288,23 +290,34 @@ def test_the_digest_mechanism_catches_a_known_token() -> None:
     assert len(_FORBIDDEN_DIGESTS) >= 3, "forbidden-digest list was emptied"
 
 
-def test_the_home_detector_fires_on_your_own_home_but_not_on_examples() -> None:
+def test_the_home_detector_fires_on_your_own_home_but_not_on_examples(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Prove the home-path detector distinguishes real from fictional.
 
     The point of keying on ``Path.home()`` is that it needs no list of names:
     whoever runs this, it catches *their* home and ignores the invented ones
     the fixtures use.
     """
-    own = str(Path.home())
-    assert _HOME_PATH_RE.findall(f"cd {own}/cc_multi") == [own]
     # Non-None rather than an exact reason: on the original author's machine
     # the digest entry matches first, and on anyone else's the Path.home()
     # branch does. Both are correct detections of the same mistake.
+    assert _offending_home(str(Path.home())) is not None
+
+    # The pattern reads only a two-part home such as the placeholder below,
+    # which the real one need not be (Windows, root, a nested scratch HOME).
+    # Where it is one, it must be extracted whole.
+    real = Path.home().as_posix()
+    if re.fullmatch(r"/(?:home|Users)/[^/]+", real):
+        assert _HOME_PATH_RE.findall(f"cd {real}/cc_multi") == [real]
+
+    # The rest runs with a placeholder of that shape, on every machine.
+    own = "/home/alice"
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: PurePosixPath(own)))
+    assert _HOME_PATH_RE.findall(f"cd {own}/cc_multi") == [own]
     assert _offending_home(own) is not None
 
     for fictional in ("/home/ubuntu", "/home/deploy", "/home/testuser", "/Users/nobody"):
-        if fictional == own:  # pragma: no cover - only if someone is literally /home/ubuntu
-            continue
         assert _offending_home(fictional) is None, (
             f"{fictional} is a fictional example path used in fixtures and must not be flagged"
         )

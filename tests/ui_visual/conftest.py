@@ -10,10 +10,12 @@ Skipped automatically if no display is available (e.g. in CI without Xvfb).
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 from PIL import Image
 
+VISUAL_DIR = Path(__file__).resolve().parent
 SCREENSHOTS_DIR = os.path.join(os.path.dirname(__file__), "screenshots")
 
 
@@ -23,12 +25,17 @@ def has_display() -> bool:
 
 
 def pytest_collection_modifyitems(config, items):
-    """Skip all visual tests when no display is available."""
+    """Skip the visual tests when no display is available.
+
+    A conftest in a subdirectory still receives every item in the session, so
+    the items are filtered to those under this directory.
+    """
     if has_display():
         return
     skip_marker = pytest.mark.skip(reason="No DISPLAY — visual tests require xcb/wayland")
     for item in items:
-        item.add_marker(skip_marker)
+        if item.path.resolve().is_relative_to(VISUAL_DIR):
+            item.add_marker(skip_marker)
 
 
 @pytest.fixture(autouse=True, scope="session")

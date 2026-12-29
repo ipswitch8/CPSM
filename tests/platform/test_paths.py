@@ -147,7 +147,7 @@ def test_log_dir_is_subdir_of_config_dir(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_launcher_tmp_dir_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
     pr = PathResolver()
-    assert str(pr.launcher_tmp_dir()).startswith("/tmp")
+    assert pr.launcher_tmp_dir() == Path("/tmp") / "cpsm-launchers"
 
 
 def test_launcher_tmp_dir_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -186,7 +186,7 @@ def test_expand_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CPSM_TEST_DIR", "/tmp/testdir")
     pr = PathResolver()
     result = pr.expand("$CPSM_TEST_DIR/file.txt")
-    assert "/tmp/testdir" in str(result)
+    assert result == (Path("/tmp/testdir") / "file.txt").resolve()
 
 
 # ---------------------------------------------------------------------------
