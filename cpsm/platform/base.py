@@ -235,6 +235,51 @@ class MultiplexerBackend(ABC):
         """Kill *target* pane."""
         ...
 
+    def attach_argv(self, session: str) -> list[str]:
+        """Return the argv that attaches a terminal to *session*."""
+        return ["tmux", "attach", "-t", f"={session}:"]
+
+    def same_server(self, first: str, second: str) -> bool:
+        """True if the two targets live on one server, so panes can move between them."""
+        return True
+
+    def is_legacy(self, target: str) -> bool:
+        """True if *target* is on a server that new sessions no longer go to."""
+        return False
+
+    def list_sessions_available(self) -> list[Session]:
+        """The sessions of every server that answers, for display and polling.
+
+        For display and polling only; use :meth:`list_sessions` before
+        starting or removing anything.
+
+        * A legacy server that answers with an error is left out of both.
+        * A legacy server that does not answer in time is left out of this one;
+          :meth:`list_sessions` raises.
+        * CPSM's own server answering with an error is left out of this one;
+          :meth:`list_sessions` raises.
+        * CPSM's own server not answering in time raises from both.
+
+        :meth:`server_problems` names each server that answered with an error.
+        """
+        return self.list_sessions()
+
+    def list_panes_available(self) -> list[Pane]:
+        """The panes of every server that answers (see :meth:`list_sessions_available`)."""
+        return self.list_panes(None)
+
+    def server_problems(self) -> list[str]:
+        """Describe each server that is there but answers only with errors."""
+        return []
+
+    def own_server_problem(self) -> str | None:
+        """Ask CPSM's own server and describe its error reply, if it gives one."""
+        return None
+
+    def relocate_legacy_servers(self) -> list[str]:
+        """Move old servers out of a CPSM GUI cgroup; return the units made."""
+        return []
+
     def displaced_panes(self, *, wait: bool = False) -> list[str]:
         """Report panes found outside their session scope after launch.
 

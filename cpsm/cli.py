@@ -72,8 +72,8 @@ def _make_services() -> SimpleNamespace:
     sub-modules (e.g. ``cpsm.platform.tmux_backend.TmuxBackend``) before
     this function is invoked.
     """
-    import cpsm.platform.tmux_backend as _tmux_mod
     from cpsm.data.repository import CpsmRepository
+    from cpsm.platform.routing_backend import create_tmux_backend
     from cpsm.services.config_service import ConfigService
     from cpsm.services.layout_service import LayoutService
     from cpsm.services.session_service import SessionService
@@ -81,7 +81,7 @@ def _make_services() -> SimpleNamespace:
 
     repository = CpsmRepository()
     config = ConfigService(repository)
-    backend = _tmux_mod.TmuxBackend()
+    backend = create_tmux_backend()
     templates = TemplateService()
     layout = LayoutService(backend)
     session = SessionService(config, backend, templates, layout)
@@ -430,6 +430,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
         else:
             for err in result.errors:
                 print(f"ERROR: {err}", file=sys.stderr)
+        for warning in result.warnings:
+            print(f"  [WARN] {warning}")
 
     return EXIT_OK if result.success else EXIT_LAUNCH_FAILED
 
@@ -528,10 +530,15 @@ def cmd_launch_group(args: argparse.Namespace) -> int:
             print(f"  [{status}] {mr.connection_id}{note}")
             for err in mr.errors:
                 print(f"ERROR: {mr.connection_id}: {err}", file=sys.stderr)
+        for err in result.errors:
+            print(f"ERROR: {err}", file=sys.stderr)
         if result.warnings:
             for w in result.warnings:
                 print(f"  [WARN] {w}")
 
+    # Nothing was attempted at all.
+    if not result.success and not result.member_results:
+        return EXIT_LAUNCH_FAILED
     # Partial failure: if any member failed we still return 0 with warnings
     # (documented: partial success yields EXIT_OK; individual statuses in output)
     return EXIT_OK
@@ -621,9 +628,13 @@ def cmd_launch_scene(args: argparse.Namespace) -> int:
         }
         print(json.dumps(payload))
     else:
+        for err in result.errors:
+            print(f"ERROR: {err}", file=sys.stderr)
         for gr in result.group_results:
             status = "OK" if gr.success else "FAIL"
             print(f"  [{status}] group '{gr.group_id}'")
+            for err in gr.errors:
+                print(f"ERROR: {gr.group_id}: {err}", file=sys.stderr)
             for mr in gr.member_results:
                 for err in mr.errors:
                     print(f"ERROR: {mr.connection_id}: {err}", file=sys.stderr)

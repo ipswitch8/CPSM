@@ -24,14 +24,26 @@ from cpsm.platform.base import (
     Session,
     Window,
 )
+from cpsm.platform.child_env import child_env
 from cpsm.platform.process_runner import ProcessRunner
 from cpsm.platform.scope_isolation import (
     PLACEMENT_RECHECK_S,
+    active_isolation,
     journal_unit_started,
     placement_problem,
     read_pid_cgroup,
     scope_unit_of,
     verify_launch,
+)
+from cpsm.platform.tmux_server import (
+    ENV_NAMES_OPTION,
+    PANE_ENV_EXCLUDED_PREFIXES,
+    ServerStartError,
+    ensure_server,
+    environment_script,
+    is_connection_lost,
+    is_server_gone,
+    server_memory_problem,
 )
 
 logger = logging.getLogger(__name__)
@@ -142,6 +154,38 @@ def pane_list_target(target: str) -> str:
     return exact_target(target)
 
 
+class ServerQueryError(subprocess.CalledProcessError):
+    """A tmux server is there but did not say what it holds."""
+
+    def __str__(self) -> str:
+        return f"{' '.join(self.cmd)} failed: {str(self.stderr).strip()}"
+
+
+OWN_SERVER_PROBLEM = "CPSM's tmux server is not responding"
+
+
+class DedicatedServerError(ServerQueryError):
+    """CPSM's own server answers with an error; the text is for the user."""
+
+    def __init__(self, error: subprocess.CalledProcessError, socket: str) -> None:
+        super().__init__(error.returncode, error.cmd, error.stdout, error.stderr)
+        self.socket = socket
+
+    def __str__(self) -> str:
+        reply = str(self.stderr or "").strip() or f"exit {self.returncode}"
+        return (
+            f"{OWN_SERVER_PROBLEM} ({reply}). Its sessions can't be managed until it "
+            f"exits; attach manually with `tmux {self.socket}` or end it."
+        )
+
+
+# Wait before asking again when a listing lost its connection.
+_LOST_RETRY_S = 0.1
+
+# How often the dedicated server's memory use is looked at.
+_SERVER_MEMORY_CHECK_S = 60.0
+
+
 # ---------------------------------------------------------------------------
 # TmuxBackend
 # ---------------------------------------------------------------------------
@@ -158,6 +202,13 @@ class TmuxBackend(MultiplexerBackend):
         runner: Inject a custom :class:`ProcessRunner`; defaults to a fresh
             instance.
         tmux_binary: Path or name of the tmux binary (default ``"tmux"``).
+        socket_name: If provided (and no *socket_path*), add ``-L <name>``.
+        dedicated: This is CPSM's own server.  With scope isolation active it
+            is started as a systemd service and no client may start it; new
+            panes get CPSM's whole current environment, secrets included, except
+            ``PANE_ENV_EXCLUDED`` and names with an excluded prefix.
+        start_server: False for a server CPSM only manages (the legacy one):
+            no client is allowed to start it.
     """
 
     # ------------------------------------------------------------------
@@ -231,6 +282,9 @@ class TmuxBackend(MultiplexerBackend):
         socket_path: Path | None = None,
         runner: ProcessRunner | None = None,
         tmux_binary: str = "tmux",
+        socket_name: str | None = None,
+        dedicated: bool = False,
+        start_server: bool = True,
         cgroup_reader: Callable[[int], str] = read_pid_cgroup,
         unit_started: Callable[[str], bool] = journal_unit_started,
         clock: Callable[[], float] = time.monotonic,
@@ -246,18 +300,136 @@ class TmuxBackend(MultiplexerBackend):
         self._placements: list[tuple[float, str, str, int]] = []
         self._placements_lock = threading.Lock()
         self._socket_path = socket_path
+        self._socket_name = socket_name
+        # What CPSM's own server last answered, if that was an error.
+        self.problem: str | None = None
+        self._dedicated = dedicated and socket_name is not None
+        self._may_start = start_server
+        self._memory_checked: float | None = None
         self._runner = runner or ProcessRunner()
+        # ``-N`` (never start a server) appeared in tmux 3.2.
+        self._has_no_start = False
         self.capabilities: BackendCapabilities = self._probe_capabilities()
+        self._has_no_start = _version_at_least(self.capabilities.version, "3.2")
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _prefix(self) -> list[str]:
-        """Return the argv prefix for every tmux invocation."""
+    def _socket_argv(self) -> list[str]:
+        """Return the tmux binary and the flags naming its socket."""
         if self._socket_path is not None:
             return [self._tmux, "-S", str(self._socket_path)]
+        if self._socket_name is not None:
+            return [self._tmux, "-L", self._socket_name]
         return [self._tmux]
+
+    def _managed(self) -> bool:
+        """True when the dedicated server must run as its own service."""
+        return self._dedicated and active_isolation() is not None
+
+    def _prefix(self) -> list[str]:
+        """Return the argv prefix for every tmux invocation."""
+        argv = self._socket_argv()
+        if self._has_no_start and (not self._may_start or self._managed()):
+            argv.append("-N")
+        return argv
+
+    def _ensure_server(self) -> None:
+        assert self._socket_name is not None
+        ensure_server(self._socket_name, tmux_binary=self._tmux, runner=self._runner)
+
+    def _sync_environment(self, target: str | None = None) -> None:
+        """Give the dedicated server CPSM's current environment.
+
+        A service does not inherit CPSM's environment, and a server outlives
+        the CPSM that started it, so this runs before every new pane.  *target*
+        names the session the pane is in; its own environment, filled by tmux
+        from whichever client created or attached it, would otherwise win.
+        """
+        if not self._dedicated:
+            return
+        if target is not None and target.startswith("="):
+            target = target.partition(":")[0] + ":"
+        previous = self._run(["show-options", "-gqv", ENV_NAMES_OPTION], check=False)
+        if previous.returncode != 0:
+            return  # no server yet
+        # A frozen CPSM that plain-started this server left its bootloader
+        # variables in it.  The listing holds values, so it is not logged.
+        shown = self._run(["show-environment", "-g"], check=False).stdout
+        stale = [
+            name
+            for name in (line.partition("=")[0] for line in shown.splitlines())
+            if name.startswith(PANE_ENV_EXCLUDED_PREFIXES) and name.split() == [name]
+        ]
+        script = environment_script(child_env(), [*previous.stdout.split(), *stale], target)
+        result = self._run(["source-file", "-"], check=False, input=script)
+        if result.returncode != 0:
+            # tmux's message is not logged: it may quote a value.
+            logger.warning("Could not set the pane environment (tmux %s)", result.returncode)
+
+    def attach_argv(self, session: str) -> list[str]:
+        """Return the argv that attaches a terminal to *session* here."""
+        return [*self._socket_argv(), "attach", "-t", session_target(session)]
+
+    def query_sessions(self) -> list[Session] | None:
+        """Like :meth:`list_sessions`, but None when there is no server.
+
+        Raises :class:`ServerQueryError` when the server answers with an error,
+        which must not be mistaken for a server without sessions.
+        """
+        args = ["list-sessions", "-F", self._SESSION_FMT]
+        result = self._run(args, check=False)
+        if result.returncode != 0 and is_connection_lost(result.stderr):
+            # Ask again: a server that was exiting is gone by now.
+            self._sleep(_LOST_RETRY_S)
+            result = self._run(args, check=False)
+        if result.returncode != 0:
+            if is_server_gone(result.stderr) or self._no_reply(result.returncode, result.stderr):
+                self.problem = None
+                return None
+            raise self._query_error(
+                subprocess.CalledProcessError(
+                    result.returncode, result.args, result.stdout, result.stderr
+                )
+            )
+        self.problem = None
+        return self._parse_sessions(result.stdout)
+
+    def _no_reply(self, returncode: int, stderr: str | None) -> bool:
+        """True for CPSM's own server: exit 1 without a word means no server."""
+        return self._dedicated and returncode == 1 and not str(stderr or "").strip()
+
+    def _query_error(self, error: subprocess.CalledProcessError) -> ServerQueryError:
+        """Return what to raise when the server answers a listing with *error*."""
+        if not self._dedicated:
+            return ServerQueryError(error.returncode, error.cmd, error.stdout, error.stderr)
+        socket = " ".join(self._socket_argv()[1:])
+        found = DedicatedServerError(error, socket)
+        if self.problem is None:
+            logger.error("%s", found)
+        self.problem = str(found)
+        return found
+
+    def own_server_problem(self) -> str | None:
+        """Ask CPSM's own server and describe its error reply, if it gives one."""
+        if not self._dedicated:
+            return None
+        try:
+            self.query_sessions()
+        except DedicatedServerError as exc:
+            return str(exc)
+        except (OSError, subprocess.SubprocessError):
+            return None  # no reply at all: whatever needs one says so
+        return None
+
+    def server_problems(self) -> list[str]:
+        return [self.problem] if self.problem else []
+
+    def server_pid(self) -> int | None:
+        """Return the pid of the running server, or None."""
+        result = self._run(["display-message", "-p", "#{pid}"], check=False)
+        return _parse_int(result.stdout) if result.returncode == 0 else None
 
     def _run(
         self,
@@ -265,18 +437,20 @@ class TmuxBackend(MultiplexerBackend):
         *,
         timeout: float = 5.0,
         check: bool = True,
+        input: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """Build the full argv and delegate to :class:`ProcessRunner`."""
         return self._runner.run(
             [*self._prefix(), *args],
             timeout=timeout,
             check=check,
+            input=input,
         )
 
     def _probe_capabilities(self) -> BackendCapabilities:
         """Probe tmux version and populate :class:`BackendCapabilities`."""
         result = self._runner.run(
-            [*self._prefix(), "-V"],
+            [*self._socket_argv(), "-V"],
             timeout=5.0,
             check=False,
         )
@@ -355,15 +529,18 @@ class TmuxBackend(MultiplexerBackend):
     # ------------------------------------------------------------------
 
     def list_sessions(self) -> list[Session]:
-        """Return all active tmux sessions."""
-        result = self._run(
-            ["list-sessions", "-F", self._SESSION_FMT],
-            check=False,
-        )
-        if result.returncode != 0:
-            # No sessions exist — tmux exits non-zero when server has no sessions.
-            return []
-        return self._parse_sessions(result.stdout)
+        """Return all active tmux sessions; empty when there is no server.
+
+        Raises :class:`ServerQueryError` when the server answers with an error.
+        """
+        try:
+            return self.query_sessions() or []
+        except ServerQueryError as exc:
+            # A client that exits 1 without a word has had no reply to report.
+            if exc.returncode == 1 and not str(exc.stderr or "").strip():
+                self.problem = None
+                return []
+            raise
 
     def new_session(
         self,
@@ -377,7 +554,10 @@ class TmuxBackend(MultiplexerBackend):
         if detached:
             args.append("-d")
         args += ["-s", name, "-x", str(width), "-y", str(height)]
-        self._run(args)
+        if self._dedicated:
+            self._new_dedicated_session(args)
+        else:
+            self._run(args)
         # Re-query to obtain full session data.
         sessions = self.list_sessions()
         for s in sessions:
@@ -390,6 +570,31 @@ class TmuxBackend(MultiplexerBackend):
             attached=not detached,
             created_at=datetime.now(tz=UTC),
         )
+
+    def _new_dedicated_session(self, args: list[str]) -> None:
+        """Run ``new-session``, first starting the server service if needed."""
+        for attempt in range(3):
+            # A server that answers with an error is there: never start another.
+            own = self.own_server_problem()
+            if own is not None:
+                raise ServerStartError(own)
+            if self._managed():
+                self._ensure_server()
+            self._sync_environment()
+            # The service starts with ``exit-empty off`` so it can wait for
+            # this; from here on the server ends with its last session.
+            extra = [";", "set-option", "-s", "exit-empty", "on"] if self._managed() else []
+            try:
+                self._run([*args, *extra])
+                if not self._managed():
+                    # A server started this way did not exist a moment ago.
+                    self._sync_environment()
+                return
+            except subprocess.CalledProcessError as exc:
+                # The last session ended between the check and new-session.
+                ended = is_server_gone(exc.stderr) or is_connection_lost(exc.stderr)
+                if attempt == 2 or not (self._managed() and ended):
+                    raise
 
     def attach_session(self, name: str) -> None:
         """Attach the current terminal to *name*."""
@@ -412,6 +617,7 @@ class TmuxBackend(MultiplexerBackend):
 
     def new_window(self, session: str, name: str | None = None) -> Window:
         """Create a new window in *session* and return it."""
+        self._sync_environment(session_target(session))
         args = ["new-window", "-t", session_target(session), "-P", "-F", self._WINDOW_FMT]
         if name is not None:
             args += ["-n", name]
@@ -454,7 +660,21 @@ class TmuxBackend(MultiplexerBackend):
             args = ["list-panes", "-a", "-F", self._PANE_FMT]
         else:
             args = ["list-panes", "-t", pane_list_target(target), "-F", self._PANE_FMT]
-        result = self._run(args)
+        try:
+            try:
+                result = self._run(args)
+            except subprocess.CalledProcessError as exc:
+                if not is_connection_lost(exc.stderr):
+                    raise
+                self._sleep(_LOST_RETRY_S)
+                result = self._run(args)
+        except subprocess.CalledProcessError as exc:
+            # A listing of one target also fails for a target that is not there.
+            if target is None and self._dedicated and not is_server_gone(exc.stderr):
+                if self._no_reply(exc.returncode, exc.stderr):
+                    return []
+                raise self._query_error(exc) from None
+            raise
         return self._parse_panes_from_fields(result.stdout, self._PANE_FIELDS)
 
     def split_pane(
@@ -469,6 +689,7 @@ class TmuxBackend(MultiplexerBackend):
         ``direction="v"`` → ``-v`` (stacked).
         ``before=True`` → adds ``-b`` flag.
         """
+        self._sync_environment(exact_target(target))
         args = ["split-window"]
         if direction == "h":
             args.append("-h")
@@ -516,11 +737,20 @@ class TmuxBackend(MultiplexerBackend):
         successful join, *src* no longer exists in its original session.
         Returns the moved Pane in its new location.
         """
-        args = ["join-pane", "-s", exact_target(src), "-t", exact_target(target)]
+        source = exact_target(src)
+        if source.startswith("%"):
+            pane_id = source
+        else:
+            # display-message falls back to another pane for a missing one.
+            self._run(["show-options", "-p", "-t", source])
+            pane_id = self._display(source, "#{pane_id}")
+        args = ["join-pane", "-s", pane_id, "-t", exact_target(target)]
         args.append("-h" if direction == "h" else "-v")
         if before:
             args.append("-b")
-        args += ["-d", "-P", "-F", self._SPLIT_PANE_FMT]
+        args.append("-d")
+        # join-pane cannot print, but the pane keeps its id: ask in the same call.
+        args += [";", "display-message", "-p", "-t", pane_id, self._SPLIT_PANE_FMT]
         result = self._run(args)
         panes = self._parse_panes_from_fields(result.stdout, self._SPLIT_PANE_FIELDS)
         if panes:
@@ -584,6 +814,7 @@ class TmuxBackend(MultiplexerBackend):
         and raise ``ScopeLaunchError`` if ``systemd-run`` failed.
         """
         target = exact_target(target)
+        self._sync_environment(target)
         args = ["respawn-pane"]
         if kill_existing:
             args.append("-k")
@@ -649,6 +880,16 @@ class TmuxBackend(MultiplexerBackend):
         Only checks that are due are made, unless *wait* is True, which sleeps
         until all of them are.
         """
+        problems: list[str] = []
+        if self._managed():
+            last = self._memory_checked
+            if last is None or self._clock() - last >= _SERVER_MEMORY_CHECK_S:
+                self._memory_checked = self._clock()
+                assert self._socket_name is not None
+                alert = server_memory_problem(self._socket_name, self._runner)
+                if alert:
+                    logger.error(alert)
+                    problems.append(alert)
         with self._placements_lock:
             if wait and self._placements:
                 remaining = max(due for due, *_ in self._placements) - self._clock()
@@ -657,7 +898,6 @@ class TmuxBackend(MultiplexerBackend):
             now = self._clock()
             ready = [p for p in self._placements if wait or p[0] <= now]
             self._placements = [p for p in self._placements if p not in ready]
-        problems: list[str] = []
         for _due, pane_id, unit, pid in ready:
             problem = placement_problem(unit, pid, self._pane_state(pane_id), self._read_cgroup)
             if problem:

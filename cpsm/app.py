@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,8 +29,8 @@ logger = logging.getLogger(__name__)
 
 def _make_services() -> SimpleNamespace:
     """Build the headless service stack (no Qt required)."""
-    import cpsm.platform.tmux_backend as _tmux_mod
     from cpsm.data.repository import CpsmRepository
+    from cpsm.platform.routing_backend import create_tmux_backend
     from cpsm.services.config_service import ConfigService
     from cpsm.services.layout_service import LayoutService
     from cpsm.services.session_service import SessionService
@@ -37,7 +38,7 @@ def _make_services() -> SimpleNamespace:
 
     repository = CpsmRepository()
     config = ConfigService(repository)
-    backend = _tmux_mod.TmuxBackend()
+    backend = create_tmux_backend()
     templates = TemplateService()
     layout = LayoutService(backend)
     session = SessionService(config, backend, templates, layout)
@@ -85,6 +86,22 @@ def _attach_monitor_service(services: SimpleNamespace) -> None:
         services.monitor_service = MonitorService(app)
     except Exception:
         logger.exception("Failed to attach MonitorService")
+
+
+def _relocate_legacy_servers(services: SimpleNamespace) -> threading.Thread:
+    """Move a server left in a GUI scope by an earlier CPSM, off the GUI thread."""
+
+    def _move() -> None:
+        try:
+            units = services.session._backend.relocate_legacy_servers()
+            if units:
+                logger.info("Moved a legacy tmux server into %s", ", ".join(units))
+        except Exception:
+            logger.warning("Could not move the legacy tmux server", exc_info=True)
+
+    thread = threading.Thread(target=_move, name="cpsm-legacy-move", daemon=True)
+    thread.start()
+    return thread
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +245,8 @@ def run_gui(argv: list[str] | None = None, *, config_path: Path | None = None) -
     from cpsm.platform import scope_isolation
 
     services.isolation = scope_isolation.activate()
+    if services.isolation.available:
+        _relocate_legacy_servers(services)
     _attach_monitor_service(services)  # GUI-only — needs QApplication
 
     # Fix #2 — start the status poller after QApplication exists

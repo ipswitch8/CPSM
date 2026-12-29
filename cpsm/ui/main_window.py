@@ -44,6 +44,7 @@ from PySide6.QtGui import (
     QStandardItem,
     QStandardItemModel,
 )
+from PySide6.QtGui import Qt as GuiQt
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -272,6 +273,13 @@ def _connection_rejection_reason(data: dict[str, Any]) -> str:
     return "Unknown validation error"
 
 
+def _literal(message: str) -> str:
+    """Return *message* so that a message box shows it as text, never as markup."""
+    if not GuiQt.mightBeRichText(message):
+        return message
+    return GuiQt.convertFromPlainText(message, Qt.WhiteSpaceMode.WhiteSpaceNormal)
+
+
 class MainWindow(QMainWindow):
     """CPSM main application window (§3.1).
 
@@ -322,6 +330,7 @@ class MainWindow(QMainWindow):
                     parent=self,
                 )
                 self._layout_controller.launch_failed.connect(self._show_launch_failure)
+                self._layout_controller.server_refused.connect(self._show_server_refusal)
             except Exception:
                 self._layout_controller = None
 
@@ -737,6 +746,7 @@ class MainWindow(QMainWindow):
         results = [*groups]
         for group in groups:
             results += list(getattr(group, "member_results", None) or [])
+        self._report_unanswering_server(results)
         errors: list[str] = []
         for item in results:
             if getattr(item, "success", True) is not False:
@@ -748,11 +758,92 @@ class MainWindow(QMainWindow):
         self._show_launch_failure("\n".join(errors))
         return False
 
+    def _report_unanswering_server(self, results: list[Any]) -> None:
+        """Show the warnings saying a launch may have duplicated a session."""
+        from cpsm.services.session_service import UNANSWERED_SERVER
+
+        found = [
+            warning
+            for item in results
+            if isinstance(getattr(item, "warnings", None), list)
+            for warning in item.warnings
+            if str(warning).startswith(UNANSWERED_SERVER)
+        ]
+        if found:
+            # A scene repeats its groups' warnings; its own comes first and names all.
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Launch Warning")
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText(found[0])
+            box.setObjectName("message_launch_warning")
+            box.exec()
+
+    def _notify_server_problems(self, session_svc: Any) -> None:
+        """Explain once why the sessions of a failing tmux server disappeared."""
+        from cpsm.platform.tmux_backend import OWN_SERVER_PROBLEM
+
+        try:
+            problems = session_svc.server_problems()
+        except Exception:
+            return
+        if not isinstance(problems, list):
+            return
+        own = [p for p in problems if str(p).startswith(OWN_SERVER_PROBLEM)]
+        others = [p for p in problems if p not in own]
+        if own and getattr(self, "_own_server_notice", None) is None:
+            self._own_server_notice = self._show_server_notice(
+                OWN_SERVER_PROBLEM,
+                "\n".join(own) + "\n\nNothing on it has been touched.",
+                "message_own_server_not_responding",
+            )
+        if others and getattr(self, "_server_notice", None) is None:
+            self._server_notice = self._show_server_notice(
+                "Existing tmux server is not responding",
+                "An existing tmux server is not responding, so its sessions are hidden "
+                "from CPSM and can't be checked. They have not been touched. New "
+                "launches go to CPSM's own server and may duplicate them.\n\n" + "\n".join(others),
+                "message_server_not_responding",
+            )
+
+    def _show_server_notice(self, title: str, text: str, object_name: str) -> QMessageBox:
+        notice = QMessageBox(
+            QMessageBox.Icon.Warning, title, text, QMessageBox.StandardButton.Ok, self
+        )
+        # The text quotes tmux; it must not be read as markup.
+        notice.setTextFormat(Qt.TextFormat.PlainText)
+        notice.setObjectName(object_name)
+        notice.setAccessibleName(title)
+        notice.setModal(False)
+        notice.show()
+        return notice
+
+    def _own_server_problem(self) -> str | None:
+        """Return why CPSM's own server is erroring, if it is."""
+        session = getattr(self._services, "session", None)
+        try:
+            problem = session.own_server_problem() if session is not None else None
+        except Exception:
+            return None
+        return problem if isinstance(problem, str) else None
+
+    def _own_server_refuses(self, title: str) -> bool:
+        """Show why and return True while CPSM's own server is erroring."""
+        problem = self._own_server_problem()
+        if problem is None:
+            return False
+        QMessageBox.warning(self, title, _literal(problem))
+        return True
+
+    @Slot(str)
+    def _show_server_refusal(self, problem: str) -> None:
+        QMessageBox.warning(self, "tmux server is not responding", _literal(problem))
+
     @Slot(str)
     def _show_launch_failure(self, message: str) -> None:
         logging.getLogger(__name__).error("Launch failed: %s", message)
         self.statusBar().showMessage("Launch failed", 5000)
-        QMessageBox.warning(self, "Launch Failed", message)
+        QMessageBox.warning(self, "Launch Failed", _literal(message))
 
     def _create_sidebar(self) -> None:
         """Build the left sidebar dock containing the session tree."""
@@ -1051,6 +1142,7 @@ class MainWindow(QMainWindow):
             with contextlib.suppress(Exception):
                 session_svc.cleanup_dead_panes(statuses)
         self._report_displaced_panes(session_svc)
+        self._notify_server_problems(session_svc)
         # Re-render the canvas: re-running set_layout with the current data
         # walks the panes and re-evaluates _status_lookup for each.
         if hasattr(self, "_screen_map_widget") and self._screen_map_widget._layout_data:
@@ -2405,7 +2497,7 @@ class MainWindow(QMainWindow):
         try:
             repo.save(save_doc, target)
         except Exception as exc:
-            QMessageBox.warning(self, "Save Failed", str(exc))
+            QMessageBox.warning(self, "Save Failed", _literal(str(exc)))
 
     def _make_conn_editor_kwargs(self, conn: Connection | None) -> dict[str, Any]:
         """Build kwargs dict for ConnectionEditorDialog."""
@@ -2626,7 +2718,10 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(
                     self,
                     "Connection Not Saved",
-                    "The connection could not be saved:\n\n" + _connection_rejection_reason(data),
+                    _literal(
+                        "The connection could not be saved:\n\n"
+                        + _connection_rejection_reason(data)
+                    ),
                 )
                 return
             # Keep a folder that exists only because the edited connection
@@ -2679,7 +2774,7 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 # Never drop an edit silently: say why it was rejected.
                 QMessageBox.warning(
-                    self, "Group Not Saved", f"The group could not be saved:\n\n{exc}"
+                    self, "Group Not Saved", _literal(f"The group could not be saved:\n\n{exc}")
                 )
                 return
             # Keep a folder that exists only because the edited group sat in
@@ -5523,7 +5618,9 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("No services — cannot stop", 3000)
                 return
             sess_name = self._services.session.session_name(conn.id)
-            self._services.session.kill_session(sess_name)
+            killed = self._services.session.kill_session(sess_name)
+            if killed is False and self._own_server_refuses("Stop failed"):
+                return
             self.statusBar().showMessage(f"Stopped {conn.id}", 3000)
         except Exception as exc:
             QMessageBox.warning(self, "Stop failed", str(exc))
@@ -5534,14 +5631,20 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("No services — cannot stop group", 3000)
             return
         errors: list[str] = []
+        failed = False
         for cid in grp.members:
             try:
                 sess_name = self._services.session.session_name(cid)
-                self._services.session.kill_session(sess_name)
+                # kill_session logs and returns False on failure.
+                if self._services.session.kill_session(sess_name) is False:
+                    failed = True
             except Exception as exc:
                 errors.append(f"{cid}: {exc}")
+        own = self._own_server_problem() if failed else None
+        if own:
+            errors.append(own)
         if errors:
-            QMessageBox.warning(self, "Stop group — partial failure", "\n".join(errors))
+            QMessageBox.warning(self, "Stop group — partial failure", _literal("\n".join(errors)))
         else:
             self.statusBar().showMessage(f"Stopped group {grp.id}", 3000)
 
@@ -5553,6 +5656,9 @@ class MainWindow(QMainWindow):
         """Kill then relaunch *conn*."""
         killed = False
         try:
+            # The relaunch would be refused: do not kill anything first.
+            if self._own_server_refuses("Reconnect failed"):
+                return
             if self._services is not None:
                 try:
                     sess_name = self._services.session.session_name(conn.id)
@@ -5617,6 +5723,8 @@ class MainWindow(QMainWindow):
         try:
             sessions = backend.list_sessions()
         except Exception:
+            # The edit was saved but not applied: say so if our server refuses.
+            self._own_server_refuses("Layout not applied")
             return
         prefix = f"cpsm-group-{gid}-mon-"
         if not any(s.name.startswith(prefix) for s in sessions):
@@ -5867,12 +5975,14 @@ class MainWindow(QMainWindow):
             # Live mode — also drive the tmux backend
             if self._layout_controller is not None:
                 try:
-                    self._layout_controller.on_drop_connection(
+                    applied = self._layout_controller.on_drop_connection(
                         connection_id, target_pane_id, zone, modifiers
                     )
                 except Exception as exc:
-                    QMessageBox.warning(self, "Drop failed", str(exc))
+                    QMessageBox.warning(self, "Drop failed", _literal(str(exc)))
                     return
+                if applied is False:
+                    return  # refused, and already explained
             # Mutate document side as well, but only when the drop target can be
             # matched confidently. In Live mode the canvas renders a synthesized
             # layout whose ``__pane_N`` serials do NOT correspond to the group
@@ -6085,10 +6195,16 @@ class MainWindow(QMainWindow):
             # Live mode: drive tmux backend AND mutate document
             if self._layout_controller is not None:
                 try:
-                    self._layout_controller.on_drop_pane(src_pane_id, dst_pane_id, zone, modifiers)
+                    if (
+                        self._layout_controller.on_drop_pane(
+                            src_pane_id, dst_pane_id, zone, modifiers
+                        )
+                        is False
+                    ):
+                        return  # refused, and already explained
                     self.load_document(self._document)
                 except Exception as exc:
-                    QMessageBox.warning(self, "Drop failed", str(exc))
+                    QMessageBox.warning(self, "Drop failed", _literal(str(exc)))
                     return
             # Also apply document mutation for save-state consistency
             if _apply_pane_drop_mutation():

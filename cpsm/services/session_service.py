@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import functools
 import logging
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -33,7 +35,6 @@ from cpsm.data.schema import (
     Group,
 )
 from cpsm.platform.base import MultiplexerBackend
-from cpsm.platform.tmux_backend import session_target
 from cpsm.services.config_service import ConfigService
 from cpsm.services.layout_service import LayoutService
 from cpsm.services.pane_command import build_pane_command, write_launcher_tmpfile
@@ -106,6 +107,50 @@ class LayoutConflictError(ValueError):
 # ---------------------------------------------------------------------------
 # Result dataclasses
 # ---------------------------------------------------------------------------
+
+
+UNANSWERED_SERVER = "Existing tmux server is not responding"
+
+
+def _launched_connections(result: Any) -> list[str]:
+    """Return the connection ids a single, group or scene result is about."""
+    items = [result, *(getattr(result, "group_results", None) or [])]
+    for group in list(items):
+        items += getattr(group, "member_results", None) or []
+    return list(dict.fromkeys(filter(None, (getattr(i, "connection_id", "") for i in items))))
+
+
+def _refusal(kind: str, identifier: str, error: str) -> Any:
+    """Return the result of a *kind* launch that was not attempted."""
+    if kind == "launch_scene":
+        return SceneLaunchResult(success=False, scene_id=identifier, errors=[error])
+    if kind == "launch_group":
+        return GroupLaunchResult(
+            success=False, group_id=identifier, session_name="", errors=[error]
+        )
+    return LaunchResult(success=False, session_name="", connection_id=identifier, errors=[error])
+
+
+def _reports_unanswering_servers(launch: Callable[..., Any]) -> Callable[..., Any]:
+    """Refuse *launch* while CPSM's own server is erroring; warn about others."""
+
+    @functools.wraps(launch)
+    def _launch(self: Any, *args: Any, **kwargs: Any) -> Any:
+        problem = self.own_server_problem()
+        if problem:
+            return _refusal(launch.__name__, args[1], problem)
+        result = launch(self, *args, **kwargs)
+        problems = self.server_problems()
+        if problems:
+            who = ", ".join(_launched_connections(result)) or "a connection"
+            result.warnings.extend(
+                f"{UNANSWERED_SERVER} ({problem}); sessions on it can't be checked, "
+                f"so {who} may now be running twice."
+                for problem in problems
+            )
+        return result
+
+    return _launch
 
 
 @dataclass
@@ -199,6 +244,7 @@ class SessionService:
     # Single-connection launch (§5.4)
     # ------------------------------------------------------------------
 
+    @_reports_unanswering_servers
     def launch(
         self,
         doc: CpsmDocument,
@@ -241,7 +287,28 @@ class SessionService:
         profile = conn.launch_profile
 
         if existing_pane is None:
-            running = self._running_session(sname, connection_id)
+            try:
+                running = self._running_session(sname, connection_id)
+                if running is None:
+                    # Another group's own copy is a separate instance by design.
+                    separate = {
+                        self.session_name(connection_id, g.id)
+                        for g in doc.groups
+                        if eff_group_id and g.id != eff_group_id and g.isolation == "per-group"
+                    }
+                    running = self._running_on_legacy(connection_id, separate)
+                    if running is not None:
+                        sname = running.name
+            except Exception as exc:
+                # Respawning on a guess could kill a running session.
+                return LaunchResult(
+                    success=False,
+                    session_name=sname,
+                    connection_id=connection_id,
+                    errors=[f"Could not tell whether '{connection_id}' is running: {exc}"],
+                )
+            if running is not None:
+                sname = running.name
             if running is not None:
                 # Respawning would kill the running session and start another.
                 if not running.attached:
@@ -276,7 +343,7 @@ class SessionService:
             # Ensure session exists
             if existing_pane is None:
                 self._ensure_session(sname)
-                pane_target = f"{sname}:0"
+                pane_target = self._launch_target(sname)
             else:
                 pane_target = existing_pane
 
@@ -312,21 +379,124 @@ class SessionService:
         )
 
     def _running_session(self, sname: str, connection_id: str) -> Any | None:
-        """Return session *sname* if *connection_id* is running in it, else None."""
+        """Return session *sname* if *connection_id* is running in it, else None.
+
+        Raises when a server cannot be asked and the connection was not found
+        on the ones that answer.
+        """
         try:
-            session = next((s for s in self._backend.list_sessions() if s.name == sname), None)
-            if session is None:
-                return None
-            for pane in self._backend.list_panes(None):
-                if (
-                    pane.session == sname
-                    and not pane.dead
-                    and _extract_cpsm_conn_id(pane.start_command or "") == connection_id
-                ):
-                    return session
-        except Exception as exc:
-            logger.warning("Could not tell whether '%s' is running: %s", connection_id, exc)
+            return self._find_running(
+                sname,
+                connection_id,
+                self._backend.list_sessions,
+                lambda: self._backend.list_panes(None),
+            )
+        except Exception:
+            # What runs on a server that answers can still be attached to.
+            found = self._find_running(
+                sname,
+                connection_id,
+                self._backend.list_sessions_available,
+                self._backend.list_panes_available,
+            )
+            if found is None:
+                raise
+            return found
+
+    @staticmethod
+    def _find_running(
+        sname: str,
+        connection_id: str,
+        sessions: Callable[[], list[Any]],
+        panes: Callable[[], list[Any]],
+    ) -> Any | None:
+        session = next((s for s in sessions() if s.name == sname), None)
+        if session is None:
+            return None
+        for pane in panes():
+            if (
+                pane.session == sname
+                and not pane.dead
+                and _extract_cpsm_conn_id(pane.start_command or "") == connection_id
+            ):
+                return session
         return None
+
+    def _is_legacy(self, target: str) -> bool:
+        """True when *target* is on a server CPSM must not kill anything on."""
+        return self._backend.is_legacy(target) is True
+
+    def _launch_target(self, sname: str) -> str:
+        """Return the pane of session *sname* that a launch may respawn.
+
+        On a legacy server only a dead pane is reused; anything alive there is
+        left running and the connection gets a new pane beside it.
+        """
+        if not self._is_legacy(f"{sname}:"):
+            return f"{sname}:0"
+        panes = self._backend.list_panes(f"{sname}:0")
+        dead = next((p for p in panes if p.dead), None)
+        if dead is not None:
+            return dead.id
+        return self._backend.split_pane(panes[0].id, "h").id
+
+    def _list_group_panes(self, sessions: list[Any]) -> tuple[list[Any], set[str]]:
+        """Return all panes, and the sessions whose panes could not be listed."""
+        try:
+            return list(self._backend.list_panes(None)), set()
+        except Exception as exc:
+            logger.warning("Could not list all panes, asking session by session: %s", exc)
+        panes: list[Any] = []
+        unlisted: set[str] = set()
+        for session in sessions:
+            if not session.name.startswith("cpsm-"):
+                continue
+            try:
+                found = [
+                    pane
+                    for window in self._backend.list_windows(session.name)
+                    for pane in self._backend.list_panes(f"{session.name}:{window.index}")
+                ]
+            except Exception:
+                found = []
+            # A session always has a pane, so none means the listing failed.
+            if found:
+                panes += found
+            else:
+                unlisted.add(session.name)
+        return panes, unlisted
+
+    def _running_on_legacy(
+        self, connection_id: str, separate: set[str] | None = None
+    ) -> Any | None:
+        """Return the legacy-server session running *connection_id*, else None.
+
+        Raises when a legacy session's panes cannot be listed.
+        """
+        for session in self._backend.list_sessions():
+            name = session.name
+            if not name.startswith("cpsm-") or name in (separate or ()):
+                continue
+            if not self._is_legacy(f"{name}:"):
+                continue
+            for window in self._backend.list_windows(name):
+                for pane in self._backend.list_panes(f"{name}:{window.index}"):
+                    if (
+                        not pane.dead
+                        and _extract_cpsm_conn_id(pane.start_command or "") == connection_id
+                    ):
+                        return session
+        return None
+
+    def server_problems(self) -> list[str]:
+        """Return the tmux servers that answer only with errors."""
+        problems = self._backend.server_problems()
+        return problems if isinstance(problems, list) else []
+
+    def own_server_problem(self) -> str | None:
+        """Return why CPSM's own server cannot be used, if it says."""
+        problem = self._backend.own_server_problem()
+        return problem if isinstance(problem, str) else None
 
     def placement_problems(self, *, wait: bool = False) -> list[str]:
         """Return the panes found outside their session scope since launch."""
@@ -355,7 +525,10 @@ class SessionService:
             discover_launchers,
         )
 
-        argv = ["tmux", "attach", "-t", session_target(session_name)]
+        argv = list(self._backend.attach_argv(session_name))
+        if not argv:
+            logger.warning("No command attaches to session %s; no terminal opened", session_name)
+            return
         last_err: Exception | None = None
         for launcher in discover_launchers():
             if isinstance(launcher, LocalShellLauncher):
@@ -385,6 +558,7 @@ class SessionService:
     # Group launch (§5.5)
     # ------------------------------------------------------------------
 
+    @_reports_unanswering_servers
     def launch_group(
         self,
         doc: CpsmDocument,
@@ -602,24 +776,36 @@ class SessionService:
         prefix = f"cpsm-group-{group_id}-mon-"
         try:
             all_sessions_list = list(self._backend.list_sessions())
-        except Exception:
-            all_sessions_list = []
+        except Exception as exc:
+            # Blind, a launch could respawn over running panes.
+            return GroupLaunchResult(
+                success=False,
+                group_id=group_id,
+                session_name="",
+                errors=[f"Could not list tmux sessions: {exc}"],
+            )
         existing_sessions_meta: dict[str, Any] = {
             s.name: s for s in all_sessions_list if s.name.startswith(prefix)
         }
         existing_sessions: set[str] = set(existing_sessions_meta.keys())
         # Pull all panes once and bucket per-session
-        try:
-            all_panes = self._backend.list_panes(None)
-        except Exception:
-            all_panes = []
+        all_panes, unlisted = self._list_group_panes(all_sessions_list)
         panes_by_session: dict[str, list[Any]] = {}
         for p in all_panes:
-            if p.session in existing_sessions:
+            # Both servers may have a session of this name; take the one addressed.
+            if (
+                p.session in existing_sessions
+                and self._backend.same_server(p.id, f"{p.session}:") is not False
+            ):
                 panes_by_session.setdefault(p.session, []).append(p)
         # Drop empty sessions (0 panes total) — kill and treat as absent.
         for sess_name in list(existing_sessions):
+            if sess_name in unlisted:
+                continue
             if not panes_by_session.get(sess_name):
+                if self._is_legacy(f"{sess_name}:"):
+                    unlisted.add(sess_name)
+                    continue
                 with contextlib.suppress(Exception):
                     self._backend.kill_session(sess_name)
                 existing_sessions.discard(sess_name)
@@ -649,6 +835,7 @@ class SessionService:
         # layout and clicking Launch moves the live pane via ``join-pane``
         # instead of duplicating it.
         tagged_panes: dict[str, tuple[str, str]] = {}
+        live_cids: set[str] = set()
         for p in all_panes:
             if not getattr(p, "session", "").startswith("cpsm-"):
                 continue
@@ -656,9 +843,13 @@ class SessionService:
             if cid:
                 # Last-write-wins on the rare case of duplicate launches.
                 tagged_panes[cid] = (p.session, p.id)
+                if not getattr(p, "dead", False):
+                    live_cids.add(cid)
 
         # Plan moves: connection -> dst_session it should be in.
         moves: list[tuple[str, str, str]] = []  # (src_pane_id, src_sess, dst_sess)
+        # Running on a server the destination session is not on.
+        elsewhere: set[str] = set()
         for mon_idx, monitor in enumerate(layout.monitors):
             dst_sess = f"cpsm-group-{group_id}-mon-{mon_idx}"
             for vp in monitor.viewports:
@@ -667,8 +858,33 @@ class SessionService:
                     cid = pane.connection_id
                     if cid and cid in tagged_panes:
                         cur_sess, cur_pane_id = tagged_panes[cid]
-                        if cur_sess != dst_sess:
+                        # Equal names on two servers are two sessions.
+                        same = self._backend.same_server(cur_pane_id, f"{dst_sess}:") is not False
+                        if same and cur_sess == dst_sess:
+                            continue
+                        if same:
                             moves.append((cur_pane_id, cur_sess, dst_sess))
+                        elif cid in live_cids:
+                            elsewhere.add(cid)
+                            warnings.append(
+                                f"'{cid}' is already running in session '{cur_sess}' on "
+                                "another tmux server; it was left there."
+                            )
+                            member_results.append(
+                                LaunchResult(
+                                    success=True,
+                                    session_name=cur_sess,
+                                    connection_id=cid,
+                                    already_running=True,
+                                )
+                            )
+
+        # Sessions holding a pane that stays where it is: nothing may remove it.
+        held_sessions = {
+            p.session
+            for p in all_panes
+            if _extract_cpsm_conn_id(getattr(p, "start_command", "") or "") in elsewhere
+        }
 
         if moves:
             # Ensure destination sessions exist before joining into them.
@@ -716,6 +932,8 @@ class SessionService:
                 ]
                 if cpsm_panes and non_cpsm:
                     for p in non_cpsm:
+                        if self._is_legacy(p.id):
+                            continue
                         with contextlib.suppress(Exception):
                             self._backend.kill_pane(p.id)
             # Kill source sessions that are now empty (single-launch sessions
@@ -729,27 +947,51 @@ class SessionService:
                 except Exception:
                     # Already gone — fine.
                     continue
-                if not remaining:
+                if not remaining and not self._is_legacy(f"{src}:"):
                     with contextlib.suppress(Exception):
                         self._backend.kill_session(src)
             # Refresh per-session pane snapshots after the moves.
             try:
-                refreshed = self._backend.list_panes(None)
-            except Exception:
-                refreshed = []
+                now = list(self._backend.list_sessions())
+            except Exception as exc:
+                return GroupLaunchResult(
+                    success=False,
+                    group_id=group_id,
+                    session_name="",
+                    member_results=member_results,
+                    warnings=warnings,
+                    errors=[f"Could not list tmux sessions: {exc}"],
+                )
+            refreshed, unlisted = self._list_group_panes(now)
             panes_by_session = {}
-            existing_sessions = set()
+            existing_sessions = {name for name in unlisted if name.startswith(prefix)}
             for p in refreshed:
-                if p.session.startswith(prefix):
+                if (
+                    p.session.startswith(prefix)
+                    and self._backend.same_server(p.id, f"{p.session}:") is not False
+                ):
                     existing_sessions.add(p.session)
                     panes_by_session.setdefault(p.session, []).append(p)
-            existing_sessions_meta = {
-                s.name: s
-                for s in (self._backend.list_sessions() if self._backend else [])
-                if s.name.startswith(prefix)
-            }
+            existing_sessions_meta = {s.name: s for s in now if s.name.startswith(prefix)}
 
         for mon_idx, monitor in enumerate(layout.monitors):
+            mon_session = f"cpsm-group-{group_id}-mon-{mon_idx}"
+            if mon_session in unlisted:
+                warnings.append(
+                    f"Could not list the panes of session '{mon_session}'; it was left alone."
+                )
+                member_results.extend(
+                    LaunchResult(
+                        success=False,
+                        session_name=mon_session,
+                        connection_id=pane.connection_id,
+                        errors=[f"Panes of '{mon_session}' could not be listed"],
+                    )
+                    for vp in monitor.viewports
+                    for pane in vp.panes
+                    if pane.connection_id and pane.connection_id not in elsewhere
+                )
+                continue
             # Monitors with no populated panes:
             #  - Don't create an empty session / spawn an empty terminal.
             #  - DO kill any pre-existing prefix-matching session that
@@ -759,12 +1001,15 @@ class SessionService:
             #    user sees a "duplicate" of the moved pane.
             total_panes_on_mon = sum(len(vp.panes) for vp in monitor.viewports)
             if total_panes_on_mon == 0:
-                stale_session = f"cpsm-group-{group_id}-mon-{mon_idx}"
-                if stale_session in existing_sessions:
-                    with contextlib.suppress(Exception):
-                        self._backend.kill_session(stale_session)
+                if mon_session in existing_sessions:
+                    if mon_session in held_sessions or self._is_legacy(f"{mon_session}:"):
+                        warnings.append(
+                            f"Session '{mon_session}' was left running; stop it to remove it."
+                        )
+                    else:
+                        with contextlib.suppress(Exception):
+                            self._backend.kill_session(mon_session)
                 continue
-            mon_session = f"cpsm-group-{group_id}-mon-{mon_idx}"
             if not primary_session:
                 primary_session = mon_session
             # Resolve schema monitor → live MonitorInfo for geometry
@@ -787,6 +1032,7 @@ class SessionService:
                     existing_panes=panes_by_session.get(mon_session, []),
                     member_results=member_results,
                     warnings=warnings,
+                    elsewhere=elsewhere,
                 )
                 # If no client is currently attached to the session (e.g.
                 # the user closed the terminal but the tmux session
@@ -836,7 +1082,7 @@ class SessionService:
 
                 # Populate each pane with its connection's launcher
                 for pane_target, pane_obj in zip(pane_targets, vp.panes, strict=False):
-                    if pane_obj.connection_id is None:
+                    if pane_obj.connection_id is None or pane_obj.connection_id in elsewhere:
                         # Empty slot → placeholder
                         try:
                             placeholder = self._templates.render_placeholder()
@@ -942,6 +1188,7 @@ class SessionService:
         existing_panes: list[Any],
         member_results: list[LaunchResult],
         warnings: list[str],
+        elsewhere: set[str] | None = None,
     ) -> None:
         """Reconcile *mon_session* to *monitor*'s layout, matching panes by
         ``connection_id`` (extracted from ``pane_start_command``) rather than
@@ -966,6 +1213,16 @@ class SessionService:
             panes_by_win.setdefault(p.window_index, []).append(p)
         for win_idx in panes_by_win:
             panes_by_win[win_idx].sort(key=lambda x: x.pane_index)
+
+        # Connections already running in this session on a legacy server.  One
+        # that changed window is moved, because its old pane is never killed.
+        live_legacy: dict[str, str] = {}
+        for p in existing_panes:
+            cid = _extract_cpsm_conn_id(getattr(p, "start_command", "") or "")
+            if cid and not getattr(p, "dead", False) and self._is_legacy(p.id):
+                live_legacy[cid] = p.id
+
+        in_layout = {p.connection_id for vp in monitor.viewports for p in vp.panes}
 
         for vp_idx, vp in enumerate(monitor.viewports):
             if not vp.panes:
@@ -1017,7 +1274,7 @@ class SessionService:
             plan: list[tuple[Any, Any | None, bool]] = []
             for layout_pane in vp.panes:
                 cid = getattr(layout_pane, "connection_id", None)
-                if cid is not None:
+                if cid is not None and cid not in (elsewhere or ()):
                     ex = existing_by_conn.get(cid)
                     if ex is not None and ex.id not in claimed_pane_ids:
                         claimed_pane_ids.add(ex.id)
@@ -1035,9 +1292,10 @@ class SessionService:
                     )
                     if ph is not None:
                         claimed_pane_ids.add(ph.id)
-                        plan.append(
-                            (layout_pane, ph, True)  # always respawn placeholder
-                        )
+                        # Always respawn a placeholder, but on a legacy server
+                        # never over something still running.
+                        respawn = bool(getattr(ph, "dead", False)) or not self._is_legacy(ph.id)
+                        plan.append((layout_pane, ph, respawn))
                     else:
                         plan.append((layout_pane, None, True))
 
@@ -1047,7 +1305,18 @@ class SessionService:
 
             resolved: list[tuple[Any, Any]] = []  # (layout_pane, pane_obj)
             for layout_pane, ex, needs_respawn in plan:
-                if ex is None:
+                running_id = live_legacy.get(getattr(layout_pane, "connection_id", None) or "")
+                if ex is None and running_id and anchor_pane_target is not None:
+                    try:
+                        pane_obj = self._backend.join_pane(
+                            running_id, anchor_pane_target, split_dir
+                        )
+                    except Exception as exc:
+                        warnings.append(f"Reconcile: could not move pane {running_id}: {exc}")
+                        continue
+                    claimed_pane_ids.add(pane_obj.id)
+                    anchor_pane_target = pane_obj.id
+                elif ex is None:
                     if anchor_pane_target is None:
                         warnings.append(f"Reconcile: no anchor pane to split on {target_window}")
                         break
@@ -1069,6 +1338,7 @@ class SessionService:
                         new_pane.id,
                         member_results,
                         warnings,
+                        elsewhere,
                     )
                 else:
                     pane_obj = ex
@@ -1081,14 +1351,25 @@ class SessionService:
                             ex.id,
                             member_results,
                             warnings,
+                            elsewhere,
                         )
                 resolved.append((layout_pane, pane_obj))
 
             # ── Phase 4: kill unclaimed existing panes ──────────────────
             for p in existing_win:
-                if p.id not in claimed_pane_ids:
-                    with contextlib.suppress(Exception):
-                        self._backend.kill_pane(p.id)
+                if p.id in claimed_pane_ids:
+                    continue
+                cid = _extract_cpsm_conn_id(getattr(p, "start_command", "") or "")
+                if cid and cid in (elsewhere or ()):
+                    continue
+                if self._is_legacy(p.id):
+                    if cid and not getattr(p, "dead", False) and cid not in in_layout:
+                        warnings.append(
+                            f"'{cid}' was left running in '{mon_session}'; stop it to remove it."
+                        )
+                    continue
+                with contextlib.suppress(Exception):
+                    self._backend.kill_pane(p.id)
 
             # ── Phase 5: reorder via swap-pane so layout order matches
             #            tmux pane_index order ────────────────────────────
@@ -1134,11 +1415,12 @@ class SessionService:
         pane_target: str,
         member_results: list[LaunchResult],
         warnings: list[str],
+        elsewhere: set[str] | None = None,
     ) -> None:
         """Respawn one pane with the launcher for *layout_pane*. Used by both
         the reconcile path and (indirectly via duplication) the fresh path.
         Empty (None connection_id) panes get the placeholder."""
-        if layout_pane.connection_id is None:
+        if layout_pane.connection_id is None or layout_pane.connection_id in (elsewhere or ()):
             try:
                 placeholder = self._templates.render_placeholder()
                 self._backend.respawn_pane(
@@ -1276,6 +1558,7 @@ class SessionService:
     # Scene launch (§5.6)
     # ------------------------------------------------------------------
 
+    @_reports_unanswering_servers
     def launch_scene(self, doc: CpsmDocument, scene_id: str) -> SceneLaunchResult:
         """Launch all groups in a scene, applying ``on_conflict`` policy.
 
@@ -1427,7 +1710,7 @@ class SessionService:
             if state not in dead_states:
                 continue
             pane_id = getattr(st, "pane_id", "") or ""
-            if not pane_id:
+            if not pane_id or self._is_legacy(pane_id):
                 continue
             try:
                 self._backend.kill_pane(pane_id)

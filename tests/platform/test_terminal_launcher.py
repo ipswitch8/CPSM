@@ -235,3 +235,37 @@ def test_discover_launchers_windows_registry(monkeypatch: pytest.MonkeyPatch) ->
     names = [launcher.name for launcher in launchers]
     assert "wt" in names
     assert names[0] == "wt"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "LocalShellLauncher",
+        "WezTermLauncher",
+        "AlacrittyLauncher",
+        "KittyLauncher",
+        "KonsoleLauncher",
+        "GnomeTerminalLauncher",
+        "XtermLauncher",
+    ],
+)
+@pytest.mark.parametrize("argv", [[], [""]], ids=["no-argv", "blank"])
+def test_no_terminal_is_opened_for_an_empty_command(
+    name: str, argv: list[str], spawned_terminals: list[list[str]]
+) -> None:
+    from cpsm.platform import terminal_launcher
+
+    with pytest.raises(ValueError, match="No command"):
+        getattr(terminal_launcher, name)().spawn(argv, title="t")
+
+    assert spawned_terminals == []
+
+
+def test_the_suite_records_terminals_instead_of_opening_them(
+    spawned_terminals: list[list[str]],
+) -> None:
+    from cpsm.platform.terminal_launcher import KonsoleLauncher
+
+    assert KonsoleLauncher().spawn(["true"], title="t") == 0
+
+    assert spawned_terminals[0][0] == "konsole"

@@ -257,6 +257,7 @@ class TestPlaceholders:
     def test_same_window_edge_drag(self, awkward_tmp: Path) -> None:
         backend = _backend()
         ctrl = _controller(backend, vp=_viewport("aaa", "bbb"), empty=False)
+        backend.list_panes_available.return_value = [MagicMock(id="%1", dead=True)]
 
         ctrl.on_drop_pane("%1", "%2", "right", 0)
 

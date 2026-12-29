@@ -19,14 +19,18 @@ NOT save it — the user must click "Save All" to persist.
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
-from typing import TYPE_CHECKING, Literal
+import subprocess
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Literal
 
 from PySide6.QtCore import QObject, Signal, Slot
 
 from cpsm.data.schema import CpsmDocument, ScreenLayout, Viewport
-from cpsm.platform.base import MultiplexerBackend
+from cpsm.platform.base import MultiplexerBackend, Pane
 from cpsm.platform.scope_isolation import ScopeLaunchError
+from cpsm.platform.tmux_backend import DedicatedServerError
 from cpsm.services.config_service import ConfigService
 from cpsm.services.layout_service import LayoutService
 from cpsm.services.pane_command import build_pane_command, build_shell_command
@@ -82,6 +86,32 @@ def _zone_for_modifiers(zone: str, modifiers: int) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _reports_refusal(slot: Callable[..., None]) -> Callable[..., bool]:
+    """Make *slot* report CPSM's own server answering with an error.
+
+    The result is False when that happened, so the caller can stop too.
+    """
+
+    @functools.wraps(slot)
+    def _slot(self: Any, *args: Any) -> bool:
+        try:
+            slot(self, *args)
+        except subprocess.CalledProcessError as exc:
+            problem = (
+                str(exc)
+                if isinstance(exc, DedicatedServerError)
+                else self._backend.own_server_problem()
+            )
+            if not isinstance(problem, str):
+                raise
+            logger.error("%s", problem)
+            self.server_refused.emit(problem)
+            return False
+        return True
+
+    return _slot
+
+
 class LayoutController(QObject):
     """Mediates ScreenMapWidget drag-drop signals to LayoutService + backend.
 
@@ -103,6 +133,9 @@ class LayoutController(QObject):
 
     launch_failed: Signal = Signal(str)
     """Emitted with a message when a launch did not get its session scope."""
+
+    server_refused: Signal = Signal(str)
+    """Emitted when CPSM's own tmux server answered a drop with an error."""
 
     def __init__(
         self,
@@ -153,6 +186,7 @@ class LayoutController(QObject):
     # ------------------------------------------------------------------
 
     @Slot(str, str, str, int)
+    @_reports_refusal
     def on_drop_connection(
         self,
         connection_id: str,
@@ -161,6 +195,9 @@ class LayoutController(QObject):
         modifiers: int,
     ) -> None:
         """Handle a connection dropped onto a pane.
+
+        Returns False (see :func:`_reports_refusal`) if CPSM's own server
+        refused it.
 
         Parameters
         ----------
@@ -230,7 +267,7 @@ class LayoutController(QObject):
             return
 
         is_empty = self._pane_is_empty(target_pane_id, vp)
-        window_target = vp.tmux_window_name or vp.id
+        window_target = self._window_target(vp)
 
         def pane_command() -> str:
             # Built only once a launch is certain, so a cancelled drop leaves
@@ -273,6 +310,7 @@ class LayoutController(QObject):
             self._apply_and_lock(vp, window_target, "split")
 
     @Slot(str, str, str, int)
+    @_reports_refusal
     def on_drop_pane(
         self,
         src_pane_id: str,
@@ -281,6 +319,9 @@ class LayoutController(QObject):
         modifiers: int,
     ) -> None:
         """Handle a pane dragged onto another pane.
+
+        Returns False (see :func:`_reports_refusal`) if CPSM's own server
+        refused it.
 
         Parameters
         ----------
@@ -333,28 +374,36 @@ class LayoutController(QObject):
             return
 
         same_window = src_vp.id == dst_vp.id
-        window_target = dst_vp.tmux_window_name or dst_vp.id
+        window_target = self._window_of(dst_vp, dst_pane_id)
 
         if same_window:
-            if effective_zone == "center":
-                # Same-window center → swap
-                self._backend.swap_panes(src_pane_id, dst_pane_id)
-                self._apply_and_lock(dst_vp, window_target, "swap")
-            else:
-                # Same-window edge → swap then respawn source as placeholder
-                self._backend.swap_panes(src_pane_id, dst_pane_id)
+            self._backend.swap_panes(src_pane_id, dst_pane_id)
+            # A drag is a move: the pane id follows its process, so respawning
+            # it would kill what was dragged.  Only an exited pane is cleared.
+            source = self._pane(src_pane_id)
+            if effective_zone != "center" and source is not None and source.dead:
                 try:
                     self._backend.respawn_pane(
                         src_pane_id, self._placeholder_command(src_vp), kill_existing=True
                     )
                 except Exception as exc:
                     logger.warning("on_drop_pane: placeholder respawn failed: %s", exc)
-                self._apply_and_lock(dst_vp, window_target, "swap")
+            self._apply_and_lock(dst_vp, window_target, "swap")
         else:
             # Cross-viewport drag
-            src_window = src_vp.tmux_window_name or src_vp.id
-            # Break source pane → placeholder in source window
-            self._backend.break_pane(src_pane_id, detached=True)
+            src_window = self._window_of(src_vp, src_pane_id)
+            if self._backend.same_server(src_pane_id, window_target) is False:
+                logger.warning(
+                    "on_drop_pane: %s and %s are on different tmux servers; not moved",
+                    src_pane_id,
+                    window_target,
+                )
+                return
+            # Break source pane → placeholder in source window.  A pane alone
+            # in its window has nothing to break out of (and tmux would move
+            # the window to another session); move_pane takes it as it is.
+            if not self._alone_in_window(src_pane_id):
+                self._backend.break_pane(src_pane_id, detached=True)
             # Move broken pane to destination window
             self._backend.move_pane(src_pane_id, window_target)
             # Apply split at drop zone if not center
@@ -395,7 +444,7 @@ class LayoutController(QObject):
             return
 
         pane_index = self._find_pane_index(pane_id, vp)
-        window_target = vp.tmux_window_name or vp.id
+        window_target = self._window_target(vp)
 
         # Only the preserve-geometry path respawns, so only it needs a script.
         placeholder = build_shell_command(f"shell-{vp.id}")
@@ -442,7 +491,7 @@ class LayoutController(QObject):
         # Capture layout of the owning viewport if possible
         vp = self._find_viewport_for_pane(pane_id)
         if vp is not None:
-            window_target = vp.tmux_window_name or vp.id
+            window_target = self._window_target(vp)
             self._apply_and_lock(vp, window_target, "split")
         self._dirty = True
 
@@ -469,7 +518,7 @@ class LayoutController(QObject):
 
         vp = self._find_viewport_for_pane(pane_id)
         if vp is not None:
-            window_target = vp.tmux_window_name or vp.id
+            window_target = self._window_target(vp)
             self._apply_and_lock(vp, window_target, "resize")
 
     # ------------------------------------------------------------------
@@ -508,6 +557,66 @@ class LayoutController(QObject):
                         return vp
         return None
 
+    def _window_target(self, vp: Viewport) -> str:
+        """Return the tmux target of *vp*'s window, qualified with its session.
+
+        A bare window name is matched in whichever session (and on whichever
+        server) tmux picks.  The session is the running group session this
+        layout and monitor were launched into: its first viewport is window 0
+        and later ones are windows named after the viewport.  With no such
+        session the bare name is all there is.
+        """
+        name = vp.tmux_window_name or vp.id
+        if self._doc is None or self._screen_layout is None:
+            return name
+        position = next(
+            (
+                (mon_idx, vp_idx)
+                for mon_idx, monitor in enumerate(self._screen_layout.monitors)
+                for vp_idx, candidate in enumerate(monitor.viewports)
+                if candidate.id == vp.id
+            ),
+            None,
+        )
+        groups = [g for g in self._doc.groups if g.default_layout_id == self._screen_layout.id]
+        if position is None or not groups:
+            return name
+        mon_idx, vp_idx = position
+        try:
+            sessions = self._backend.list_sessions()
+        except Exception:
+            sessions = self._backend.list_sessions_available()
+        running = {s.name for s in sessions}
+        for group in groups:
+            session = f"cpsm-group-{group.id}-mon-{mon_idx}"
+            if session in running:
+                return f"{session}:{0 if vp_idx == 0 else name}"
+        return name
+
+    def _window_of(self, vp: Viewport, pane_id: str) -> str:
+        """Like :meth:`_window_target`, falling back to where *pane_id* is now.
+
+        Without a running group session the bare window name would be looked up
+        on the dedicated server, even for a pane that is on a legacy one.
+        """
+        target = self._window_target(vp)
+        if ":" in target:
+            return target
+        pane = self._pane(pane_id)
+        return target if pane is None else f"{pane.session}:{pane.window_index}"
+
+    def _pane(self, pane_id: str) -> Pane | None:
+        """Return the tmux pane *pane_id*, or None when no server reports it."""
+        return next((p for p in self._backend.list_panes_available() if p.id == pane_id), None)
+
+    def _alone_in_window(self, pane_id: str) -> bool:
+        panes = list(self._backend.list_panes_available())
+        source = next((p for p in panes if p.id == pane_id), None)
+        if source is None:
+            return False
+        where = (source.session, source.window_index)
+        return sum((p.session, p.window_index) == where for p in panes) == 1
+
     def _find_pane_index(self, pane_id: str, vp: Viewport) -> int:
         """Return the zero-based index of *pane_id* within *vp.panes*, or 0."""
         for i, pane in enumerate(vp.panes):
@@ -516,8 +625,19 @@ class LayoutController(QObject):
         return 0
 
     def _pane_is_empty(self, pane_id: str, vp: Viewport) -> bool:
-        """Return True if the pane identified by *pane_id* has no connection."""
-        return all(pane.connection_id != pane_id for pane in vp.panes)
+        """Return True if a drop may take over the pane *pane_id* without asking.
+
+        A tmux pane id matches no connection id, so it is looked up: only a
+        placeholder or an exited pane is empty, and an unknown one is not.
+        """
+        if any(pane.connection_id == pane_id for pane in vp.panes):
+            return False
+        if not pane_id.startswith("%"):
+            return True
+        live = self._pane(pane_id)
+        return live is not None and (
+            live.dead or "cpsm-launcher-placeholder-" in (live.start_command or "")
+        )
 
     def _apply_and_lock(
         self,

@@ -8,6 +8,7 @@ Spec: §1.5, §5.7
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections.abc import Callable
@@ -332,13 +333,17 @@ class StatusPoller(QThread):
             try:
                 panes: list[Pane] = self._backend.list_panes()
             except Exception:
+                # One server failing must not hide what the others report.
+                try:
+                    panes = list(self._backend.list_panes_available())
+                except Exception:
+                    panes = []
                 # Backend unavailable — most commonly because the tmux server
                 # exited after the last cpsm session was reaped.  Treat as
                 # "no panes anywhere" so the disappeared-detection branch
                 # below synthesizes UNKNOWN for any previously-known panes;
                 # the UI then resolves them to "disconnected" instead of
                 # rendering a stale snapshot forever.
-                panes = []
 
             # session_name → attached.  Used to detect "user closed the
             # terminal window" — the tmux pane stays alive but nothing is
@@ -351,6 +356,9 @@ class StatusPoller(QThread):
                 # Sessions query failed; default everything to attached so
                 # we don't spuriously mark live panes as disconnected.
                 attached_map = {}
+                with contextlib.suppress(Exception):
+                    for sess in self._backend.list_sessions_available():
+                        attached_map[sess.name] = bool(getattr(sess, "attached", False))
 
             if self._stop.loadRelaxed():
                 return

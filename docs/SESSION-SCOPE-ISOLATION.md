@@ -56,6 +56,9 @@ systemd-run --user --unit=cpsm-tmux-<socket-name> --slice=cpsm.slice \
     tmux -S "$SOCKET" new-session -d -s cpsm-bootstrap 'sleep infinity'
 ```
 
+> Note: the unit form above is the original recommendation and does not work as written. See
+> [SESSION-SCOPE-PROBE.md](SESSION-SCOPE-PROBE.md) for the measured finding and the form used.
+
 - **Does the server just become the new single target?** No, as long as R2 holds. cgroup v2
   charges memory and swap to the cgroup a process is *in*, not to its parent process. Measured
   2026-12-28: a pane holding 400 MB was charged 401 MB in its `tmux-spawn-*.scope`, while the

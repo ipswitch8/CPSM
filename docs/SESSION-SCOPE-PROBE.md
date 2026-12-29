@@ -110,3 +110,57 @@ never moves panes.
 This corrects R2's statement that it no longer matters whether tmux's own move
 succeeds. Phase 3 (server as its own service) keeps the same wait valid, because
 it compares the pane with whatever cgroup the server is in.
+
+## Which service Type holds a tmux server
+
+Date: 2026-12-29, same versions. Private sockets, uniquely named units in
+`cpsm.slice` with the properties of R1 (`KillMode=process`, `OOMPolicy=continue`,
+`MemoryMax=512M`, `MemorySwapMax=0`, `--collect`).
+
+| Unit | ExecStart | Observed |
+|---|---|---|
+| default (`simple`), the form in R1 | `tmux new-session -d` | **Unusable.** The client is the main process, so the unit is `inactive` at once, although the server is still running. |
+| `forking` | `tmux new-session -d` | `active`, `MainPID` is the server, socket answers when `systemd-run` returns. Needs a session. |
+| `exec` | `tmux -D` | `active`, `MainPID` is the server, `exit-empty off` is forced and no session is needed. The socket does **not** answer yet when `systemd-run` returns. |
+| `forking` | `tmux start-server ; set-option -s exit-empty off` | `active`, `MainPID` is the server, socket answers on return, no session needed. **Used.** |
+
+Also observed:
+
+- A server in its own service has the user manager as its parent, and its panes
+  still move to `tmux-spawn-*.scope`.
+- A second `systemd-run` with a unit name in use fails with "already loaded",
+  which serialises server starts between processes. A second *unit name* on a
+  socket that already has a server exits 0 and leaves no unit.
+- With `exit-empty on`, ending the last session ends the server and the unit is
+  collected. A socket file left behind does not stop the next start.
+- `tmux -N` with no server fails with "no server running" and starts nothing.
+- The service's environment is the user manager's, not the starter's.
+- tmux 3.4 `join-pane` has no `-P`/`-F`.
+
+## Moving an already running legacy server out of the GUI scope
+
+Date: 2026-12-29, same versions. **It works.** The user manager's
+`StartTransientUnit` method with a `PIDs` property (called with `busctl --user`)
+moves running processes into a new scope without restarting them. The other
+properties set were `Slice=cpsm.slice`, `CollectMode=inactive-or-failed` and
+`OOMPolicy=continue`; the job mode was `fail`.
+
+Method: in each of 5 rounds a throwaway server on a private socket was started
+inside a throwaway `app-probetest-cpsm-*.scope`, with tmux cut off from the
+user bus so that its pane stayed in that scope as well; server and pane were
+then moved. All under `user-<uid>.slice/user@<uid>.service`.
+
+| Check | Result (5/5 rounds) |
+|---|---|
+| Server cgroup | `app.slice/app-probetest-cpsm-*.scope` to `cpsm.slice/cpsm-probe-mv-server-*.scope` |
+| Pane cgroup | same scope to `cpsm.slice/cpsm-probe-mv-pane-*.scope` |
+| PIDs | unchanged |
+| `send-keys` round trip in the moved pane | still worked |
+| Units after `kill-server` | none left |
+| Successful call | prints the path of the queued job |
+| PID that had exited | `Call failed: Failed to set unit properties: No such process`, rc 1, nothing created |
+
+The call only queues a job, so CPSM reads the cgroup back before counting a
+move as done. Only the listed PIDs move, not their children, so the processes
+under each pane are listed too. Memory already allocated stays charged to the
+old cgroup (documented cgroup v2 behaviour, not measured here).

@@ -348,6 +348,8 @@ class TestSameWindowPaneToPaneEdge:
         ctrl, backend = _make_controller(layout=layout)
         ctrl._find_viewport_for_pane = lambda pid: vp  # type: ignore[method-assign]
 
+        backend.list_panes_available.return_value = [MagicMock(id="src-01", dead=True)]
+
         ctrl.on_drop_pane("src-01", "dst-01", "top", 0)
 
         backend.swap_panes.assert_called_once_with("src-01", "dst-01")

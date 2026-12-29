@@ -39,6 +39,7 @@ from cpsm.platform.scope_isolation import (
     safe_description,
     session_unit_name,
 )
+from cpsm.platform.tmux_backend import TmuxBackend
 from cpsm.services.layout_service import LayoutService
 from cpsm.services.pane_command import build_pane_command, build_shell_command
 from cpsm.services.session_service import (
@@ -345,6 +346,7 @@ def test_placeholders_are_not_wrapped(isolated: ScopeIsolation) -> None:
     service = _service(doc, backend)
     service._respawn_layout_pane(doc, "s", _viewport(None), Pane(connection_id=None), "%1", [], [])
     ctrl = _controller(backend, vp=_viewport("aaa", "bbb"), empty=False)
+    backend.list_panes_available.return_value = [MagicMock(id="%1", dead=True)]
     ctrl.on_drop_pane("%1", "%2", "right", 0)
     backend.list_panes.return_value = [MagicMock(pane_index=0, start_command="", session="")]
     service.launch_group(doc, "grp")
@@ -1027,7 +1029,9 @@ def test_session_terminal_argv_is_attach_only(monkeypatch: pytest.MonkeyPatch) -
     launcher = MagicMock()
     launcher.spawn.side_effect = lambda argv, **kw: seen.append(argv)
     monkeypatch.setattr(terminal_launcher, "discover_launchers", lambda: [launcher])
-    service = SessionService(MagicMock(), _backend(), MagicMock(), MagicMock())
+    runner = MagicMock()
+    runner.run.return_value = subprocess.CompletedProcess([], 0, "tmux 3.4", "")
+    service = SessionService(MagicMock(), TmuxBackend(runner=runner), MagicMock(), MagicMock())
 
     service._spawn_terminal_for_session("cpsm-x", "x")
 

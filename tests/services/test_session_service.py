@@ -13,6 +13,7 @@ Coverage target: ≥ 90%
 
 from __future__ import annotations
 
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ from cpsm.data.schema import (
     Viewport,
 )
 from cpsm.platform.base import MultiplexerBackend
+from cpsm.platform.tmux_backend import TmuxBackend
 from cpsm.services.config_service import ConfigService
 from cpsm.services.layout_service import LayoutService
 from cpsm.services.session_service import (
@@ -1579,8 +1581,24 @@ class TestTerminalAttachTarget:
         monkeypatch.setattr(
             "cpsm.platform.terminal_launcher.discover_launchers", lambda: [launcher]
         )
-        service = _make_service(CpsmDocument())
+        runner = MagicMock()
+        runner.run.return_value = subprocess.CompletedProcess([], 0, "tmux 3.4", "")
+        service = _make_service(CpsmDocument(), backend=TmuxBackend(runner=runner))
 
         service._spawn_terminal_for_session("cpsm-web", "web")
 
         assert launcher.spawn.call_args[0][0] == ["tmux", "attach", "-t", "=cpsm-web:"]
+
+
+def test_no_terminal_for_a_backend_that_gives_no_attach_command(
+    tmp_path, monkeypatch, caplog, spawned_terminals
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    service = SessionService(
+        MagicMock(), MagicMock(), MagicMock(), MagicMock(), launcher_tmp_dir=tmp_path
+    )
+
+    service._spawn_terminal_for_session("cpsm-x", "x")
+
+    assert spawned_terminals == []
+    assert "no terminal opened" in caplog.text

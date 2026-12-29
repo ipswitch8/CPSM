@@ -313,3 +313,316 @@ class TestStatusPollerStarted:
 
         services = _make_services()
         assert hasattr(services, "key_service"), "key_service missing from services"
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_legacy_server_is_moved_only_when_scopes_work(
+    qapp, fake_services, tmp_path, empty_doc, monkeypatch, available
+) -> None:
+    from cpsm import app
+    from cpsm.platform import scope_isolation
+
+    config_path = tmp_path / ".cpsm.yaml"
+    config_path.write_text("schema_version: 1\nsettings: {}\n", encoding="utf-8")
+    fake_services.config.load.return_value = empty_doc
+    status = scope_isolation.IsolationStatus(supported=True, available=available)
+    monkeypatch.setattr(scope_isolation, "activate", lambda: status)
+    move = app._relocate_legacy_servers
+    threads = []
+    monkeypatch.setattr(app, "_relocate_legacy_servers", lambda s: threads.append(move(s)))
+
+    with (
+        patch("cpsm.app._make_services", return_value=fake_services),
+        patch("cpsm.ui.main_window.MainWindow"),
+        patch.object(qapp, "exec", return_value=0),
+    ):
+        app.run_gui(config_path=config_path)
+
+    for thread in threads:
+        thread.join(10)
+    assert fake_services.session._backend.relocate_legacy_servers.called is available
+
+
+def test_a_server_that_stops_answering_is_explained_once_and_warned_per_launch(
+    qapp, monkeypatch
+) -> None:
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMessageBox
+
+    from cpsm.services.session_service import UNANSWERED_SERVER, LaunchResult
+    from cpsm.ui.main_window import MainWindow
+    from cpsm.workers.status_poller import StatusPoller
+
+    shown: list[str] = []
+    formats: list[Qt.TextFormat] = []
+
+    def _exec(box: QMessageBox) -> int:
+        shown.append(box.text())
+        formats.append(box.textFormat())
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "exec", _exec)
+    session = MagicMock()
+    session.server_problems.return_value = ["socket s: protocol version mismatch"]
+    services = MagicMock()
+    services.session = session
+    services.status_poller = StatusPoller(MagicMock(), interval_ms=100)
+    window = MainWindow(services=services)
+
+    # The signal a finished status poll sends.
+    services.status_poller.poll_complete.emit([])
+    notice = window._server_notice
+    services.status_poller.poll_complete.emit([])
+
+    assert window._server_notice is notice and not notice.isModal()
+    assert "protocol version mismatch" in notice.text()
+    assert notice.textFormat() == Qt.TextFormat.PlainText
+    warning = f"{UNANSWERED_SERVER} (x); web may now be running twice."
+    result = LaunchResult(True, "cpsm-web", "web", warnings=[warning, "something else"])
+    assert window._report_launch_errors(result)
+    assert shown == [warning]
+    assert formats == [Qt.TextFormat.PlainText]
+    window.close()
+
+
+@pytest.mark.parametrize("command", ["launch", "launch-group", "launch-scene"])
+def test_every_cli_launch_prints_its_warnings(monkeypatch, capsys, command) -> None:
+    from cpsm import cli
+    from cpsm.services.session_service import (
+        GroupLaunchResult,
+        LaunchResult,
+        SceneLaunchResult,
+    )
+
+    services = MagicMock()
+    services.session.launch.return_value = LaunchResult(True, "cpsm-x", "x", warnings=["twice"])
+    services.session.launch_group.return_value = GroupLaunchResult(
+        True, "x", "cpsm-x", warnings=["twice"]
+    )
+    services.session.launch_scene.return_value = SceneLaunchResult(True, "x", warnings=["twice"])
+    monkeypatch.setattr(cli, "_make_services", lambda: services)
+    monkeypatch.setattr(cli, "_activate_isolation", lambda: None)
+    monkeypatch.setattr(cli, "_report_placement", lambda svc: None)
+
+    assert cli.dispatch([command, "x"]) == 0
+
+    assert "[WARN] twice" in capsys.readouterr().out
+
+
+def _rendered(text: str) -> str:
+    """What a message box shows for *text*: markup only if Qt takes it for markup."""
+    from PySide6.QtGui import Qt, QTextDocument
+
+    if not Qt.mightBeRichText(text):
+        return text
+    document = QTextDocument()
+    document.setHtml(text)
+    return document.toPlainText()
+
+
+_MARKUP = '<b>bold</b> &lt; <img src="nowhere">'
+
+
+def _warnings(monkeypatch) -> list[str]:
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, "warning", staticmethod(lambda _parent, _title, text, *a: shown.append(text))
+    )
+    return shown
+
+
+def test_a_launch_failure_is_shown_literally(qapp, monkeypatch) -> None:
+    from cpsm.ui.main_window import MainWindow
+
+    shown = _warnings(monkeypatch)
+    window = MainWindow()
+    message = f"c1: {_MARKUP}\nsecond line"
+
+    window._show_launch_failure(message)
+
+    (text,) = shown
+    assert _rendered(text) == message
+    # Non-breaking spaces would stop wrapping and be copied with the text.
+    assert "\xa0" not in text and "&nbsp;" not in text
+    window.close()
+
+
+def test_a_save_failure_is_shown_literally(qapp, monkeypatch, tmp_path) -> None:
+    from cpsm.ui.main_window import MainWindow
+
+    shown = _warnings(monkeypatch)
+    services = MagicMock()
+    services.config_path = tmp_path / "doc.yaml"
+    services.repository.save.side_effect = OSError(_MARKUP)
+    window = MainWindow(services=services)
+
+    window._save_document()
+
+    (text,) = shown
+    assert _rendered(text) == _MARKUP
+    window.close()
+
+
+_OWN = "CPSM's tmux server is not responding (<b>reply</b>). Its sessions can't be managed."
+
+
+def test_the_poll_keeps_running_and_explains_an_erroring_own_server(qapp, tmp_path) -> None:
+    import subprocess
+
+    from cpsm.platform.process_runner import ProcessRunner
+    from cpsm.platform.routing_backend import RoutingTmuxBackend
+    from cpsm.platform.tmux_backend import TmuxBackend
+    from cpsm.services.session_service import SessionService
+    from cpsm.ui.main_window import MainWindow
+    from cpsm.workers.status_poller import StatusPoller
+
+    class _Mismatch(ProcessRunner):
+        def run(self, argv, **kwargs):
+            if "-V" in argv:
+                return subprocess.CompletedProcess(argv, 0, "tmux 3.4", "")
+            if kwargs.get("check", True):
+                raise subprocess.CalledProcessError(1, argv, "", "protocol version mismatch")
+            return subprocess.CompletedProcess(argv, 1, "", "protocol version mismatch")
+
+    primary = TmuxBackend(socket_name="x", dedicated=True, runner=_Mismatch())
+    backend = RoutingTmuxBackend(primary, [])
+    services = MagicMock()
+    services.session = SessionService(
+        MagicMock(), backend, MagicMock(), MagicMock(), launcher_tmp_dir=tmp_path
+    )
+    services.status_poller = StatusPoller(backend, interval_ms=100)
+    window = MainWindow(services=services)
+    polls: list[object] = []
+
+    def _count(statuses: object) -> None:
+        polls.append(statuses)
+        if len(polls) == 2:
+            services.status_poller.stop()
+
+    services.status_poller.poll_complete.connect(_count)
+    services.status_poller.run()
+
+    assert len(polls) == 2
+    notice = window._own_server_notice
+    assert not notice.isModal() and notice.objectName() == "message_own_server_not_responding"
+    assert "protocol version mismatch" in notice.text() and "tmux -L x" in notice.text()
+    assert getattr(window, "_server_notice", None) is None
+    window.close()
+
+
+@pytest.mark.parametrize("action", ["stop", "stop-group", "reconnect"])
+def test_stop_and_reconnect_say_why_the_own_server_refuses(qapp, monkeypatch, action) -> None:
+    from cpsm.ui.main_window import MainWindow
+
+    shown = _warnings(monkeypatch)
+    services = MagicMock()
+    services.session.own_server_problem.return_value = _OWN
+    # Only the first kill fails; a group's other members must still be tried.
+    services.session.kill_session.side_effect = [False, True]
+    window = MainWindow(services=services)
+    conn = MagicMock(id="web")
+    # The real relaunch can open a modal dialog.
+    relaunch = MagicMock()
+    monkeypatch.setattr(window, "_launch_connection", relaunch)
+
+    if action == "stop":
+        window._stop_connection(conn)
+    elif action == "stop-group":
+        window._stop_group(MagicMock(id="g", members=["web", "db"]))
+    else:
+        window._reconnect_connection(conn)
+
+    assert [_rendered(text) for text in shown] == [_OWN]
+    if action == "reconnect":
+        services.session.kill_session.assert_not_called()
+        relaunch.assert_not_called()
+    if action == "stop-group":
+        assert services.session.kill_session.call_count == 2
+    assert "Stopped" not in window.statusBar().currentMessage()
+    window.close()
+
+
+def test_stop_group_reports_every_failure_once_after_trying_all(qapp, monkeypatch) -> None:
+    from cpsm.ui.main_window import MainWindow
+
+    shown = _warnings(monkeypatch)
+    services = MagicMock()
+    services.session.own_server_problem.return_value = _OWN
+    services.session.kill_session.side_effect = [RuntimeError("boom"), False, False, True]
+    window = MainWindow(services=services)
+
+    window._stop_group(MagicMock(id="g", members=["a", "b", "c", "d"]))
+
+    assert services.session.kill_session.call_count == 4
+    (text,) = shown
+    assert _rendered(text) == f"a: boom\n{_OWN}"
+    window.close()
+
+
+def _erroring_window(tmp_path, legacy_sessions: str = ""):
+    """A window over the real service and router, its own tmux server erroring."""
+    from cpsm.data.schema import CpsmDocument
+    from cpsm.ui.main_window import MainWindow
+    from tests.services.test_tmux_sockets import _own, _Server, _session_service
+
+    server = _Server()
+    legacy = _Server(broken=False, sessions=legacy_sessions)
+    services = MagicMock()
+    services.session = _session_service(_own(server, legacy), tmp_path)
+    services.templates.render.return_value = "#!/bin/bash\n"
+    window = MainWindow(services=services, document=CpsmDocument())
+    return window, services, server, legacy
+
+
+def test_stop_group_still_stops_the_legacy_members(qapp, monkeypatch, tmp_path) -> None:
+    shown = _warnings(monkeypatch)
+    window, _services, _server, legacy = _erroring_window(tmp_path, "$1|cpsm-b|0|0")
+
+    window._stop_group(MagicMock(id="g", members=["a", "b"]))
+
+    assert "kill-session" in legacy.commands()
+    assert len(shown) == 1 and "protocol version mismatch" in shown[0]
+    window.close()
+
+
+def test_a_layout_resync_says_why_nothing_was_applied(qapp, monkeypatch, tmp_path) -> None:
+    from tests.services.test_tmux_sockets import _READ_ONLY, _REFUSAL
+
+    shown = _warnings(monkeypatch)
+    window, _services, server, _legacy = _erroring_window(tmp_path)
+
+    window._resync_tmux_to_layout("g")
+
+    assert [_rendered(text) for text in shown] == [_REFUSAL]
+    assert set(server.commands()) <= _READ_ONLY
+    window.close()
+
+
+@pytest.mark.parametrize("gesture", ["connection", "pane"])
+def test_a_refused_live_drop_is_shown_and_leaves_the_document(
+    qapp, monkeypatch, tmp_path, gesture
+) -> None:
+    from tests.services.test_tmux_sockets import _REFUSAL
+    from tests.ui.test_screen_map_gestures import _make_layout, _make_pane, _make_viewport
+
+    shown = _warnings(monkeypatch)
+    window, _services, _server, _legacy = _erroring_window(tmp_path)
+    layout = _make_layout(viewports=[_make_viewport(panes=[_make_pane("db")])])
+    window._layout_controller.set_document(window._document)
+    window._layout_controller.set_screen_layout(layout)
+    window._radio_screens_live.setChecked(True)
+    # What a drop that went through would do next.
+    followed_up = MagicMock()
+    for name in ("_save_document", "load_document", "_refresh_screens_members_list"):
+        monkeypatch.setattr(window, name, getattr(followed_up, name))
+
+    if gesture == "connection":
+        window._on_screen_map_drop_connection("web", "db", "right", 0)
+    else:
+        window._on_screen_map_drop_pane("%0", "", "center", 0)
+
+    assert [_rendered(text) for text in shown] == [_REFUSAL]
+    assert followed_up.mock_calls == []
+    window.close()
