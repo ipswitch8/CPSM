@@ -66,6 +66,8 @@ class Pane:
     # the pane (e.g. ``bash /tmp/cpsm-launcher-<conn_id>-<rand>.sh``).
     # Stable across the pane's lifetime; cannot be overwritten by the
     # running process. CPSM uses this to identify owned panes.
+    run_as: str = ""  # ``@cpsm_run_as``, set by the claude-local launcher;
+    # any process in the pane can change it.
 
 
 @dataclass(frozen=True)

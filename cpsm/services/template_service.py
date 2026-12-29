@@ -33,6 +33,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+from cpsm.platform.scope_isolation import active_isolation
 from cpsm.platform.ssh_binary import has_ssh_option
 
 __all__ = ["TemplateMustacheError", "TemplateNotFoundError", "TemplateService"]
@@ -451,7 +452,13 @@ class TemplateService:
             rc_flag = f"--remote-control {shlex.quote(str(rc_name))}"
             claude_options = f"{rc_flag} {claude_options}".strip() if claude_options else rc_flag
 
+        # Caps for a scope a launcher starts itself (the target user's manager).
+        # Empty while CPSM runs sessions without scopes.
+        isolation = active_isolation()
+
         ctx: dict[str, Any] = {
+            "session_memory_max": str(isolation.caps.memory_max) if isolation else "",
+            "session_swap_max": str(isolation.caps.memory_swap_max) if isolation else "",
             # Connection identity
             "connection_id": _get("id"),
             "name": _get("name"),

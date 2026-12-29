@@ -38,11 +38,12 @@ from cpsm.platform.scope_isolation import (
 from cpsm.services.session_service import _extract_cpsm_conn_id
 from cpsm.workers.status_poller import PaneState, PaneStatus
 
-__all__ = ["PRE_UPGRADE_NOTE", "OomCause", "OomEvent", "SessionHealth"]
+__all__ = ["CHARGED_NOTE", "PRE_UPGRADE_NOTE", "OomCause", "OomEvent", "SessionHealth"]
 
 logger = logging.getLogger(__name__)
 
 PRE_UPGRADE_NOTE = "not isolated (started before upgrade)"
+CHARGED_NOTE = "charged to the launching user"
 
 _OOM_EXIT_STATUS = 137
 _JOURNAL_INTERVAL_S = 30.0
@@ -54,6 +55,13 @@ _UNIT_MEMORY_S = 120.0
 # cpsm-session-<id>-<epoch>-<pid>-<n>
 _UNIT_PARTS_RE = re.compile(r"^cpsm-session-(?P<id>.+)-(?P<epoch>\d+)-\d+-\d+$")
 _UNIT_OPTION_RE = re.compile(r"--unit=(cpsm-session-[A-Za-z0-9_.-]+)")
+# The ``@cpsm_run_as`` pane option: "<launcher pid>:launching", or
+# "<launcher pid>:<uid>:<unit>".  Anything in the pane can write it, so the unit
+# is matched strictly: it becomes part of a path.  The numbers are bounded, as
+# int() refuses a very long one.
+_RUN_AS_RE = re.compile(
+    r"(?P<pid>\d{1,10}):(?:launching|(?P<uid>\d{1,10}):(?P<unit>cpsm-session-[A-Za-z0-9_.-]+))"
+)
 
 
 def _unquoted(start_command: str) -> str:
@@ -214,7 +222,9 @@ class SessionHealth:
             return status
         if not isolated or status.pid is None:
             return status
-        cgroup = self._cgroup_of(status.pid)
+        pid = status.pid
+        status = self._run_as(status, connection_id, now)
+        cgroup = self._cgroup_of(pid)
         if not cgroup:
             return status
         leaf = cgroup.rsplit("/", 1)[-1]
@@ -225,6 +235,24 @@ class SessionHealth:
             return self._outside_scope(status, now)
         self._outside.pop(status.pane_id, None)
         self._inside_scope(connection_id, leaf.removesuffix(".scope"), cgroup, now)
+        return status
+
+    def _run_as(self, status: PaneStatus, connection_id: str, now: float) -> PaneStatus:
+        """Read where a session run as another user went."""
+        note = _RUN_AS_RE.fullmatch(status.run_as)
+        if note is None or int(note.group("pid")) != status.pid:
+            return status
+        unit = note.group("unit")
+        if unit is None:
+            return dataclasses.replace(status, charged_to_launcher=True)
+        # The target user's manager holds the scope.  Its journal is not ours to
+        # read, but the cgroup's counters are, while the scope lives.
+        uid = note.group("uid")
+        cgroup = f"/user.slice/user-{uid}.slice/user@{uid}.service/cpsm.slice/{unit}.scope"
+        if self._oom_kills(cgroup) is not None:
+            if unit not in self._units:
+                logger.info("Connection %s runs in %s.scope of uid %s", connection_id, unit, uid)
+            self._inside_scope(connection_id, unit, cgroup, now)
         return status
 
     def _mark_pre_upgrade(self, status: PaneStatus) -> PaneStatus:
@@ -333,7 +361,9 @@ class SessionHealth:
         panes = {s.pane_id for s in statuses}
         commands = {_unquoted(s.start_command) for s in statuses}
         self._outside = {k: v for k, v in self._outside.items() if k in panes}
-        self._ended = {key for key in self._ended if key[1] in commands}
+        self._ended = {
+            key for key in self._ended if key[1] in commands and key[0].split(" ", 1)[0] in panes
+        }
         self._reported &= {s.session for s in statuses}
 
     def _cgroup_of(self, pid: int) -> str:

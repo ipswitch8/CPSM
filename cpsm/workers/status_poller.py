@@ -105,6 +105,11 @@ class PaneStatus:
     pre_upgrade: bool = False
     # Signal that ended a dead pane; None if none did or tmux does not say.
     exit_signal: int | None = None
+    # What the pane's launcher says about where its session runs (the
+    # ``@cpsm_run_as`` pane option), unchecked.
+    run_as: str = ""
+    # True when a session meant for another user runs on the launching side.
+    charged_to_launcher: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -169,6 +174,7 @@ def _classify(
             attached=attached,
             start_command=getattr(pane, "start_command", "") or "",
             pid=pane.pid,
+            run_as=getattr(pane, "run_as", ""),
         )
 
     # ── Alive pane ────────────────────────────────────────────────────────
@@ -186,6 +192,7 @@ def _classify(
             attached=attached,
             start_command=getattr(pane, "start_command", "") or "",
             pid=pane.pid,
+            run_as=getattr(pane, "run_as", ""),
         )
 
     # Stale: alive but no activity for >= 2x interval.
@@ -211,6 +218,7 @@ def _classify(
                 attached=attached,
                 start_command=getattr(pane, "start_command", "") or "",
                 pid=pane.pid,
+                run_as=getattr(pane, "run_as", ""),
             )
 
     return PaneStatus(
@@ -226,6 +234,7 @@ def _classify(
         attached=attached,
         start_command=getattr(pane, "start_command", "") or "",
         pid=pane.pid,
+        run_as=getattr(pane, "run_as", ""),
     )
 
 

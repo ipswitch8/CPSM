@@ -88,7 +88,7 @@ from cpsm.data.schema import (
     ScreenLayout,
     SshShellConnection,
 )
-from cpsm.services.session_health import PRE_UPGRADE_NOTE, OomCause
+from cpsm.services.session_health import CHARGED_NOTE, PRE_UPGRADE_NOTE, OomCause
 
 # ---------------------------------------------------------------------------
 # Drag-drop diagnostic logger (cpsm.ui.dragdrop)
@@ -1298,7 +1298,8 @@ class MainWindow(QMainWindow):
                 dot = _STATUS_DOT.get(status)
                 note = self._connection_note(conn_id)
                 text = f"{dot} {base}" if dot else base
-                item.setText(0, f"{text} ⓘ" if PRE_UPGRADE_NOTE in note else text)
+                marked = PRE_UPGRADE_NOTE in note or CHARGED_NOTE in note
+                item.setText(0, f"{text} ⓘ" if marked else text)
                 item.setToolTip(0, note)
 
     def _lookup_connection_status(self, connection_id: str) -> str:
@@ -1402,6 +1403,8 @@ class MainWindow(QMainWindow):
             panes = view.panes(connection_id)
             if any(getattr(st, "pre_upgrade", False) is True for st in panes):
                 notes.append(PRE_UPGRADE_NOTE)
+            if any(getattr(st, "charged_to_launcher", False) is True for st in panes):
+                notes.append(CHARGED_NOTE)
             view.notes[connection_id] = "\n".join(notes)
         return view.notes[connection_id]
 

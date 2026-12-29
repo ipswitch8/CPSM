@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 import subprocess
@@ -477,7 +478,11 @@ def test_a_dismissed_warning_stays_gone_until_another_kill(system: _System) -> N
 
 
 def _as_tmux_reports(command: str) -> str:
-    """``#{pane_start_command}`` as tmux 3.4 prints it."""
+    """Quote *command* as tmux 3.4 reports these test commands.
+
+    Only an imitation: it escapes every backslash, quote and ``$``, while tmux
+    leaves some ``$`` alone (as in ``$((``).  Do not rely on it for those.
+    """
     escaped = re.sub(r'([\\"$])', r"\\\1", command)
     return f'"{escaped}"'
 
@@ -581,5 +586,106 @@ def test_a_dismissed_warning_stays_gone_on_a_listed_dead_pane(system: _System) -
     system.now += 10
     for _ in range(3):
         system.poll(dead)
+
+    assert system.health.cause("web") is None
+
+
+def test_ended_panes_that_share_one_command_do_not_pile_up(system: _System) -> None:
+    command = _command(unit=None)
+    for number in range(50):
+        system.poll(
+            _status(pane_id=f"%{number}", state=PaneState.ERROR, exit_code=1, command=command)
+        )
+
+    assert len(system.health._ended) == 1
+
+
+# ---------------------------------------------------------------------------
+# Sessions run as another user (R4)
+# ---------------------------------------------------------------------------
+
+
+def _run_as(value: str) -> PaneStatus:
+    return dataclasses.replace(_status(), run_as=value)
+
+
+def _target_kills(system: _System, count: int, unit: str) -> None:
+    path = system.cgroup / (f"user.slice/user-4242.slice/user@4242.service/cpsm.slice/{unit}.scope")
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "memory.events").write_text(f"oom_kill {count}\n")
+
+
+def test_a_session_charged_to_the_launching_user_is_marked(system: _System) -> None:
+    system.place(500)
+
+    (seen,) = system.poll(_run_as("500:launching"))
+
+    assert seen.charged_to_launcher and not seen.unisolated
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "499:launching", "500:elsewhere", "launching", "9" * 5000 + ":launching"],
+    ids=["empty", "other-pid", "unknown", "no-pid", "over-long-pid"],
+)
+def test_a_note_that_is_not_this_launchers_is_ignored(system: _System, value: str) -> None:
+    system.place(500)
+
+    (seen,) = system.poll(_run_as(value))
+
+    assert not seen.charged_to_launcher
+
+
+def test_a_kill_in_the_target_users_scope_is_reported(system: _System) -> None:
+    unit = "cpsm-session-web-1000-500-1"
+    system.place(500)
+    _target_kills(system, 0, unit)
+    note = f"500:4242:{unit}"
+    (seen,) = system.poll(_run_as(note))
+    assert system.health.cause("web") is None and not seen.charged_to_launcher
+
+    _target_kills(system, 1, unit)
+    system.poll(_run_as(note))
+
+    cause = system.health.cause("web")
+    assert cause is not None and cause.unit == unit
+
+
+def test_a_unit_with_a_slash_reads_nothing(system: _System) -> None:
+    system.place(500)
+    real = "cpsm-session-web-1-2-3"
+    _target_kills(system, 3, real)
+    slice_dir = system.cgroup / "user.slice/user-4242.slice/user@4242.service/cpsm.slice"
+    # With this directory, "cpsm-session-x/../<real>" is a path to the counter.
+    (slice_dir / "cpsm-session-x").mkdir()
+    unit = f"cpsm-session-x/../{real}"
+    assert (slice_dir / f"{unit}.scope" / "memory.events").is_file()
+
+    system.poll(_run_as(f"500:4242:{unit}"))
+
+    assert system.health.cause("web") is None
+
+
+def test_an_over_long_uid_is_ignored(system: _System) -> None:
+    unit = "cpsm-session-web-1-2-3"
+    uid = "4" * 11
+    system.place(500)
+    path = system.cgroup / f"user.slice/user-{uid}.slice/user@{uid}.service/cpsm.slice"
+    (path / f"{unit}.scope").mkdir(parents=True)
+    (path / f"{unit}.scope" / "memory.events").write_text("oom_kill 3\n")
+
+    system.poll(_run_as(f"500:{uid}:{unit}"))
+
+    assert system.health.cause("web") is None
+
+
+@pytest.mark.parametrize(
+    "note", ["500:4242:cpsm-session-../../x", "500:x:cpsm-session-web-1-2-3", "500:4242:init"]
+)
+def test_a_note_cannot_point_the_reader_elsewhere(system: _System, note: str) -> None:
+    system.place(500)
+    _target_kills(system, 3, "cpsm-session-web-1-2-3")
+
+    system.poll(_run_as(note))
 
     assert system.health.cause("web") is None

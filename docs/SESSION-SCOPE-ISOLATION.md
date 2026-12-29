@@ -212,6 +212,23 @@ sign of inotify exhaustion (see the table above). CPSM's diagnostics view can re
 5. Disable the user bus for a test run, or run under a non-systemd init. Expected: the R6
    banner appears, and sessions still launch.
 
+## Verification results
+
+"Automated" tests in `tests/platform/` use real systemd and tmux (private
+sockets, throwaway units) and ran, not skipped, on systemd 256 with tmux 3.4.
+Tests elsewhere use fakes.
+
+| # | Result |
+|---|---|
+| 1 | **Automated, in parts.** `test_new_session_split_and_respawn_panes_land_in_their_scope` (every pane ends in its `cpsm-session-*.scope` under `cpsm.slice`, over repeated launches) and `test_server_is_a_capped_service_that_outlives_its_starter` (the server is in its `cpsm-tmux-*.service` there). Not run: `systemd-cgls` with three sessions launched from the GUI. |
+| 2 | **Automated, with two sessions and a 64 MB cap.** `test_only_the_hog_is_killed_and_the_kill_is_reported` (only the hog dies; its parent and the other session keep running; the kill is recorded) and `test_a_claude_oom_ends_the_launcher_and_outlives_the_pane` (the real launcher with a fake claude). The tile is covered with fakes by `tests/ui/test_oom_tile.py`. Not run: a real Claude process beside the hog. |
+| 3 | **Automated with a stand-in for the GUI.** `test_killing_the_whole_scope_of_the_starter_leaves_sessions_running` sends SIGKILL to the whole scope of the process that started the server and a session; both survive and a new backend reattaches. Run without isolation the same test fails (the server dies). Not run: `kill -9` of the real GUI. |
+| 4 | **Not run.** This machine has a second lingering account, but running it means using `sudo` to start processes in that account, which was not authorised. `tests/services/test_sudo_remote_isolation.py` runs the launcher against fake `sudo`, `systemd-run` and `loginctl`; they cannot show that the other user's manager accepts the scope, that the scope lands under `user-<uid>.slice`, or that CPSM can read its counters. |
+| 5 | **Run live** with the user bus out of reach (`DBUS_SESSION_BUS_ADDRESS` unset, `XDG_RUNTIME_DIR` pointing nowhere), on a private tmux socket. Observed: `available: False`, reason `Failed to connect to bus: No such file or directory`, the warning "Sessions are not isolated: one runaway session can take down all of them.", a pane command without `systemd-run`, and the session pane alive. The GUI banner was not displayed live; `test_banner_shown_and_cannot_be_dismissed` and `test_failed_probe_starts_the_server_the_plain_way` cover it and the server. Not run: a non-systemd init. |
+
+Also not run live: the remote helper on a real remote host, and either `sudo`
+path with real `sudo`.
+
 ## Out of scope
 
 - Limits *inside* a Claude session. For example, the harness that ran the mutation should

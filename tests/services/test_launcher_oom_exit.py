@@ -66,6 +66,11 @@ esac
 _SCP = """#!/bin/bash
 cp "${@: -2:1}" "$FAKE_UPLOADED"
 """
+# No user manager: the remote helper's probe fails and claude runs unwrapped, and
+# the real systemd-run is never reached from here.
+_SYSTEMD_RUN = """#!/bin/bash
+exit 1
+"""
 
 
 class _Run:
@@ -79,6 +84,7 @@ class _Run:
             "su": _SU,
             "ssh": _SSH,
             "scp": _SCP,
+            "systemd-run": _SYSTEMD_RUN,
         }.items():
             (self.bin / name).write_text(text, encoding="utf-8")
             (self.bin / name).chmod(0o755)

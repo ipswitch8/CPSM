@@ -7,12 +7,145 @@
 # Placeholders:
 #   project_folder  — local directory to cd into
 #   claude_options  — (optional) options to pass to claude
-#   sudo_user       — (optional) if non-empty, run claude as this user via sudo -u ... -i
+#   sudo_user       — (optional) if non-empty, run claude as this user via sudo
+#   connection_id   — connection slug, part of the target user's scope name
+#   session_memory_max, session_swap_max
+#                   — (optional) caps in bytes; empty when CPSM runs sessions
+#                     without scopes
 set -o pipefail
 
 _PROJECT_FOLDER={{project_folder}}
 _CLAUDE_OPTIONS={{claude_options|}}
 _SUDO_USER={{sudo_user|}}
+_CONN_ID={{connection_id|}}
+_SESSION_MEMORY_MAX={{session_memory_max|}}
+_SESSION_SWAP_MAX={{session_swap_max|}}
+_ATTEMPT=0
+# Set by a run in the target user's scope, which judges OOM kills there: yes|no.
+_OOM_VERDICT=""
+
+# Tell CPSM where this pane's session is charged.  The launcher's pid marks the
+# note as this run's, not one left on the pane by an earlier launch.
+_publish() {
+    [ -n "${TMUX_PANE:-}" ] || return 0
+    tmux set-option -p -t "${TMUX_PANE}" @cpsm_run_as "$$:$1" >/dev/null 2>&1 || true
+}
+
+# True when the target user's own service manager can hold the session: sets
+# _uid and _shell, else _why.  Nothing here uses sudo or changes anything.
+_target_manager() {
+    _uid=$(id -u -- "${_SUDO_USER}" 2>/dev/null) || {
+        _why="no such user"
+        return 1
+    }
+    [ "$(loginctl show-user "${_SUDO_USER}" --property=Linger --value 2>/dev/null)" = "yes" ] || {
+        _why="linger is not enabled for ${_SUDO_USER}"
+        return 1
+    }
+    systemctl is-active --quiet "user@${_uid}.service" 2>/dev/null || {
+        _why="the service manager of ${_SUDO_USER} is not running"
+        return 1
+    }
+    # "sudo -i" runs "<login shell> -c ...", so a sudo rule for that covers
+    # running the same program the same way.
+    _shell=$(getent passwd "${_SUDO_USER}" | cut -d: -f7)
+    case "${_shell##*/}" in
+        bash | sh | dash | zsh | ksh) ;;
+        *)
+            _why="the login shell of ${_SUDO_USER} is not a POSIX shell"
+            return 1
+            ;;
+    esac
+}
+
+# Runs as the target user, inside the session scope.  $1 = project folder,
+# $2 = claude options.  86: OOM-killed.  87: SIGKILL, but not an OOM kill.
+_judged_claude() {
+    local before status
+    before=$(_oom_kills)
+    cd "$1" && claude $2
+    status=$?
+    _was_oom_kill "${status}" "${before}" && exit 86
+    case "${status}" in
+        137) exit 87 ;;
+        86 | 87) exit 1 ;;
+    esac
+    exit "${status}"
+}
+
+# Runs as the target user.  $1 = uid, $2 = unit name, $3 = memory cap, $4 = swap
+# cap, $5 = description, $6 = project folder, $7 = claude options.  Exits 85
+# when the manager cannot start a scope, so that claude has not been started.
+_in_target_scope() {
+    export XDG_RUNTIME_DIR="/run/user/$1"
+    unset DBUS_SESSION_BUS_ADDRESS
+    # As "sudo -i" does: a relative project folder is under this user's home.
+    cd "${HOME}" 2>/dev/null || true
+    local scope=(systemd-run --user --scope --quiet --collect --slice=cpsm.slice
+        -p "MemoryMax=$3" -p "MemorySwapMax=$4" -p OOMPolicy=continue)
+    "${scope[@]}" --unit="cpsm-probe-$2" true >/dev/null 2>&1 || exit 85
+    "${scope[@]}" --unit="$2" --description="$5" -- bash -ic "$(
+        declare -p _PROC_CGROUP _CGROUP_ROOT
+        declare -f _oom_kills _was_oom_kill _judged_claude
+    )
+_judged_claude \"\$@\"" cpsm "$6" "$7"
+    local status=$?
+    [ "${status}" -eq 85 ] && status=1
+    exit "${status}"
+}
+
+# "sudo -i" gives the target a new environment whatever sudoers says; "sudo"
+# without it passes the caller's on under "Defaults !env_reset".  So sudo itself
+# is started with only what "sudo -i" would take from this one: DISPLAY, PATH,
+# TERM and the usual env_keep and env_check names.
+_login_environment() {
+    local name
+    _login_env=("SHELL=${_shell}")
+    for name in PATH TERM DISPLAY XAUTHORITY XAUTHORIZATION KRB5CCNAME HOSTNAME \
+        COLORS COLORTERM LS_COLORS XDG_CURRENT_DESKTOP LANG LANGUAGE \
+        LINGUAS TZ $(compgen -e LC_); do
+        [ -z "${!name+set}" ] || _login_env+=("${name}=${!name}")
+    done
+}
+
+# Run claude under the target user's own manager.  One sudo call, so it asks
+# for a password no more often than the plain path.  Returns 85 when claude was
+# not started and the plain path should be used.
+_run_in_target_manager() {
+    local unit script status
+    _target_manager || return 85
+    _ATTEMPT=$((_ATTEMPT + 1))
+    unit="cpsm-session-${_CONN_ID}-$(date +%s)-$$-${_ATTEMPT}"
+    script="$(
+        declare -p _PROC_CGROUP _CGROUP_ROOT
+        declare -f _oom_kills _was_oom_kill _judged_claude _in_target_scope
+    )
+_in_target_scope \"\$@\""
+    _publish "${_uid}:${unit}"
+    # The values travel as arguments: no shell ever parses them as code.
+    # The command starts with "-c", as under "sudo -i", for sudo rules that say
+    # so; the login shell is started from inside it.
+    _login_environment
+    (cd / && env -i "${_login_env[@]}" sudo -u "${_SUDO_USER}" -H "${_shell}" -c \
+        'exec "$0" -l -c '\''exec bash -c "$0" cpsm "$@"'\'' "$@"' "${_shell}" \
+        "${script}" "${_uid}" "${unit}" "${_SESSION_MEMORY_MAX}" "${_SESSION_SWAP_MAX}" \
+        "CPSM session ${_CONN_ID}" "${_PROJECT_FOLDER}" "${_CLAUDE_OPTIONS}")
+    status=$?
+    case "${status}" in
+        85) _why="the service manager of ${_SUDO_USER} did not accept a scope" ;;
+        86 | 137)
+            # 137: the shell in the scope was killed too, so no counter is left.
+            _OOM_VERDICT=yes
+            status=137
+            ;;
+        87)
+            _OOM_VERDICT=no
+            status=137
+            ;;
+        *) _OOM_VERDICT=no ;;
+    esac
+    return "${status}"
+}
 
 _connect() {
     cd "${_PROJECT_FOLDER}" || {
@@ -21,14 +154,27 @@ _connect() {
     }
 
     # Run claude as a child process (NOT exec) so control returns to the [r/s/q] loop on exit.
-    # The single-quoted bash -ic body uses $1/$2 as positional argv so the values
-    # are never re-parsed by a second shell layer — no injection possible.
-    if [ -n "${_SUDO_USER}" ]; then
-        sudo -u "${_SUDO_USER}" -i bash -ic 'cd "$1" && claude $2' -- \
-            "${_PROJECT_FOLDER}" "${_CLAUDE_OPTIONS}"
-    else
+    if [ -z "${_SUDO_USER}" ]; then
         claude ${_CLAUDE_OPTIONS}
+        return
     fi
+
+    if [ -n "${_SESSION_MEMORY_MAX}" ]; then
+        _run_in_target_manager
+        local status=$?
+        [ "${status}" -eq 85 ] || return "${status}"
+        _publish launching
+        echo "Note: this session is charged to the launching user: ${_why}."
+    fi
+
+    # "sudo -i" joins its arguments into one string for the target's login shell
+    # and escapes everything but "$" (sudo(8)).  So the script below uses only
+    # "${..}" and "$(..)", which arrive unexpanded, and the values travel as
+    # base64, which holds nothing that shell could expand.
+    sudo -u "${_SUDO_USER}" -i bash -ic \
+        'cd "$(printf %s "${1}" | base64 -d)" && claude $(printf %s "${2}" | base64 -d)' -- \
+        "$(printf %s "${_PROJECT_FOLDER}" | base64 | tr -d '\n')" \
+        "$(printf %s "${_CLAUDE_OPTIONS}" | base64 | tr -d '\n')"
 }
 
 # Where the kernel's OOM-kill counter for this shell's cgroup is read from.
@@ -62,11 +208,13 @@ _was_oom_kill() {
 # can show "killed for memory".
 while true; do
     _oom_before=$(_oom_kills)
+    _OOM_VERDICT=""
     _connect
     _result=$?
 
     echo ""
-    if _was_oom_kill "${_result}" "${_oom_before}"; then
+    if [ "${_OOM_VERDICT}" = "yes" ] \
+        || { [ -z "${_OOM_VERDICT}" ] && _was_oom_kill "${_result}" "${_oom_before}"; }; then
         echo "Claude was killed by the out-of-memory killer (exit: 137)."
         exit 137
     fi

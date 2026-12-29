@@ -69,7 +69,7 @@ from cpsm.services.layout_reconciler import (
     reconcile_layout_with_monitors,
 )
 from cpsm.services.monitor_service import MonitorInfo
-from cpsm.services.session_health import PRE_UPGRADE_NOTE
+from cpsm.services.session_health import CHARGED_NOTE, PRE_UPGRADE_NOTE
 
 logger = logging.getLogger(__name__)
 
@@ -570,11 +570,14 @@ def _draw_pane(
     note = note_lookup(cid) if note_lookup is not None else ""
     if note:
         pane_rect.setToolTip(note)
-        if PRE_UPGRADE_NOTE in note:
-            note_item = _add_text(
-                scene, PRE_UPGRADE_NOTE, px + 2, py + ph * 0.85, _LABEL_COLOR, font_size=6
-            )
-            note_item.setZValue(4.0)
+        # A pane shows at most one of these: a session from before the upgrade
+        # never reports who it is charged to.
+        for mark in (PRE_UPGRADE_NOTE, CHARGED_NOTE):
+            if mark in note:
+                note_item = _add_text(
+                    scene, mark, px + 2, py + ph * 0.85, _LABEL_COLOR, font_size=6
+                )
+                note_item.setZValue(4.0)
 
     return pane_rect
 

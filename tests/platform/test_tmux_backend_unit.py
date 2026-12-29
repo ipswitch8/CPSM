@@ -850,3 +850,97 @@ class TestListPanesNudgesAnUnreapedPane:
         (pane,) = backend.list_panes()
 
         assert pane.id == "%0"
+
+
+class TestForgedListingRows:
+    """Only rows naming a real pane id reach the reaper and the UI."""
+
+    @pytest.mark.parametrize(
+        "row", ["s|0|0|;kill-server|1|0|bash|80|24\n", "s|0|0|cpsm-web|1|1|bash|80|24\n"]
+    )
+    def test_a_row_without_a_pane_id_is_dropped(self, row: str) -> None:
+        backend, runner = _make_backend()
+        runner.run.return_value = _make_result(row + "s|0|1|%3|2|0|bash|80|24\n")
+
+        assert [p.id for p in backend.list_panes()] == ["%3"]
+
+    @pytest.mark.parametrize("junk", ["win|c25f,80x24,0,0,0", "x|1|y|z", "@x|1|y|z"])
+    def test_a_row_without_a_window_id_is_dropped(self, junk: str) -> None:
+        backend, runner = _make_backend()
+        runner.run.return_value = _make_result(f"@1|0|new\n{junk}\n@2|1|w|layout\n")
+
+        assert [w.id for w in backend.list_windows("s")] == ["@1", "@2"]
+
+    @pytest.mark.parametrize("separator", ["\u2028", "\x0b", "\x0c", "\x1e", "\x85"])
+    def test_only_a_line_feed_ends_a_row(self, separator: str) -> None:
+        backend, runner = _make_backend()
+        title = f"a{separator}s|0|0|%9|1|0|bash|80|24"
+        runner.run.return_value = _make_result(
+            f"s|0|0|%3|2|0|bash|80|24|||{title.replace('|', '%7C')}||\n"
+        )
+
+        (pane,) = backend.list_panes()
+
+        assert pane.id == "%3" and pane.title == title
+
+
+class TestReapNudge:
+    """The nudge must neither stall listings nor repeat for ever."""
+
+    def _backend(
+        self, version: str, listings: list[str], *, hang: bool = False
+    ) -> tuple[Any, list[tuple[str, float]], list[float]]:
+        """*listings* holds the reply to list-panes; a test may replace it."""
+        now = [1000.0]
+        runner = MagicMock()
+        runner.run.return_value = _make_result(version)
+        backend = TmuxBackend(runner=runner, clock=lambda: now[0])
+        calls: list[tuple[str, float]] = []
+
+        def _run(argv: list[str], **kwargs: Any) -> Any:
+            calls.append((argv[1], kwargs["timeout"]))
+            if argv[1] == "run-shell" and hang:
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return _make_result(listings[0] if argv[1] == "list-panes" else "")
+
+        runner.run.side_effect = _run
+        return backend, calls, now
+
+    def _nudges(self, calls: list[tuple[str, float]]) -> list[float]:
+        return [timeout for command, timeout in calls if command == "run-shell"]
+
+    def test_a_hanging_nudge_is_short_and_not_retried_at_once(self) -> None:
+        backend, calls, now = self._backend("tmux 3.4", [_dead_row(0)], hang=True)
+
+        for _ in range(5):
+            assert [p.id for p in backend.list_panes()] == ["%0"]
+            now[0] += 3
+
+        (timeout,) = self._nudges(calls)
+        assert timeout == 1.0
+        now[0] = 1059.9
+        backend.list_panes()
+        assert len(self._nudges(calls)) == 1
+        now[0] = 1060.0
+        backend.list_panes()
+        assert len(self._nudges(calls)) == 2
+
+    def test_old_tmux_is_nudged_once_for_each_pane(self) -> None:
+        backend, calls, _now = self._backend("tmux 3.2a", [_dead_row(0) + _dead_row(1)])
+
+        for _ in range(5):
+            assert len(backend.list_panes()) == 2
+
+        assert len(self._nudges(calls)) == 1
+        assert [command for command, _timeout in calls].count("list-panes") == 6
+
+    def test_old_tmux_is_nudged_again_for_a_new_dead_pane(self) -> None:
+        listings = [_dead_row(0)]
+        backend, calls, _now = self._backend("tmux 3.2a", listings)
+
+        backend.list_panes()
+        listings[0] = _dead_row(0) + _dead_row(1)
+        backend.list_panes()
+        backend.list_panes()
+
+        assert len(self._nudges(calls)) == 2

@@ -171,6 +171,61 @@ All of these are editable from **Tools → Settings**.
 before these two keys existed. Unset keys are never written, so a config that
 leaves both automatic stays loadable everywhere.
 
+### Session isolation on Linux
+
+On Linux with systemd user sessions, one runaway session cannot take the others
+down with it:
+
+- Every session runs in its own `cpsm-session-<id>-….scope` inside
+  `cpsm.slice`. `systemctl --user status 'cpsm-session-*'` lists them.
+- New sessions live on CPSM's own tmux server, run as the user service
+  `cpsm-tmux-cpsm`, so closing or killing the GUI leaves them running. To
+  attach by hand: `tmux -L cpsm ls`, then `tmux -L cpsm attach -t =<session>:`.
+- Sessions that were already running on your default tmux socket when you
+  upgraded stay there until they end. CPSM still lists, attaches, reconnects
+  and stops them, and never restarts that server. Attach to them with plain
+  `tmux attach`.
+- If systemd cannot start a scope, a banner says **Sessions are not isolated:
+  one runaway session can take down all of them.** and sessions launch as
+  before.
+- On a `claude-remote` host, `claude` gets a scope of its own when that host's
+  `systemd-run --user` works and `claude` is an executable (not a shell
+  function or alias). Otherwise it runs as before. No memory caps are set there.
+- `$VAR` in a remote `project_folder` is not expanded; a leading `~` still is.
+
+#### Sessions run as another user (`sudo_user`, `claude-local`)
+
+For the session to be held and capped by the *target* user's own service
+manager, enable lingering for that user once, yourself:
+
+```bash
+sudo loginctl enable-linger <sudo_user>
+```
+
+CPSM never does this for you, and needs no sudo rule beyond the one that already
+lets you run that user's login shell (`<shell> -c …`, as `sudo -i` does). One
+limit: a sudo rule pinned to particular arguments after `-c` refuses the
+lingered form. The pane then shows sudo's error and there is no automatic
+fallback; widen the rule or disable lingering for that user. If that user's
+manager is running but refuses the scope, the fallback below runs sudo a second
+time, which asks for a password again only where sudo caches no credentials.
+Without lingering (or if that user's
+manager is not running or refuses a scope, or their login shell is not a POSIX
+shell) the session runs through `sudo -i` as before, the pane says why, and its
+tile and tooltip show **charged to the launching user**: it then counts against
+your own caps, not theirs.
+
+In the target user's manager, CPSM sets the per-session caps but does not write
+a `cpsm.slice` there. It sees OOM kills in such a session only through the
+scope's counters while the scope lives, and the launcher's exit status; it
+cannot read that user's journal.
+
+The lingered form passes on only what `sudo -i` passes on by default (`DISPLAY`,
+`PATH`, `TERM`, locale, time zone and the other usual `env_keep` names), even
+where sudoers has `Defaults !env_reset`. A variable that your sudoers adds to
+`env_keep` itself reaches the session through `sudo -i`, but not through the
+lingered form.
+
 ### Memory limits on Linux
 
 - Every session runs in its own capped systemd scope. New caps apply to the
@@ -235,7 +290,11 @@ profile.
   launch_profile: claude-local
   project_folder: /home/me/code/my-project
   claude_options: "--resume"
+  sudo_user: appuser               # optional: run claude as another local user
 ```
+
+See [Sessions run as another user](#sessions-run-as-another-user-sudo_user-claude-local)
+for lingering.
 
 ### `ssh-shell` — Plain interactive SSH
 

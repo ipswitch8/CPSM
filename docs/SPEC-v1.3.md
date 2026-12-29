@@ -192,7 +192,7 @@ launch_templates:
 | keepalive_interval_s, connection_timeout_s | optional | forbidden | optional | forbidden | optional |
 | env, pre_commands, post_commands, auto_reconnect family | optional | optional | optional | optional | optional |
 
-¹ Remote `su - <sudo_user>`. ² Local `sudo -u <sudo_user> -i`. ³ Extra command-line arguments for the `claude` executable only. Omitted, `null` or empty all mean plain `claude` with no arguments. The connection's own minimum (`project_folder`, plus `host`/`user` for claude-remote) is still required.
+¹ Remote `su - <sudo_user>`. ² Local `sudo`, under the target user's own service manager when it lingers, else `sudo -u <sudo_user> -i` (§7.2). ³ Extra command-line arguments for the `claude` executable only. Omitted, `null` or empty all mean plain `claude` with no arguments. The connection's own minimum (`project_folder`, plus `host`/`user` for claude-remote) is still required.
 
 ### 2.5 Validation Rules
 
@@ -301,7 +301,7 @@ One tmux session per connection: `cpsm-<connection_id>`. Multi-group launches re
 | Profile | Behavior |
 |---|---|
 | claude-remote | SCP launcher → `ssh -tt … "su - <sudo_user> -c 'bash <script>'"` → cd → claude $opts → `[r/s/q]` loop |
-| claude-local | cd → `[sudo -u <sudo_user> -i] claude $opts` → `[r/s/q]` loop |
+| claude-local | cd → `claude $opts`, as `sudo_user` if set (§7.2) → `[r/s/q]` loop |
 | ssh-shell | `ssh -tt user@host -- "[cd <folder>;] exec bash -il"` (no `[r/s/q]` loop) |
 | local-shell | `cd <folder>; exec $SHELL -il` |
 | custom | Renders launch_templates[<id>].bash via `{{...}}` mustache |
@@ -425,7 +425,7 @@ class MultiplexerBackend(ABC):
 
 ### 7.2 tmux Commands
 
-All queries use `-F` pipe-delimited format strings. ProcessRunner.run([...], timeout=5). `set-window-option remain-on-exit on` per CPSM-managed window. `capture-pane -p -S -200` for stderr. `split-window -b` for before-target splits.
+All queries use `-F` pipe-delimited format strings; fields holding text a user or a pane can choose (session, window, title, commands, `@cpsm_run_as`) have `%`, `|`, line feed and carriage return escaped by tmux format substitution and restored after parsing, rows are split only on line feed, window rows without an `@N` id and pane rows without a `%N` id are dropped, and the reaper kills only an exact `%N`. ProcessRunner.run([...], timeout=5). `set-window-option remain-on-exit on` per CPSM-managed window. `capture-pane -p -S -200` for stderr. `split-window -b` for before-target splits.
 
 #### tmux server and sockets (Linux/macOS)
 
@@ -451,9 +451,26 @@ All queries use `-F` pipe-delimited format strings. ProcessRunner.run([...], tim
 - "Killed for memory" is recorded per connection from `memory.events` `oom_kill`, from the user journal's OOM lines (the only trace once a scope is collected; only the user manager's own entries are read, matched on the fields journald sets itself: `_TRANSPORT=journal`, `_SYSTEMD_USER_UNIT=init.scope`, `_COMM=systemd`), or from a claude launcher pane dead with status 137. It outlives the pane and is cleared by the connection's next successful launch, or by "Clear memory warning" in the connection's or tile's context menu, which does nothing to the session. This state is held in memory only: after CPSM restarts, the warning of a session that has ended is gone (unless its dead pane is still there with status 137), and a session still running whose scope counts an `oom_kill` above zero shows the warning again, even if it was cleared before. A later error or drop is shown instead of it, and the kill stays in the tooltip. A dead pane counts as the kill itself only with exit status 137 or signal 9 (`#{pane_dead_signal}`, tmux 3.3+). Where tmux reports neither status nor signal, as before 3.3, any such death still shows as "Killed for memory". `Result=oom-kill` is never set for these scopes (`SESSION-SCOPE-PROBE.md`).
 - `claude-local` and `claude-remote` exit 137 without the `[r/s/q]` prompt after status 137, unless a readable `oom_kill` counter shows no kill. The remote helper does the same instead of dropping to a shell, and tells the launching side with exit status 86; a 137 from `ssh` itself keeps the prompt, and nothing done in the fallback shell can produce 86.
 - Known limit: if a subprocess of claude was OOM-killed and claude is later ended with SIGKILL for another reason in the same run, the launcher cannot tell the two apart and takes it for an OOM kill.
-- Known limit: `sudo -i` may put claude in a logind session scope of its own, where the launcher's counter does not see the kill. Sessions run as another user are handled in phase 5.
+- Known limit: where claude runs without a scope of its own on a remote host, and the helper's shell is OOM-killed together with it, no 86 is sent and no OOM kill is reported; the launcher shows a failed connection. With the scope (below) the helper is outside it and reports the kill.
+- Known limit: in the plain `sudo -i` fallback, `sudo` may put claude in a logind session scope of its own, where the launcher's counter does not see the kill.
 - Windows CPSM adds to a session after window 0 get `remain-on-exit failed` (tmux 3.2 or later), so that a launcher exit status of 137 is seen before the pane goes. Pane options are not changed. A window made by dragging a pane out of another does not get it; there the counter or journal is the evidence. tmux 3.4 can show a pane dead before it has reaped it, with no status or signal: a listing that finds one runs `run-shell true` and lists once more, and the reaper leaves such a pane until its status shows or for four passes (removing it on the fifth, about 12 s later). Such dead panes are removed by the GUI's reaper; with CLI-only use they stay until the GUI next runs or the session is stopped.
 - The server unit's `memory.current` above 64 MB raises an alert. inotify watch usage is logged at GUI startup when scope isolation is available (a warning from 80% of `fs.inotify.max_user_watches`).
+
+#### Sessions run as another user (`claude-local` with `sudo_user`, Linux)
+
+- When CPSM isolates sessions, the launcher uses the target's own service manager if `loginctl show-user` reports `Linger=yes`, `user@<uid>.service` is active and the login shell is `bash`, `sh`, `dash`, `zsh` or `ksh`: `sudo -u <user> -H <login shell> -c …`, which starts that shell again as a login shell, goes to the target's home (so a relative `project_folder` means what it does under `sudo -i`), exports `XDG_RUNTIME_DIR=/run/user/<uid>`, probes `systemd-run --user --scope`, then runs claude in `cpsm-session-<id>-…scope` in that manager's `cpsm.slice` with the session caps and `OOMPolicy=continue`. Folder, options and names are passed as positional arguments. It is one `sudo` call, and runs the same program with the same leading `-c` as `sudo -i`.
+- `sudo -i` builds a new environment whatever sudoers says, but plain `sudo -u` passes the caller's on under `Defaults !env_reset`. The launcher therefore starts that one `sudo` under `env -i` with only `SHELL` (the target's), `DISPLAY`, `PATH`, `TERM`, `LANG`, `LANGUAGE`, `LC_*`, `LINGUAS`, `TZ` and the other default `env_keep`/`env_check` names, so no other exported variable (API keys, agent sockets) reaches the target. Known difference: names a site adds to `env_keep` reach the session through `sudo -i` only.
+- Otherwise it runs `sudo -u <user> -i` inside the launching-side scope, prints why, and the UI shows "charged to the launching user". `sudo -i` escapes everything but `$` when it builds the login shell's command, so the folder and options travel base64-encoded and the script uses only `${..}` and `$(..)`.
+- Known limit: a sudoers rule pinned to particular arguments after `-c` (rather than `<shell> -c *`) refuses the lingered call. `sudo`'s error is shown and there is no fallback: a refusal exits 1 like claude itself can, and where `sudo` asks for a password it has already asked before refusing.
+- CPSM never runs `loginctl enable-linger`. If the manager is active but refuses the scope, the fallback runs `sudo` a second time, which asks again only where `sudo` caches no credentials.
+- The launcher reports where the session went in the pane option `@cpsm_run_as` (`<pid>:launching` or `<pid>:<uid>:<unit>`), believed only when `<pid>` is the pane's process. CPSM reads the target scope's `memory.events` through cgroupfs.
+- Not done or observed there: no `cpsm.slice` file is written for the target user (so no aggregate cap beyond that user's own slice), their journal is not read (a kill that ends the scope between polls shows only through exit status 137), and the server-memory and placement checks do not cover the target scope.
+
+#### Remote sessions (`claude-remote`)
+
+- The helper runs claude as `systemd-run --user --scope --quiet --collect --slice=cpsm.slice -p OOMPolicy=continue` with no memory caps, only when `claude` resolves to a file, `systemd-run` exists and a probe scope starts; otherwise unwrapped. An unset `XDG_RUNTIME_DIR` (as after `su -`) defaults to `/run/user/<uid>` for that call.
+- A shell inside the scope judges a SIGKILL from the scope's counter: 86 for an OOM kill, 87 for any other; the helper, outside the scope, maps them to the 86 / 137 protocol above.
+- Every value on the `ssh` command line is single-quoted for the remote login shell, and the `su -c` command once more. A leading `~` or `~name` in `project_folder` is expanded by the helper; `$VAR` in it is not.
 
 ### 7.3 itmux (Windows): tmux-compatible; pixel vs cell geometry; sockets via named pipes.
 

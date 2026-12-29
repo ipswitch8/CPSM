@@ -1446,6 +1446,19 @@ class TestCleanupDeadPanes:
         kill_pane_targets = [c.args[0] for c in backend.kill_pane.call_args_list]
         assert kill_pane_targets == ["%5"]
 
+    @pytest.mark.parametrize("pane_id", ["5", "%", "%5 ; kill-server", "cpsm-web:0.0"])
+    def test_only_an_exact_pane_id_is_killed(self, pane_id: str) -> None:
+        from cpsm.data.schema import CpsmDocument
+
+        backend = _mock_backend()
+        svc = _make_service(CpsmDocument(), backend=backend)
+        snap = [
+            self._pane_status(pane_id=pane_id, session="cpsm-web", state_value="error"),
+        ]
+
+        assert svc.cleanup_dead_panes(snap) == 0
+        backend.kill_pane.assert_not_called()
+
     def test_reaps_clean_exit_pane(self) -> None:
         """DISCONNECTED_CLEAN (exit 0) is also reaped, not just ERROR."""
         from cpsm.data.schema import CpsmDocument

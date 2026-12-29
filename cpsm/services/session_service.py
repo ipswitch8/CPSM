@@ -76,6 +76,8 @@ _LOCAL_PROFILES = frozenset({"claude-local", "local-shell"})
 _CPSM_LAUNCHER_RE = re.compile(r"cpsm-launcher-(?P<id>.+?)-[A-Za-z0-9_]{6,16}\.sh")
 
 
+_DEDICATED_PANE_ID_RE = re.compile(r"%\d+")
+
 # Reaper passes a dead pane with no exit status survives before it is removed.
 _UNKNOWN_EXIT_PASSES = 5
 
@@ -1728,6 +1730,9 @@ class SessionService:
                 continue
             pane_id = getattr(st, "pane_id", "") or ""
             if not pane_id or self._is_legacy(pane_id):
+                continue
+            # Only an exact pane id may be handed to kill-pane.
+            if not _DEDICATED_PANE_ID_RE.fullmatch(pane_id):
                 continue
             if (
                 state is PaneState.ERROR

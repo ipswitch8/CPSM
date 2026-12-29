@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import textwrap
@@ -340,6 +341,61 @@ def test_failed_probe_starts_the_server_the_plain_way(
     assert pid is not None
     assert servers.unit not in _cgroup(pid)
     assert not servers.unit_loaded()
+
+
+# Stands in for the GUI: it starts the server and a session, then just waits.
+_GUI_STAND_IN = """
+import time
+from cpsm.platform import scope_isolation
+from cpsm.platform.scope_isolation import ScopeIsolation, SessionCaps
+from cpsm.platform.tmux_backend import TmuxBackend
+from cpsm.services.pane_command import build_pane_command
+
+scope_isolation.set_active(ScopeIsolation(SessionCaps({memory}, 0)))
+backend = TmuxBackend(socket_name={socket!r}, dedicated=True)
+backend.new_session("cpsm-it", 200, 50)
+pane = backend.list_panes("cpsm-it")[0].id
+backend.respawn_pane(pane, build_pane_command({script!r}, {label!r}, None))
+open({ready!r}, "w").close()
+time.sleep(600)
+"""
+
+
+def test_killing_the_whole_scope_of_the_starter_leaves_sessions_running(
+    servers: Servers,
+) -> None:
+    """What systemd-oomd did to CPSM: SIGKILL to every process in its scope."""
+    ready = servers.tmp / "ready"
+    script = _GUI_STAND_IN.format(
+        memory=_CAPS.memory_max,
+        socket=servers.socket,
+        script=_SCRIPT,
+        label=f"{servers.socket}-s",
+        ready=str(ready),
+    )
+    scope = f"cpsm-probe-gui-{uuid.uuid4().hex[:8]}"
+    starter = subprocess.Popen(
+        [*ScopeIsolation(_CAPS).argv(scope, "GUI stand-in"), sys.executable, "-c", script]
+    )
+    try:
+        _wait(ready.exists, "the stand-in started no session")
+        backend = servers.dedicated()
+        server = backend.server_pid()
+        (before,) = backend.list_panes("cpsm-it")
+
+        _run("systemctl", "--user", "kill", "--signal=KILL", f"{scope}.scope", check=True)
+        assert starter.wait(timeout=15) == -signal.SIGKILL
+
+        restarted = servers.dedicated()  # a new CPSM reattaches
+        assert restarted.server_pid() == server
+        (after,) = restarted.list_panes("cpsm-it")
+        assert (after.pid, after.dead) == (before.pid, False)
+        assert before.pid is not None
+        assert "/cpsm-session-" in _cgroup(before.pid)
+    finally:
+        if starter.poll() is None:
+            starter.kill()
+            starter.wait(timeout=15)
 
 
 # ---------------------------------------------------------------------------

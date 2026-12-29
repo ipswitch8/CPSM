@@ -185,3 +185,30 @@ def test_the_app_wires_launches_and_polls_to_one_tracker() -> None:
     assert services.status_poller._health is services.session_health
     listener = services.session._backend.primary.launch_listener
     assert listener == services.session_health.note_launch
+
+
+def test_a_session_charged_to_the_launching_user_says_so(qapp) -> None:
+    window = _window(_Health(), [_status(charged_to_launcher=True, attached=True)])
+
+    assert window._connection_note("web") == "charged to the launching user"
+    assert window._lookup_connection_status("web") == "connected"
+    window._refresh_sidebar_status_dots()
+    (item,) = list(window._session_list.iter_leaf_items("category_cat_connections"))
+    assert item.text(0).endswith("ⓘ")
+    assert item.toolTip(0) == "charged to the launching user"
+    window.close()
+
+
+def test_the_tile_says_who_is_charged(qapp) -> None:
+    from cpsm.ui.widgets.screen_map import ScreenMapWidget
+
+    layout = _make_layout(viewports=[_make_viewport(panes=[_make_pane("web")])])
+    widget = ScreenMapWidget(
+        status_lookup=lambda _cid: "connected",
+        note_lookup=lambda _cid: "charged to the launching user",
+    )
+    widget.set_layout(layout, [_monitor()])
+    texts = [i.toPlainText() for i in widget.scene.items() if isinstance(i, QGraphicsTextItem)]
+    widget.deleteLater()
+
+    assert "charged to the launching user" in texts

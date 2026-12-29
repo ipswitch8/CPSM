@@ -83,6 +83,35 @@ def _parse_bool(value: str) -> bool:
     return not (not v or v == "0")
 
 
+# Fields holding text that a user or a process in a pane chooses.  tmux escapes
+# "|" and line breaks in them (see :func:`_free`), so none of them can shift the
+# fields of a row or start a new one.
+_FREE_FIELDS = frozenset(
+    {
+        "session_name",
+        "window_name",
+        "pane_current_command",
+        "pane_title",
+        "pane_start_command",
+        "@cpsm_run_as",
+    }
+)
+_PANE_ID_RE = re.compile(r"%\d+")
+_WINDOW_ID_RE = re.compile(r"@\d+")
+
+
+def _free(name: str) -> str:
+    """Return the format for free-text variable *name*, with ``%``, ``|``, LF and
+    CR escaped.  The line breaks go to tmux as themselves, not as ``\\n``.
+    """
+    return f"#{{s/%/%25/;s/[|]/%7C/;s/\n/%0A/;s/\r/%0D/:{name}}}"
+
+
+def _unfree(value: str) -> str:
+    value = value.replace("%7C", "|").replace("%0A", "\n").replace("%0D", "\r")
+    return value.replace("%25", "%")
+
+
 def _parse_format(output: str, fields: list[str]) -> list[dict[str, str | int | bool | None]]:
     """Split each non-empty line of *output* on ``|`` and zip with *fields*.
 
@@ -91,11 +120,13 @@ def _parse_format(output: str, fields: list[str]) -> list[dict[str, str | int | 
     (pane_dead, session_attached) are coerced to ``bool``.
     """
     records: list[dict[str, str | int | bool | None]] = []
-    for raw_line in output.splitlines():
+    # Only a line feed ends a row: splitlines() would also split at U+2028 and
+    # other characters that a name or title may hold.
+    for raw_line in output.split("\n"):
         line = raw_line.rstrip("\r")
         if not line:
             continue
-        parts = line.split("|")
+        parts = line.split("|", len(fields) - 1)
         # Pad or trim to match fields length so zip always covers all fields.
         while len(parts) < len(fields):
             parts.append("")
@@ -106,7 +137,7 @@ def _parse_format(output: str, fields: list[str]) -> list[dict[str, str | int | 
             elif field in _BOOL_FIELDS:
                 row[field] = _parse_bool(part)
             else:
-                row[field] = part
+                row[field] = _unfree(part) if field in _FREE_FIELDS else part
         records.append(row)
     return records
 
@@ -202,6 +233,11 @@ class DedicatedServerError(ServerQueryError):
 # Wait before asking again when a listing lost its connection.
 _LOST_RETRY_S = 0.1
 
+# The reap nudge is only a courtesy: give up on it quickly, and after it hung
+# leave that server alone for a while.
+_NUDGE_TIMEOUT_S = 1.0
+_NUDGE_BACKOFF_S = 60.0
+
 # How often the dedicated server's memory use is looked at.
 _SERVER_MEMORY_CHECK_S = 60.0
 
@@ -242,7 +278,7 @@ class TmuxBackend(MultiplexerBackend):
         "session_created",
     ]
     _SESSION_FMT: ClassVar[str] = (
-        "#{session_id}|#{session_name}|#{session_attached}|#{session_created}"
+        f"#{{session_id}}|{_free('session_name')}|#{{session_attached}}|#{{session_created}}"
     )
 
     _WINDOW_FIELDS: ClassVar[list[str]] = [
@@ -251,7 +287,9 @@ class TmuxBackend(MultiplexerBackend):
         "window_name",
         "window_layout",
     ]
-    _WINDOW_FMT: ClassVar[str] = "#{window_id}|#{window_index}|#{window_name}|#{window_layout}"
+    _WINDOW_FMT: ClassVar[str] = (
+        f"#{{window_id}}|#{{window_index}}|{_free('window_name')}|#{{window_layout}}"
+    )
 
     _PANE_FIELDS: ClassVar[list[str]] = [
         "session_name",
@@ -267,12 +305,13 @@ class TmuxBackend(MultiplexerBackend):
         "pane_dead_signal",
         "pane_title",
         "pane_start_command",
+        "@cpsm_run_as",
     ]
     _PANE_FMT: ClassVar[str] = (
-        "#{session_name}|#{window_index}|#{pane_index}|#{pane_id}"
-        "|#{pane_pid}|#{pane_dead}|#{pane_current_command}"
-        "|#{pane_width}|#{pane_height}|#{pane_dead_status}|#{pane_dead_signal}|#{pane_title}"
-        "|#{pane_start_command}"
+        f"{_free('session_name')}|#{{window_index}}|#{{pane_index}}|#{{pane_id}}"
+        f"|#{{pane_pid}}|#{{pane_dead}}|{_free('pane_current_command')}"
+        "|#{pane_width}|#{pane_height}|#{pane_dead_status}|#{pane_dead_signal}"
+        f"|{_free('pane_title')}|{_free('pane_start_command')}|{_free('@cpsm_run_as')}"
     )
 
     # Pane fields returned by split-window / join-pane / break-pane -P
@@ -290,12 +329,13 @@ class TmuxBackend(MultiplexerBackend):
         "pane_dead_signal",
         "pane_title",
         "pane_start_command",
+        "@cpsm_run_as",
     ]
     _SPLIT_PANE_FMT: ClassVar[str] = (
-        "#{pane_id}|#{session_name}|#{window_index}|#{pane_index}"
-        "|#{pane_pid}|#{pane_dead}|#{pane_current_command}"
-        "|#{pane_width}|#{pane_height}|#{pane_dead_status}|#{pane_dead_signal}|#{pane_title}"
-        "|#{pane_start_command}"
+        f"#{{pane_id}}|{_free('session_name')}|#{{window_index}}|#{{pane_index}}"
+        f"|#{{pane_pid}}|#{{pane_dead}}|{_free('pane_current_command')}"
+        "|#{pane_width}|#{pane_height}|#{pane_dead_status}|#{pane_dead_signal}"
+        f"|{_free('pane_title')}|{_free('pane_start_command')}|{_free('@cpsm_run_as')}"
     )
 
     def __init__(
@@ -336,6 +376,12 @@ class TmuxBackend(MultiplexerBackend):
         self._has_no_start = False
         self.capabilities: BackendCapabilities = self._probe_capabilities()
         self._has_no_start = _version_at_least(self.capabilities.version, "3.2")
+        # ``#{pane_dead_signal}`` appeared in tmux 3.3.
+        self._has_dead_signal = _version_at_least(self.capabilities.version, "3.3")
+        # Unreaped panes already nudged (before 3.3), and when to nudge again
+        # after a nudge hung.
+        self._nudged: set[str] = set()
+        self._nudge_after = 0.0
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -515,6 +561,8 @@ class TmuxBackend(MultiplexerBackend):
     def _parse_windows(self, session: str, output: str) -> list[Window]:
         windows = []
         for row in _parse_format(output, self._WINDOW_FIELDS):
+            if not _WINDOW_ID_RE.fullmatch(str(row.get("window_id") or "")):
+                continue
             windows.append(
                 Window(
                     id=str(row.get("window_id") or ""),
@@ -529,6 +577,9 @@ class TmuxBackend(MultiplexerBackend):
     def _parse_panes_from_fields(self, output: str, fields: list[str]) -> list[Pane]:
         panes = []
         for row in _parse_format(output, fields):
+            # A line that is no pane row (tmux noise) must not become a target.
+            if not _PANE_ID_RE.fullmatch(str(row.get("pane_id") or "")):
+                continue
             pid_raw = row.get("pane_pid")
             dead_status_raw = row.get("pane_dead_status")
             dead_signal_raw = row.get("pane_dead_signal")
@@ -547,6 +598,7 @@ class TmuxBackend(MultiplexerBackend):
                     dead_signal=dead_signal_raw if isinstance(dead_signal_raw, int) else None,
                     title=str(row.get("pane_title") or ""),
                     start_command=str(row.get("pane_start_command") or ""),
+                    run_as=str(row.get("@cpsm_run_as") or ""),
                 )
             )
         return panes
@@ -703,7 +755,17 @@ class TmuxBackend(MultiplexerBackend):
                 raise self._query_error(exc) from None
             raise
         panes = self._parse_panes_from_fields(result.stdout, self._PANE_FIELDS)
-        if any(p.dead and p.dead_status is None and p.dead_signal is None for p in panes):
+        unreaped = {
+            p.id for p in panes if p.dead and p.dead_status is None and p.dead_signal is None
+        }
+        if target is None:
+            self._nudged &= unreaped
+        # Before 3.3 a pane ended by a signal never shows a status, so asking on
+        # every listing would go on for ever: ask once for each pane.
+        wanted = unreaped if self._has_dead_signal else unreaped - self._nudged
+        if wanted and self._clock() >= self._nudge_after:
+            if not self._has_dead_signal:
+                self._nudged |= wanted
             panes = self._list_again_after_reaping(args) or panes
         return panes
 
@@ -715,9 +777,11 @@ class TmuxBackend(MultiplexerBackend):
         when it could not be done.
         """
         try:
-            self._run(["run-shell", "true"])
+            self._run(["run-shell", "true"], timeout=_NUDGE_TIMEOUT_S)
             result = self._run(args)
         except (OSError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                self._nudge_after = self._clock() + _NUDGE_BACKOFF_S
             logger.debug("Could not nudge tmux to reap: %s", exc)
             return []
         return self._parse_panes_from_fields(result.stdout, self._PANE_FIELDS)

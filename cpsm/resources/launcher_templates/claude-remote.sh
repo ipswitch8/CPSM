@@ -101,7 +101,18 @@ export TERM=xterm-256color
 export LANG=C.UTF-8
 clear
 
-cd "$1" 2>/dev/null || {
+# The folder arrives as written, so a leading "~" is expanded here.
+_dir=$1
+case "${_dir}" in
+    "~" | "~/"*) _dir="${HOME}${_dir#"~"}" ;;
+    "~"*)
+        _name=${_dir%%/*}
+        _home=$(getent passwd "${_name#"~"}" | cut -d: -f6)
+        [ -n "${_home}" ] && _dir="${_home}${_dir#"${_name}"}"
+        ;;
+esac
+
+cd "${_dir}" 2>/dev/null || {
     echo "ERROR: Cannot cd to $1"
     echo "Current directory: $(pwd)"
     echo "Continuing anyway..."
@@ -137,15 +148,66 @@ _was_oom_kill() {
 # cannot be 137: that is also what a killed ssh looks like there.
 _OOM_SIGNAL=86
 
+# Runs inside the session scope.  $1 = claude options.  86: OOM-killed.
+# 87: SIGKILL, but not an OOM kill.
+_judged_claude() {
+    local before status
+    before=$(_oom_kills)
+    claude $1
+    status=$?
+    _was_oom_kill "${status}" "${before}" && exit 86
+    case "${status}" in
+        137) exit 87 ;;
+        86 | 87) exit 1 ;;
+    esac
+    exit "${status}"
+}
+
+# claude gets a scope of its own when this host's user manager will give one.
+# Only an executable is wrapped: a shell function or alias would be lost in the
+# scope's new shell.  "su -" leaves XDG_RUNTIME_DIR unset.
+_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+_SCOPE=(systemd-run --user --scope --quiet --collect --slice=cpsm.slice -p OOMPolicy=continue)
+_scoped=""
+if [ "$(type -t claude)" = "file" ] && command -v systemd-run >/dev/null 2>&1 \
+    && XDG_RUNTIME_DIR="${_RUNTIME_DIR}" "${_SCOPE[@]}" true >/dev/null 2>&1; then
+    _scoped=1
+fi
+
+# Run claude; the status is 137 only for an OOM kill, or a SIGKILL that no
+# counter could judge.
+_run_claude() {
+    local before status
+    if [ -z "${_scoped}" ]; then
+        before=$(_oom_kills)
+        claude $1
+        status=$?
+        [ "${status}" -eq 137 ] && ! _was_oom_kill "${status}" "${before}" && return 87
+        [ "${status}" -eq 87 ] && return 1
+        return "${status}"
+    fi
+    XDG_RUNTIME_DIR="${_RUNTIME_DIR}" "${_SCOPE[@]}" \
+        --unit="cpsm-session-"{{connection_id}}"-$(date +%s)-$$" \
+        --description="CPSM remote session" -- bash -c "$(
+            declare -p _PROC_CGROUP _CGROUP_ROOT
+            declare -f _oom_kills _was_oom_kill _judged_claude
+        )
+_judged_claude \"\$@\"" cpsm "$1"
+    status=$?
+    # This shell is outside the scope, so it survives a kill of everything in it.
+    [ "${status}" -eq 86 ] && return 137
+    return "${status}"
+}
+
 echo "Starting Claude..."
-_oom_before=$(_oom_kills)
-claude $2 || {
+_run_claude "$2" || {
     _claude_exit=$?
     # An OOM kill ends the helper so that the status reaches the launching side.
-    if _was_oom_kill "${_claude_exit}" "${_oom_before}"; then
+    if [ "${_claude_exit}" -eq 137 ]; then
         echo "Claude was killed by the out-of-memory killer (exit: 137)."
         exit "${_OOM_SIGNAL}"
     fi
+    [ "${_claude_exit}" -eq 87 ] && _claude_exit=137
     echo "Claude exited with status: ${_claude_exit}"
     echo "Press Enter for shell..."
     read -r _ignored
@@ -199,6 +261,12 @@ elif command -v setfacl >/dev/null 2>&1 && setfacl -m \"u:\$_su:r-x\" \"\$_s\" 2
 else echo \"ERROR: cannot grant \$_su read+execute on \$_s without world access.\" >&2; \
 echo \"Fix: connect as root, add the SSH user to group \$_su, or install setfacl on the target host.\" >&2; \
 exit 1; fi; }"
+}
+
+# Print $1 as one single-quoted POSIX shell word, readable by any sh.
+_sq() {
+    local _quote="'\\''"
+    printf "'%s'" "${1//\'/${_quote}}"
 }
 
 # ---------------------------------------------------------------------------
@@ -259,20 +327,16 @@ _connect() {
     fi
 
     # Execute remotely.
-    # Non-sudo path: SSH receives argv [bash, -il, <script>, <arg1>, <arg2>] as
-    # separate words — no string-parsing layer, no injection.
-    # Sudo path: printf '%q' re-quotes each value for the additional shell layers
-    # introduced by the remote shell parsing the SSH command string, then su -c
-    # parsing the inner string.
+    # ssh joins its command words into one string that the remote login shell
+    # parses, so every value is quoted for that layer.  For "su -c" the whole
+    # inner command is quoted once more, for the shell su runs.
+    local _run
+    _run="bash -il $(_sq "${_REMOTE_SCRIPT}") $(_sq "${_PROJECT_FOLDER}") $(_sq "${_CLAUDE_OPTIONS}")"
     if [ -n "${_SUDO_USER}" ]; then
-        # shellcheck disable=SC2086
-        ssh -tt ${_ID_ARG} ${_SSH_OPTIONS} "${_USER}@${_HOST}" \
-            "su - $(printf '%q' "${_SUDO_USER}") -c 'bash -il $(printf '%q' "${_REMOTE_SCRIPT}") $(printf '%q' "${_PROJECT_FOLDER}") $(printf '%q' "${_CLAUDE_OPTIONS}")'"
-    else
-        # shellcheck disable=SC2086
-        ssh -tt ${_ID_ARG} ${_SSH_OPTIONS} "${_USER}@${_HOST}" \
-            bash -il "${_REMOTE_SCRIPT}" "${_PROJECT_FOLDER}" "${_CLAUDE_OPTIONS}"
+        _run="su - $(_sq "${_SUDO_USER}") -c $(_sq "${_run}")"
     fi
+    # shellcheck disable=SC2086
+    ssh -tt ${_ID_ARG} ${_SSH_OPTIONS} "${_USER}@${_HOST}" "${_run}"
 }
 
 # ---------------------------------------------------------------------------

@@ -232,15 +232,43 @@ def test_local_launch_line_passes_exact_argv(options: str, expected: list[str]) 
     assert _argv_seen_by_claude(f"{assignment}\n{invocation}\n") == expected
 
 
+@pytest.mark.parametrize("wrapped", [False, True], ids=["unwrapped", "in-a-scope"])
 @pytest.mark.parametrize(("options", "expected"), _ARGV_CASES)
-def test_remote_helper_passes_exact_argv(options: str, expected: list[str]) -> None:
-    # The remote helper receives the options as $2 and runs ``claude $2``.
+def test_remote_helper_passes_exact_argv(
+    tmp_path: Path, options: str, expected: list[str], wrapped: bool
+) -> None:
+    """The rendered helper itself runs, with a stand-in claude and systemd-run."""
+    import subprocess
+
     conn = ClaudeRemoteConnection(**{**_REMOTE, "claude_options": options})
     rendered = TemplateService().render("claude-remote", conn)
-    assert any(ln.startswith("claude $2") for ln in rendered.splitlines())
+    helper = tmp_path / "helper.sh"
+    body = rendered.split("<< 'REMOTE_SCRIPT_EOF'\n", 1)[1].split("\nREMOTE_SCRIPT_EOF", 1)[0]
+    helper.write_text(body, encoding="utf-8")
     value = shlex.split(_options_assignment(rendered).split("=", 1)[1])[0]
-    script = f"set -- project-dir {shlex.quote(value)}\nclaude $2\n"
-    assert _argv_seen_by_claude(script) == expected
+    seen = tmp_path / "argv"
+    fakes = tmp_path / "bin"
+    fakes.mkdir()
+    # Without a scope, systemd-run refuses; with one, it runs what follows "--".
+    run = 'while [ "$1" != -- ] && [ $# -gt 1 ]; do shift; done; shift; exec "$@"'
+    for name, script in {
+        "claude": f'printf "%s\\0" "$#" "$@" > {shlex.quote(str(seen))}',
+        "systemd-run": run if wrapped else "exit 1",
+    }.items():
+        (fakes / name).write_text(f"#!/bin/bash\n{script}\n", encoding="utf-8")
+        (fakes / name).chmod(0o755)
+
+    subprocess.run(
+        ["bash", str(helper), str(tmp_path), value],
+        capture_output=True,
+        check=True,
+        timeout=10,
+        env={"PATH": f"{fakes}{os.pathsep}{os.environ['PATH']}", "HOME": str(tmp_path)},
+    )
+
+    count, *argv = [a.decode() for a in seen.read_bytes().split(b"\0")[:-1]]
+    assert int(count) == len(argv)
+    assert argv == expected
 
 
 def test_continue_flag_with_empty_options() -> None:
