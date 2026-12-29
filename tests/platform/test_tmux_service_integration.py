@@ -1525,7 +1525,9 @@ def test_bootloader_variables_left_in_the_server_are_unset(servers: Servers) -> 
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores socket permissions")
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores socket permissions"
+)
 def test_an_own_server_that_refuses_is_not_replaced_or_emptied(servers: Servers) -> None:
     healthy = servers.router()
     healthy.new_session("cpsm-old", width=200, height=50)
