@@ -107,7 +107,7 @@ class TestDropsBundlePathsWithoutSavedOriginal:
     ) -> None:
         monkeypatch.setattr(sys, "frozen", True, raising=False)
         monkeypatch.setattr(sys, "_MEIPASS", BUNDLE, raising=False)
-        monkeypatch.setenv("LD_LIBRARY_PATH", f"/usr/local/lib:{BUNDLE}")
+        monkeypatch.setenv("LD_LIBRARY_PATH", f"/usr/local/lib{os.pathsep}{BUNDLE}")
         monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
 
         env = child_env()

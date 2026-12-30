@@ -332,10 +332,10 @@ class TestVersionSourcesAgree:
 
     @staticmethod
     def _release_workflow() -> dict:
-        import yaml
+        from ruamel.yaml import YAML
 
         path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "release.yml"
-        return yaml.safe_load(path.read_text(encoding="utf-8"))
+        return YAML(typ="safe").load(path.read_text(encoding="utf-8"))
 
     def test_release_workflow_actually_runs_the_tag_check(self) -> None:
         """The tag check must be wired in so that it can actually fail a release."""

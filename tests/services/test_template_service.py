@@ -45,6 +45,7 @@ from cpsm.services.template_service import (
     TemplateService,
     _ssh_option_values,
 )
+from tests.bash_utils import BASH
 
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
@@ -1035,13 +1036,12 @@ class TestDanglingIdentityRef:
 def _bash_syntax_check(content: str, label: str) -> None:
     """Run `bash -n` on *content* (via stdin) and assert it exits 0."""
     result = subprocess.run(
-        ["bash", "-n", "-"],
-        input=content,
-        text=True,
-        encoding="utf-8",
+        [BASH, "-n", "-"],
+        # Bytes: text mode would send CRLF on Windows.
+        input=content.encode("utf-8"),
         capture_output=True,
     )
-    assert result.returncode == 0, f"bash -n failed for {label!r}:\n{result.stderr}"
+    assert result.returncode == 0, f"bash -n failed for {label!r}:\n{result.stderr.decode()}"
 
 
 class TestBashSyntax:
@@ -1117,6 +1117,7 @@ def _run_sandboxed(script: str, sentinel_paths: list[str]) -> subprocess.Complet
     preamble = textwrap.dedent(
         """\
         # Sandbox stubs — replace real binaries so the script exits quickly.
+        echo cpsm-sandbox-ran
         claude() { echo "stub-claude $*"; return 0; }
         sudo() {
             # Emulate: sudo -u <user> -i bash -ic '<body>' -- <args...>
@@ -1141,7 +1142,9 @@ def _run_sandboxed(script: str, sentinel_paths: list[str]) -> subprocess.Complet
     )
 
     # Write rendered script to a NamedTemporaryFile so bash can execute it.
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".sh", delete=False, encoding="utf-8") as fh:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".sh", delete=False, encoding="utf-8", newline="\n"
+    ) as fh:
         fh.write(preamble)
         fh.write("\n")
         fh.write(script)
@@ -1149,7 +1152,7 @@ def _run_sandboxed(script: str, sentinel_paths: list[str]) -> subprocess.Complet
 
     try:
         result = subprocess.run(
-            ["bash", script_path],
+            [BASH, script_path],
             # Feed 'q\n' so the [r/s/q] loop's `read -n 1` gets 'q' and exits.
             input="q\n",
             capture_output=True,
@@ -1160,14 +1163,21 @@ def _run_sandboxed(script: str, sentinel_paths: list[str]) -> subprocess.Complet
     finally:
         os.unlink(script_path)
 
+    # Without this, a bash that never ran the script would pass every
+    # "nothing was injected" assertion.
+    assert "cpsm-sandbox-ran" in result.stdout, result.stderr
     return result
+
+
+# Forward slashes, so bash and Python name the same directory on every platform.
+_TMP = Path(tempfile.gettempdir()).as_posix()
 
 
 def _make_injection_conn_local(pid: int) -> types.SimpleNamespace:
     """Connection with malicious project_folder and claude_options."""
     return _make_local_conn(
-        project_folder=f"/tmp/{pid}; touch /tmp/cpsm-pwn-{pid}",
-        claude_options=f"$(touch /tmp/cpsm-pwn-claude-{pid})",
+        project_folder=f"/tmp/{pid}; touch {_TMP}/cpsm-pwn-{pid}",
+        claude_options=f"$(touch {_TMP}/cpsm-pwn-claude-{pid})",
         sudo_user="",
     )
 
@@ -1175,20 +1185,20 @@ def _make_injection_conn_local(pid: int) -> types.SimpleNamespace:
 def _make_injection_conn_local_sudo(pid: int) -> types.SimpleNamespace:
     """Connection with malicious project_folder, claude_options AND sudo_user."""
     return _make_local_conn(
-        project_folder=f"/tmp/{pid}; touch /tmp/cpsm-pwn-local-sudo-{pid}",
-        claude_options=f"$(touch /tmp/cpsm-pwn-claude-sudo-{pid})",
-        sudo_user=f"$(touch /tmp/cpsm-pwn-sudo-user-{pid})",
+        project_folder=f"/tmp/{pid}; touch {_TMP}/cpsm-pwn-local-sudo-{pid}",
+        claude_options=f"$(touch {_TMP}/cpsm-pwn-claude-sudo-{pid})",
+        sudo_user=f"$(touch {_TMP}/cpsm-pwn-sudo-user-{pid})",
     )
 
 
 def _sentinels_for_pid(pid: int) -> list[str]:
     return [
-        f"/tmp/cpsm-pwn-{pid}",
-        f"/tmp/cpsm-pwn-claude-{pid}",
-        f"/tmp/cpsm-pwn-local-sudo-{pid}",
-        f"/tmp/cpsm-pwn-claude-sudo-{pid}",
-        f"/tmp/cpsm-pwn-sudo-user-{pid}",
-        f"/tmp/cpsm-pwn-ssh-shell-{pid}",
+        f"{_TMP}/cpsm-pwn-{pid}",
+        f"{_TMP}/cpsm-pwn-claude-{pid}",
+        f"{_TMP}/cpsm-pwn-local-sudo-{pid}",
+        f"{_TMP}/cpsm-pwn-claude-sudo-{pid}",
+        f"{_TMP}/cpsm-pwn-sudo-user-{pid}",
+        f"{_TMP}/cpsm-pwn-ssh-shell-{pid}",
     ]
 
 
@@ -1251,7 +1261,7 @@ class TestActualInjection:
     def test_ssh_shell_no_injection(self) -> None:
         """ssh-shell: malicious project_folder must not execute on the local side."""
         pid = os.getpid()
-        sentinel = f"/tmp/cpsm-pwn-ssh-shell-{pid}"
+        sentinel = f"{_TMP}/cpsm-pwn-ssh-shell-{pid}"
         _cleanup_sentinels([sentinel])
 
         svc = TemplateService()
@@ -1274,7 +1284,7 @@ class TestActualInjection:
     def test_claude_remote_heredoc_no_injection(self) -> None:
         """claude-remote: the quoted heredoc must not expand injected values."""
         pid = os.getpid()
-        sentinel = f"/tmp/cpsm-pwn-{pid}"
+        sentinel = f"{_TMP}/cpsm-pwn-{pid}"
         _cleanup_sentinels([sentinel])
 
         svc = TemplateService()
@@ -1326,7 +1336,7 @@ def _capture_ssh_argv(script: str) -> list[list[str]]:
     log_path = os.path.join(bindir, "calls.log")
     for name in ("ssh", "scp"):
         stub = os.path.join(bindir, name)
-        with open(stub, "w", encoding="utf-8") as fh:
+        with open(stub, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/bash\n")
             fh.write(f'printf "%s " "{name}" >> {shlex.quote(log_path)}\n')
             fh.write(f'printf "%s " "$@" >> {shlex.quote(log_path)}\n')
@@ -1334,7 +1344,9 @@ def _capture_ssh_argv(script: str) -> list[list[str]]:
             fh.write("exit 0\n")
         os.chmod(stub, 0o755)
 
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".sh", delete=False, encoding="utf-8") as fh:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".sh", delete=False, encoding="utf-8", newline="\n"
+    ) as fh:
         # claude/sudo stay function stubs: they are only ever called normally,
         # never via exec.
         fh.write("claude() { return 0; }\nsudo() { return 0; }\n")
@@ -1346,7 +1358,7 @@ def _capture_ssh_argv(script: str) -> list[list[str]]:
     env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
     try:
         subprocess.run(
-            ["bash", script_path],
+            [BASH, script_path],
             # The [r/s/q] reconnect loop's `read -n 1` needs a 'q' to exit.
             input="q\n",
             capture_output=True,

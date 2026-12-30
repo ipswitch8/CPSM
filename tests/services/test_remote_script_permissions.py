@@ -22,12 +22,14 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import types
 from pathlib import Path
 
 import pytest
 
 from cpsm.services.template_service import TemplateService
+from tests.bash_utils import BASH
 
 # ---------------------------------------------------------------------------
 # Fixture connections
@@ -96,14 +98,13 @@ def _emit_secure_cmd(rendered: str, script_path: str, sudo_user: str) -> str:
         "_secure_remote_cmd\n"
     )
     result = subprocess.run(
-        ["bash", "-c", harness],
+        [BASH, "-s"],
+        input=harness.encode("utf-8"),
         capture_output=True,
-        text=True,
-        encoding="utf-8",
         timeout=15,
     )
-    assert result.returncode == 0, f"emitting the snippet failed: {result.stderr}"
-    return result.stdout
+    assert result.returncode == 0, f"emitting the snippet failed: {result.stderr.decode()}"
+    return result.stdout.decode("utf-8")
 
 
 def _shq(value: str) -> str:
@@ -221,6 +222,7 @@ class TestNoWorldReadableModes:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes and groups")
 class TestEmittedSnippetBehaviour:
     def test_sudo_user_gets_group_access_at_0750(self, victim: Path) -> None:
         """The documented end state: 0750, group retargeted to the sudo account."""

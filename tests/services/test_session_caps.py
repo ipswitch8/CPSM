@@ -89,7 +89,11 @@ def test_unset_caps_default_from_ram(
     assert (caps.memory_max, caps.memory_swap_max) == expected
 
 
-def test_configured_caps_reach_launches_and_can_be_unset(tmp_path: Path) -> None:
+def test_configured_caps_reach_launches_and_can_be_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows never wraps in a scope, so the composition is checked as on Linux.
+    monkeypatch.setattr("sys.platform", "linux")
     scope_isolation.set_active(ScopeIsolation(SessionCaps(7 * _GIB, 5)))
 
     scope_isolation.configure_caps(3000, 100)

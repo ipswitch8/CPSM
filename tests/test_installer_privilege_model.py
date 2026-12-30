@@ -19,7 +19,10 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SH = ROOT / "install.sh"
@@ -63,6 +66,9 @@ echo "RESULT type=$INSTALL_TYPE dir=$INSTALL_DIR bin=$BIN_DIR desktop=$DESKTOP_S
 
 
 class TestSystemMode:
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_root_installs_to_shared_locations(self):
         rc, out = _decide(is_root=1)
         assert rc == 0, out
@@ -70,11 +76,17 @@ class TestSystemMode:
         assert "dir=/opt/cpsm" in out, out
         assert "bin=/usr/local/bin" in out, out
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_root_registers_the_launcher_for_all_users(self):
         """The point of a system install: everyone gets a launcher."""
         _rc, out = _decide(is_root=1)
         assert "desktop=system" in out, out
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_root_needs_no_sudo(self):
         _rc, out = _decide(is_root=1)
         assert "pkgsudo=''" in out, out
@@ -90,6 +102,9 @@ class TestSystemMode:
 
 
 class TestUserMode:
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_user_installs_under_home(self):
         rc, out = _decide(is_root=0, mode="user")
         assert rc == 0, out
@@ -110,6 +125,9 @@ class TestUserMode:
                 f"install would write root-owned files into the user's home"
             )
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_sudo_is_reserved_for_packages(self):
         """PKG_SUDO exists so privilege is scoped to the one job needing it."""
         _rc, out = _decide(is_root=0, mode="user")
@@ -125,6 +143,9 @@ class TestUserMode:
 
 
 class TestModeSelection:
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_non_interactive_defaults_to_user(self):
         """CI and pipes must not hang on a prompt, and must not escalate."""
         rc, out = _decide(is_root=0, mode="")
@@ -132,6 +153,9 @@ class TestModeSelection:
         assert "type=user" in out, out
         assert "Non-interactive" in out, out
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_user_flag_while_root_is_refused(self):
         """Silently doing a system install after --user would be a surprise."""
         rc, out = _decide(is_root=1, mode="user")

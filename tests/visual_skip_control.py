@@ -15,7 +15,7 @@ It sees only ``skip`` and ``skipif`` marks added between those two points.  Not:
 marks already there when the snapshot is taken (an earlier
 ``pytest_itemcollected`` implementation, or a hook on the parent collector);
 ``xfail(run=False)``; skips raised at run time; and tests deselected or never
-collected.
+collected.  Items created or replaced after ``pytest_itemcollected`` are ignored.
 """
 
 from __future__ import annotations

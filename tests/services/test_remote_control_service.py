@@ -8,6 +8,8 @@ never touch a real host.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from cpsm.services.remote_control_service import (
@@ -235,7 +237,7 @@ class TestBuildAuthSshArgv:
             key_path="/tmp/key",
         )
         assert "-i" in argv
-        assert "/tmp/key" in argv
+        assert str(Path("/tmp/key")) in argv
 
     def test_identity_is_pinned_at_this_call_site(self) -> None:
         """The auth-wizard argv must pin the identity, not merely name it.
@@ -293,7 +295,7 @@ class TestBuildAuthSshArgv:
         assert captured, "the probe never invoked the runner"
         argv = captured[0]
         assert "-i" in argv, argv
-        assert "/tmp/key" in argv, argv
+        assert str(Path("/tmp/key")) in argv, argv
         assert "IdentitiesOnly=yes" in argv, argv
 
     def test_default_probe_without_key_is_not_pinned(self, monkeypatch) -> None:

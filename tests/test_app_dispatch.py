@@ -71,6 +71,7 @@ class TestFirstRunFlowBranches:
         from cpsm.app import _run_first_run_flow
 
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
         _stub_dialog_exec(monkeypatch, WelcomeDialog.Choice.CANCEL)
 
@@ -81,6 +82,7 @@ class TestFirstRunFlowBranches:
         from cpsm.app import _run_first_run_flow
 
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
         _stub_dialog_exec(monkeypatch, WelcomeDialog.Choice.EMPTY)
 
@@ -99,6 +101,7 @@ class TestFirstRunFlowBranches:
         from cpsm.app import _run_first_run_flow
 
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         picked = tmp_path / "my-config.yaml"
         _stub_dialog_exec(monkeypatch, WelcomeDialog.Choice.OPEN, source_path=picked)
 
@@ -110,6 +113,7 @@ class TestFirstRunFlowBranches:
         from cpsm.app import _run_first_run_flow
 
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
         legacy = tmp_path / "legacy.yaml"
         legacy.write_text("projects: []\n")
@@ -130,6 +134,7 @@ class TestFirstRunFlowBranches:
         from cpsm.app import _run_first_run_flow
 
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         _stub_dialog_exec(monkeypatch, WelcomeDialog.Choice.IMPORT, source_path=None)
 
         result = _run_first_run_flow(fake_services, None)

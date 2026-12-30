@@ -196,6 +196,37 @@ collected instead of piling up. Empty `tmux-spawn-*` scopes that still show "act
 sign of inotify exhaustion (see the table above). CPSM's diagnostics view can report
 `fs.inotify.max_user_watches` against current usage.
 
+## Fixed: a `sudo_user` session started in that user's home
+
+Reported: a `claude-local` connection with `sudo_user` and a project folder such as
+`/home/alice/project/` started Claude in `/home/alice/` instead.
+
+**Cause.** The launcher ran:
+
+```bash
+sudo -u "$_SUDO_USER" -i bash -ic 'cd "$1" && claude $2' -- "$_PROJECT_FOLDER" "$_CLAUDE_OPTIONS"
+```
+
+`sudo -i` hands the command to the target's login shell as one string, with a backslash
+before every character except letters, digits, `_`, `-` and `$` (sudo(8)). `$1` and `$2`
+were therefore expanded by that login shell, which has no arguments. The inner `bash` ran
+`cd "" && claude`: it stayed in the home directory, and the Claude options (including
+`--remote-control`) were lost. No error was shown.
+
+**Affected.** Every build from 0.2.0 up to and including 0.3.0 build `58504f8`, and later
+development builds before commit `4d92293`. The line is in the launcher of the `v0.2.0`,
+`v0.2.1` and `v0.3.0` tags. Builds that contain the fix can also report version 0.3.0, so
+compare the build commit, not the version.
+
+**Fix.** Commit `4d92293` replaced `$1`/`$2` with `${1}`/`${2}` and base64-encoded values,
+and added the target-manager path, which does not use `sudo -i`. A later change also made
+the target user, not the launching user, the only one to change into the folder. Before it,
+a folder the launching user could not enter failed with `Cannot cd`.
+
+`tests/services/test_sudo_remote_isolation.py` reproduces the bug with the released
+launcher and a fake `sudo` that escapes as sudo(8) describes. It has not been run against
+real `sudo`.
+
 ## Verification checklist (manual or automated)
 
 1. Launch three sessions. Then `systemd-cgls --user-unit cpsm.slice` shows three

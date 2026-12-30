@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SH = ROOT / "install.sh"
@@ -87,6 +90,9 @@ ln -sf {home_var}/.local/opt/cpsm/cpsm.AppImage {home_var}/.local/bin/cpsm
 
 
 class TestRemovesTheShadowingInstall:
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_removes_our_own_layout(self, tmp_path):
         rc, out = _run(tmp_path, setup=_make_real_install())
         assert rc == 0, out
@@ -94,6 +100,9 @@ class TestRemovesTheShadowingInstall:
         assert "LINK_GONE" in out, out
         assert "Removed" in out
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_keep_old_install_leaves_it(self, tmp_path):
         """The escape hatch must actually escape."""
         rc, out = _run(tmp_path, keep_old=True, setup=_make_real_install())
@@ -101,6 +110,9 @@ class TestRemovesTheShadowingInstall:
         assert "DIR_EXISTS" in out and "LINK_EXISTS" in out, out
         assert "keep-old-install" in out
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_noop_when_nothing_is_installed(self, tmp_path):
         rc, out = _run(tmp_path)
         assert rc == 0, out
@@ -110,6 +122,9 @@ class TestRemovesTheShadowingInstall:
 class TestRefusesToTouchWhatIsNotOurs:
     """The deletion is narrow on purpose; these are the refusals."""
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_symlink_pointing_elsewhere_is_left_alone(self, tmp_path):
         setup = """
 mkdir -p "$HOME/.local/opt/cpsm" "$HOME/elsewhere"
@@ -123,6 +138,9 @@ ln -sf "$HOME/elsewhere/other" "$HOME/.local/bin/cpsm"
         assert "LINK_EXISTS" in out, out
         assert "does not point into" in out, out
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_regular_file_is_left_alone(self, tmp_path):
         """Someone's own script named cpsm is not ours to delete."""
         setup = """
@@ -136,6 +154,9 @@ chmod +x "$HOME/.local/bin/cpsm"
         assert "LINK_EXISTS" in out, out
         assert "not a symlink" in out, out
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_directory_without_the_appimage_is_left_alone(self, tmp_path):
         """Right path, wrong contents — refuse rather than guess."""
         setup = """
@@ -176,6 +197,9 @@ class TestCleanupSurvivesFailure:
     user got no launcher update, which was the entire reason for the run.
     """
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_unremovable_leftover_warns_and_continues(self, tmp_path):
         # A read-only parent makes the rm fail without needing root.
         setup = """
@@ -240,6 +264,9 @@ class TestStaleLauncherIsRemoved:
     instead of updating.
     """
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_stale_entry_pointing_at_the_removed_install_is_deleted(self, tmp_path):
         setup = _make_real_install() + _desktop("$HOME/.local/opt/cpsm/cpsm.AppImage")
         rc, out = _run(tmp_path, setup=setup)
@@ -247,6 +274,9 @@ class TestStaleLauncherIsRemoved:
         assert "DESKTOP_GONE" in out, out
         assert "per-user launcher" in out, out
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_entry_pointing_elsewhere_is_left_alone(self, tmp_path):
         """A launcher the user re-pointed is theirs, not ours to delete."""
         setup = _make_real_install() + _desktop("/usr/bin/something-else")
@@ -257,6 +287,9 @@ class TestStaleLauncherIsRemoved:
         # It still decides what launches, so the warning has to say so.
         assert "precedence" in out, out
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_stale_entry_is_cleaned_even_when_the_install_is_already_gone(self, tmp_path):
         """The state a half-finished cleanup leaves behind.
 
@@ -269,11 +302,17 @@ class TestStaleLauncherIsRemoved:
         assert rc == 0, out
         assert "DESKTOP_GONE" in out, out
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_no_desktop_entry_is_a_noop(self, tmp_path):
         rc, out = _run(tmp_path, setup=_make_real_install())
         assert rc == 0, out
         assert "per-user launcher" not in out
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_entry_that_merely_mentions_the_path_is_kept(self, tmp_path):
         """The match must be the invoked BINARY, not a substring of Exec=.
 
@@ -292,6 +331,9 @@ class TestStaleLauncherIsRemoved:
             "mentioned the old install path as an argument"
         )
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux installer scripts run under POSIX bash"
+    )
     def test_quoted_exec_path_is_still_matched(self, tmp_path):
         """Anchoring must not be defeated by ordinary quoting."""
         setup = _make_real_install() + _desktop('"$HOME/.local/opt/cpsm/cpsm.AppImage"')

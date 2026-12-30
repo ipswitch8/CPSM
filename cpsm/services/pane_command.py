@@ -56,7 +56,8 @@ def write_launcher_tmpfile(script_content: str, label: str, tmp_dir: Path | None
         fd, tmp_path_str = tempfile.mkstemp(prefix=prefix, suffix=suffix)
 
     try:
-        fh = os.fdopen(fd, "w", encoding="utf-8")
+        # LF on every platform: bash rejects the CRLF Windows would write.
+        fh = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
     except Exception:
         os.close(fd)
         os.unlink(tmp_path_str)

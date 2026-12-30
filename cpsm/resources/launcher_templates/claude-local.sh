@@ -5,7 +5,8 @@
 # All placeholder values are shlex.quote'd by the renderer (safe_render=True).
 #
 # Placeholders:
-#   project_folder  — local directory to cd into
+#   project_folder  — local directory to cd into; with sudo_user, a directory
+#                     of that user (a relative one is under their home)
 #   claude_options  — (optional) options to pass to claude
 #   sudo_user       — (optional) if non-empty, run claude as this user via sudo
 #   connection_id   — connection slug, part of the target user's scope name
@@ -62,8 +63,14 @@ _target_manager() {
 # $2 = claude options.  86: OOM-killed.  87: SIGKILL, but not an OOM kill.
 _judged_claude() {
     local before status
+    local dir="$1"
+    case "${dir}" in /*) ;; *) dir="${HOME}/${dir}" ;; esac
+    cd -- "${dir}" || {
+        echo "ERROR: Cannot cd to ${dir}"
+        exit 1
+    }
     before=$(_oom_kills)
-    cd "$1" && claude $2
+    claude $2
     status=$?
     _was_oom_kill "${status}" "${before}" && exit 86
     case "${status}" in
@@ -79,7 +86,7 @@ _judged_claude() {
 _in_target_scope() {
     export XDG_RUNTIME_DIR="/run/user/$1"
     unset DBUS_SESSION_BUS_ADDRESS
-    # As "sudo -i" does: a relative project folder is under this user's home.
+    # As "sudo -i" does: start in this user's home.
     cd "${HOME}" 2>/dev/null || true
     local scope=(systemd-run --user --scope --quiet --collect --slice=cpsm.slice
         -p "MemoryMax=$3" -p "MemorySwapMax=$4" -p OOMPolicy=continue)
@@ -148,16 +155,18 @@ _in_target_scope \"\$@\""
 }
 
 _connect() {
-    cd "${_PROJECT_FOLDER}" || {
-        echo "ERROR: Cannot cd to ${_PROJECT_FOLDER}"
-        return 1
-    }
-
     # Run claude as a child process (NOT exec) so control returns to the [r/s/q] loop on exit.
     if [ -z "${_SUDO_USER}" ]; then
+        cd "${_PROJECT_FOLDER}" || {
+            echo "ERROR: Cannot cd to ${_PROJECT_FOLDER}"
+            return 1
+        }
         claude ${_CLAUDE_OPTIONS}
         return
     fi
+
+    # With sudo_user the folder is that user's, and the launching user may not
+    # be able to enter it: only the target changes directory, on both paths.
 
     if [ -n "${_SESSION_MEMORY_MAX}" ]; then
         _run_in_target_manager
@@ -167,12 +176,14 @@ _connect() {
         echo "Note: this session is charged to the launching user: ${_why}."
     fi
 
-    # "sudo -i" joins its arguments into one string for the target's login shell
-    # and escapes everything but "$" (sudo(8)).  So the script below uses only
-    # "${..}" and "$(..)", which arrive unexpanded, and the values travel as
-    # base64, which holds nothing that shell could expand.
+    # "sudo -i" joins its arguments into one string for the target's login shell,
+    # putting a backslash before every character except letters, digits, "_",
+    # "-" and "$" (sudo(8)).  So a plain "$1" is expanded, empty, by that login
+    # shell.  The script below therefore uses only "${..}" and "$(..)", which
+    # arrive unexpanded, has no newline (an escaped one is dropped), and gets
+    # its values as base64, which holds nothing that shell could expand.
     sudo -u "${_SUDO_USER}" -i bash -ic \
-        'cd "$(printf %s "${1}" | base64 -d)" && claude $(printf %s "${2}" | base64 -d)' -- \
+        'd="$(printf %s "${1}" | base64 -d)"; case "${d}" in /*) ;; *) d="${HOME}/${d}" ;; esac; cd -- "${d}" || { echo "ERROR: Cannot cd to ${d}"; exit 1; }; claude $(printf %s "${2}" | base64 -d)' -- \
         "$(printf %s "${_PROJECT_FOLDER}" | base64 | tr -d '\n')" \
         "$(printf %s "${_CLAUDE_OPTIONS}" | base64 | tr -d '\n')"
 }
@@ -229,7 +240,25 @@ while true; do
     echo ""
 
     case "${_response}" in
-        s|S) bash ;;
+        s|S)
+            (
+                # With sudo_user this is still the launching user's shell: start
+                # it in the project folder if that user can get there.
+                if [ -n "${_SUDO_USER}" ]; then
+                    _dir="${_PROJECT_FOLDER}"
+                    case "${_dir}" in
+                        /*) ;;
+                        *)
+                            _home=$(getent passwd "${_SUDO_USER}" 2>/dev/null | cut -d: -f6)
+                            _dir="${_home:-/nonexistent}/${_dir}"
+                            ;;
+                    esac
+                    cd -- "${_dir}" 2>/dev/null \
+                        || echo "Note: cannot cd to ${_dir}; the shell starts in ${PWD}."
+                fi
+                bash
+            )
+            ;;
         q|Q) exit 0 ;;
         *) echo "Reconnecting..." ;;
     esac

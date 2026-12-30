@@ -199,7 +199,7 @@ class TestSshTestConnectionTaskUnit:
         task.run()
 
         call_argv = runner.run.call_args[0][0]
-        assert "/home/user/.ssh/id_ed25519" in call_argv
+        assert str(Path("/home/user/.ssh/id_ed25519")) in call_argv
 
     def test_identity_file_is_pinned_at_this_call_site(self) -> None:
         """The produced argv must pin the identity, not merely name it.

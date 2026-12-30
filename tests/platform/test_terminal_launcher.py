@@ -43,7 +43,7 @@ def test_local_shell_launcher_no_geometry() -> None:
 def test_local_shell_launcher_spawn_returns_pid(tmp_path: pytest.fixture) -> None:  # type: ignore[valid-type]
     """LocalShellLauncher.spawn must return a positive PID."""
     lsl = LocalShellLauncher()
-    pid = lsl.spawn(["/bin/echo", "hi"], title="test")
+    pid = lsl.spawn([sys.executable, "-c", "pass"], title="test")
     assert isinstance(pid, int)
     assert pid > 0
 
@@ -51,7 +51,7 @@ def test_local_shell_launcher_spawn_returns_pid(tmp_path: pytest.fixture) -> Non
 def test_local_shell_launcher_spawn_with_cwd(tmp_path: pytest.fixture) -> None:  # type: ignore[valid-type]
     lsl = LocalShellLauncher()
     # Just check it doesn't raise and returns a pid
-    pid = lsl.spawn(["/bin/echo", "hi"], title="test", cwd=tmp_path)  # type: ignore[arg-type]
+    pid = lsl.spawn([sys.executable, "-c", "pass"], title="test", cwd=tmp_path)  # type: ignore[arg-type]
     assert pid > 0
 
 

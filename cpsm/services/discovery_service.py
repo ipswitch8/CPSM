@@ -19,12 +19,14 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
 from cpsm.data.schema import CpsmDocument
+from cpsm.platform import win_process
 
 __all__ = [
     "DiscoveredSession",
@@ -540,13 +542,16 @@ def _match_remote_by_host_user(doc: CpsmDocument, kind: str, host: str, user: st
 def is_pid_alive(pid: int) -> bool:
     """Return True if *pid* is still a running process.
 
-    Uses ``signal 0`` (no-op delivery) which raises ``ProcessLookupError``
+    On Windows this asks the kernel (:mod:`cpsm.platform.win_process`), because
+    signal 0 there is Ctrl-C.  Elsewhere it uses ``signal 0`` (no-op delivery) which raises ``ProcessLookupError``
     when the pid is gone and ``PermissionError`` when it's a foreign-user
     process that still exists.  We treat PermissionError as "alive" since
     the process is observably present.
     """
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        return win_process.pid_alive(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -573,13 +578,17 @@ def send_sigterm(pid: int) -> bool:
 
 
 def send_sigkill(pid: int) -> bool:
-    """Send SIGKILL to *pid*. Returns True on success, False otherwise."""
+    """Send SIGKILL to *pid*. Returns True on success, False otherwise.
+
+    Windows has no SIGKILL; there ``os.kill`` with SIGTERM already ends the
+    process unconditionally (``TerminateProcess``).
+    """
     import signal
 
     if pid <= 0:
         return False
     try:
-        os.kill(pid, signal.SIGKILL)
+        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         return True
     except (ProcessLookupError, PermissionError, OSError):
         return False

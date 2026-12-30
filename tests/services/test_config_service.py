@@ -500,6 +500,7 @@ class TestPinnedKeyRoundTripsThroughRealSaveLoad:
         forgets to pass an explicit path fails safely instead of touching
         the developer's real config."""
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         monkeypatch.delenv("CPSM_CONFIG", raising=False)
         monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 

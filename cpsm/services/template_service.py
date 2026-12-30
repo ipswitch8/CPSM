@@ -151,9 +151,12 @@ def _safe_render(template: str, context: dict[str, Any]) -> str:
     ``printf '%q'`` re-quoting per additional layer, rather than relying on this
     function alone.
 
+    ``sudo -i`` adds a layer of its own: it escapes the command for the target's
+    login shell but leaves ``$`` alone, so a plain ``$1`` is expanded there.
+
     See ``claude-remote.sh`` (quoted heredoc + positional argv) and
-    ``claude-local.sh`` (``sudo -i bash -ic '...' -- "$@"``) for the canonical
-    multi-layer patterns used in this project.
+    ``claude-local.sh`` (``sudo -i`` with ``${1}`` and base64 values) for the
+    canonical multi-layer patterns used in this project.
     """
 
     def replacer(match: re.Match[str]) -> str:
@@ -432,7 +435,8 @@ class TemplateService:
         # would survive into the bash launcher and ssh -i doesn't expand
         # tilde itself.  Empty string passes through unchanged.
         if identity_file:
-            identity_file = str(Path(identity_file).expanduser())
+            # Forward slashes: the script is read by a POSIX shell on every platform.
+            identity_file = Path(identity_file).expanduser().as_posix()
 
         # Compose effective claude_options. If Remote Control is enabled,
         # prepend ``--remote-control <name>`` so the launched claude becomes

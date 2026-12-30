@@ -575,7 +575,7 @@ class TestProbeArgvPinsIdentity:
     def test_probe_pins_identity_when_key_given(self, monkeypatch) -> None:
         argv = self._capture(monkeypatch, "/tmp/key")
         assert "-i" in argv, argv
-        assert "/tmp/key" in argv, argv
+        assert str(Path("/tmp/key")) in argv, argv
         assert "IdentitiesOnly=yes" in argv, argv
         assert "IdentitiesOnly=no" not in argv, argv
 

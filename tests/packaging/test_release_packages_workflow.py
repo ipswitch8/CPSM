@@ -27,6 +27,8 @@ from typing import Any
 import pytest
 from ruamel.yaml import YAML
 
+from tests.bash_utils import BASH
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 RELEASE = REPO_ROOT / ".github" / "workflows" / "release.yml"
 SCRIPT = REPO_ROOT / "scripts" / "build_linux_packages.sh"
@@ -218,12 +220,12 @@ def test_rpm_smoke_image_equals_the_scripts_pinned_default(steps) -> None:
     line = next(ln.strip() for ln in run.splitlines() if ln.strip().startswith("image="))
     assert "scripts/build_linux_packages.sh" in line and "FEDORA_IMAGE_DEFAULT" in line
     got = subprocess.run(
-        ["bash", "-c", f'{line}\nprintf %s "$image"'],
+        [BASH, "-s"],
+        input=f'{line}\nprintf %s "$image"'.encode(),
         cwd=REPO_ROOT,
         capture_output=True,
-        text=True,
         check=True,
-    ).stdout
+    ).stdout.decode()
     assert got == _script_image()
     assert 'case "$image" in' in run and "*@sha256:*" in run, "must refuse an unpinned image"
     assert '"$image" sh -c' in run

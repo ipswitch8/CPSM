@@ -275,7 +275,7 @@ class TestListSessions:
         runner.run.return_value = _make_result(_SESSION_OUTPUT)
         backend.list_sessions()
         argv = runner.run.call_args[0][0]
-        assert argv[:3] == ["tmux", "-S", "/run/tmux.sock"]
+        assert argv[:3] == ["tmux", "-S", str(Path("/run/tmux.sock"))]
 
 
 # ---------------------------------------------------------------------------

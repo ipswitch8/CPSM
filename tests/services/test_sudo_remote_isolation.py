@@ -4,12 +4,16 @@
 The rendered launchers run under real bash against fake sudo, su, ssh, scp,
 systemd-run, systemctl, loginctl, getent, id, tmux and claude.  ``PATH`` holds
 those fakes and symlinks to a few coreutils only, so no real systemd tool can
-be reached.  The fake ``sudo -i`` escapes its command the way sudo(8) says the
-real one does: every character except alphanumerics, ``_``, ``-`` and ``$``.
+be reached.  The fake ``sudo -i`` does with its command what sudo(8) says the
+real one does: it joins the arguments, puts a backslash before every character
+except alphanumerics, ``_``, ``-`` and ``$``, and has the target's login shell
+run the result with ``-c`` from the target's home.
 """
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 import shlex
 import shutil
@@ -36,6 +40,12 @@ _OPTIONS = "--resume --verbose"
 
 _COREUTILS = ("bash", "cat", "chmod", "cp", "date", "base64", "tr", "rm", "cut", "true", "env")
 
+# claude-local.sh as released in 0.3.0 (build 58504f8), vendored because CI has
+# a shallow checkout.  The hash is that of
+# "git show 58504f8:cpsm/resources/launcher_templates/claude-local.sh".
+_V030_DIR = Path(__file__).parent / "fixtures" / "v0.3.0"
+_V030_SHA256 = "c8dd0ef11df221ba20b69b7699c40e57a92df6d9d9a936c49a4fd77d48b24a54"
+
 _CLAUDE = """#!/bin/bash
 printf '%s\\n' "$PWD" > "$FAKE_DIR/claude.cwd"
 env > "$FAKE_DIR/claude.env"
@@ -48,8 +58,8 @@ case "$how" in
     *) exit "$how" ;;
 esac
 """
-# Records each call; "-i" goes to the home directory, then joins and escapes the
-# command, as sudo(8) documents.  Without "-i" the caller's environment passes
+# Records each call; "-i" joins and escapes the command and hands it to the
+# target's login shell in the target's home, as sudo(8) documents.  Without "-i" the caller's environment passes
 # through, as under "Defaults !env_reset".  Its settings come from a file, so
 # that they survive a caller which clears the environment.
 _SUDO = r"""#!/bin/bash
@@ -69,6 +79,8 @@ while [ $# -gt 0 ]; do
 done
 export FAKE_AS=target
 [ -z "$home" ] || export HOME="${FAKE_TARGET_HOME:-$HOME}"
+# A directory only the target may enter: opened once running as the target.
+[ -z "$FAKE_LOCKED" ] || chmod 700 "$FAKE_LOCKED"
 # A sudoers rule on arguments.  "sudo -i" always runs "<shell> -c <command>".
 if [ -z "$login" ]; then
     case "$FAKE_SUDO_RULE" in
@@ -89,7 +101,7 @@ if [ -n "$login" ]; then
         done
         line+="${line:+ }$escaped"
     done
-    cd "$HOME" && exec bash -c "$line"
+    cd "$HOME" && exec "$FAKE_SHELL" -c "$line"
 fi
 exec "$@"
 """
@@ -115,7 +127,7 @@ echo "$*" >> "$FAKE_DIR/systemctl.log"
 [ "$FAKE_MANAGER" = active ]
 """
 _GETENT = """#!/bin/bash
-echo "$2:x:4242:4242::$HOME:$FAKE_SHELL"
+echo "$2:x:4242:4242::${FAKE_TARGET_HOME:-$HOME}:$FAKE_SHELL"
 """
 _ID = """#!/bin/bash
 echo 4242
@@ -166,11 +178,15 @@ _FAKES = {
 }
 
 
-def _render(connection: SimpleNamespace, *, isolated: bool = True) -> str:
+def _render(
+    connection: SimpleNamespace, *, isolated: bool = True, template_dir: Path | None = None
+) -> str:
     settings = SimpleNamespace(default_ssh_options="", default_claude_options="")
     scope_isolation.set_active(ScopeIsolation(_CAPS) if isolated else None)
     try:
-        return TemplateService().render(connection.launcher_profile, connection, settings=settings)
+        return TemplateService(override_dir=template_dir).render(
+            connection.launcher_profile, connection, settings=settings
+        )
     finally:
         scope_isolation.deactivate()
 
@@ -213,6 +229,7 @@ class _Host:
         self.tmux_pane = "%7"
         self.target_home = tmp
         self.sudo_rule = ""
+        self.locked = ""
 
     @staticmethod
     def _script(path: Path, text: str) -> None:
@@ -248,16 +265,18 @@ class _Host:
         *,
         typed: str = "q",
         isolated: bool = True,
+        template_dir: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         (self.tmp / "plan").write_text(f"{how}\n")
-        rendered = _render(connection, isolated=isolated)
+        rendered = _render(connection, isolated=isolated, template_dir=template_dir)
         rendered, found = re.subn(
             r"^(\s*)_PROC_CGROUP=.*$",
             rf"\1_PROC_CGROUP={self.cgroup_file}",
             rendered,
             flags=re.M,
         )
-        assert found == 1
+        # The released template predates the OOM counter.
+        assert found == (0 if template_dir else 1)
         rendered = re.sub(
             r"^(\s*)_CGROUP_ROOT=.*$",
             rf"\1_CGROUP_ROOT={self.tmp / 'cgroups'}",
@@ -277,6 +296,7 @@ class _Host:
             "FAKE_DIR": str(self.tmp),
             "FAKE_TARGET_HOME": str(self.target_home),
             "FAKE_SUDO_RULE": self.sudo_rule,
+            "FAKE_LOCKED": self.locked,
             "FAKE_EVENTS": str(self.events),
             "FAKE_LINGER": self.linger,
             "FAKE_MANAGER": self.manager,
@@ -414,13 +434,17 @@ def test_without_linger_no_command_is_tried_as_the_target(host: _Host) -> None:
 
 
 def test_a_login_shell_that_is_not_posix_is_not_used(host: _Host) -> None:
-    host.shell = "/usr/sbin/nologin"
+    # A stand-in: "sudo -i" runs whatever the target's login shell is.
+    shell = host.tmp / "shells" / "nologin"
+    host._script(shell, "#!/bin/bash\nexit 1\n")
+    host.shell = str(shell)
 
     result = host.run(host.connection())
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert host.log("systemd-run.log") == []
     assert f"{_CHARGED}: the login shell of other is not a POSIX shell." in result.stdout
+    assert host.log("claude.runs") == []
 
 
 def test_an_unknown_user_is_named_as_the_reason(host: _Host) -> None:
@@ -538,18 +562,212 @@ def test_a_reconnect_uses_a_new_unit_name(host: _Host) -> None:
     assert len(units) == len(set(units)) == 2
 
 
-@pytest.mark.parametrize("linger", ["yes", "no"], ids=["own-manager", "plain-sudo"])
-def test_a_relative_folder_is_found_from_the_target_users_home(host: _Host, linger: str) -> None:
-    host.linger = linger
-    host.target_home = host.tmp / "target-home"
-    theirs = host.target_home / "project"
-    theirs.mkdir(parents=True)
+_LINGER = pytest.mark.parametrize("linger", ["yes", "no"], ids=["own-manager", "plain-sudo"])
 
-    # "project" also exists where the launcher starts, which is not what counts.
+
+def _target_home(host: _Host) -> Path:
+    """Give the target a home of its own, and leave the launcher no "project"."""
+    host.folder.rmdir()
+    host.target_home = host.tmp / "target-home"
+    host.target_home.mkdir()
+    return host.target_home
+
+
+@pytest.mark.parametrize("bashrc", ["", "cd /\n"], ids=["plain", "bashrc-changes-directory"])
+@_LINGER
+def test_a_relative_folder_is_found_from_the_target_users_home(
+    host: _Host, linger: str, bashrc: str
+) -> None:
+    host.linger = linger
+    theirs = _target_home(host) / "project"
+    theirs.mkdir()
+    (host.target_home / ".bashrc").write_text(bashrc)
+
     result = host.run(host.connection(folder="project"))
 
     assert result.returncode == 0, result.stdout + result.stderr
     _claude_ran_in(host, theirs)
+
+
+@_LINGER
+def test_a_folder_only_the_target_can_enter(host: _Host, linger: str) -> None:
+    host.linger = linger
+    home = _target_home(host)
+    theirs = home / "project"
+    theirs.mkdir()
+    host.locked = str(home)
+    home.chmod(0o000)
+    try:
+        if os.geteuid() != 0:  # Root can enter it whatever the mode says.
+            assert not os.access(theirs, os.X_OK)
+        result = host.run(host.connection(folder=str(theirs)))
+    finally:
+        home.chmod(0o700)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Cannot cd" not in result.stdout
+    _claude_ran_in(host, theirs)
+
+
+@pytest.mark.parametrize("relative", [True, False], ids=["relative", "absolute"])
+@_LINGER
+def test_a_folder_the_target_cannot_enter_starts_nothing(
+    host: _Host, linger: str, relative: bool
+) -> None:
+    host.linger = linger
+    home = _target_home(host)
+    # Present where the launcher starts, which is not what counts.
+    (host.tmp / "missing").mkdir()
+    theirs = home / "missing"
+
+    result = host.run(host.connection(folder="missing" if relative else str(theirs)))
+
+    assert f"ERROR: Cannot cd to {theirs}\n" in result.stdout, result.stdout + result.stderr
+    assert "Connection failed (exit: 1)" in result.stdout
+    assert host.log("claude.runs") == []
+
+
+def test_without_sudo_a_missing_folder_starts_nothing(host: _Host) -> None:
+    missing = host.tmp / "missing"
+
+    result = host.run(host.connection(sudo_user="", folder=str(missing)))
+
+    assert f"ERROR: Cannot cd to {missing}\n" in result.stdout, result.stdout + result.stderr
+    assert host.log("claude.runs") == []
+    assert host.log("sudo.calls") == []
+
+
+@pytest.mark.parametrize("name", ["Project", "my project (v2); $HOME & 'more' *"])
+@pytest.mark.parametrize("slash", ["", "/"], ids=["no-slash", "trailing-slash"])
+@_LINGER
+def test_the_session_starts_in_the_project_folder_with_its_options(
+    host: _Host, linger: str, slash: str, name: str
+) -> None:
+    host.linger = linger
+    theirs = _target_home(host) / name
+    theirs.mkdir()
+
+    result = host.run(host.connection(folder=f"{theirs}{slash}"))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    _claude_ran_in(host, theirs)
+
+
+# [s] at the prompt, then what that shell reads, then quit at the next prompt.
+_SHELL_THEN_QUIT = 'sprintf "%s\\n" "$PWD" > "$FAKE_DIR/shell.cwd"; exit 0\nq'
+_NO_CD = "Note: cannot cd to "
+
+
+@pytest.mark.parametrize("relative", [True, False], ids=["relative", "absolute"])
+@_LINGER
+def test_the_shell_starts_in_a_folder_the_launching_user_can_enter(
+    host: _Host, linger: str, relative: bool
+) -> None:
+    host.linger = linger
+    theirs = _target_home(host) / "project"
+    theirs.mkdir()
+
+    result = host.run(
+        host.connection(folder="project" if relative else str(theirs)), typed=_SHELL_THEN_QUIT
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert host.log("shell.cwd") == [str(theirs)]
+    assert _NO_CD not in result.stdout
+
+
+@pytest.mark.parametrize("how", ["locked", "gone"])
+@_LINGER
+def test_the_shell_otherwise_starts_where_the_launcher_is_and_says_so(
+    host: _Host, linger: str, how: str
+) -> None:
+    host.linger = linger
+    home = _target_home(host)
+    theirs = home / "project"
+    theirs.mkdir()
+    # Claude, running as the target, takes the launching user's way in away.
+    if how == "locked":
+        host.locked = str(home)
+        command = f"chmod 000 {shlex.quote(str(home))}"
+    else:
+        command = f"{shutil.which('rmdir')} {shlex.quote(str(theirs))}"
+    host._script(host.bin / "claude", _CLAUDE.replace("\n", f"\n{command}\n", 1))
+    try:
+        result = host.run(host.connection(folder=str(theirs)), typed=_SHELL_THEN_QUIT)
+    finally:
+        home.chmod(0o700)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    # Root can enter a locked directory whatever its mode says.
+    entered = how == "locked" and os.geteuid() == 0
+    assert host.log("shell.cwd") == [str(theirs if entered else host.tmp)]
+    note = f"{_NO_CD}{theirs}; the shell starts in {host.tmp}.\n"
+    assert (note in result.stdout) is not entered
+
+
+# ---------------------------------------------------------------------------
+# The reported bug: 0.3.0 started a sudo_user session in the target's home
+# ---------------------------------------------------------------------------
+
+
+def test_the_vendored_release_template_is_the_released_one() -> None:
+    data = (_V030_DIR / "claude-local.sh").read_bytes()
+    assert hashlib.sha256(data).hexdigest() == _V030_SHA256
+
+
+@pytest.mark.parametrize("slash", ["", "/"], ids=["no-slash", "trailing-slash"])
+def test_the_0_3_0_launcher_starts_in_the_targets_home_without_options(
+    host: _Host, slash: str
+) -> None:
+    """ "sudo -i" leaves "$" alone, so the login shell expands "$1" and "$2" to
+    nothing: 'cd ""' stays in the home, and claude gets no options."""
+    theirs = _target_home(host) / "Project"
+    theirs.mkdir()
+    # The released launcher also changes into the folder as the launching user,
+    # so this has to be one that both sides can enter.
+    result = host.run(
+        host.connection(folder=f"{theirs}{slash}"), isolated=False, template_dir=_V030_DIR
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert host.log("claude.cwd") == [str(host.target_home)]
+    assert host.log("claude.args") == [""]  # No arguments at all.
+    argv = (host.tmp / "sudo.argv").read_text().split("\0")
+    assert f"{theirs}{slash}" in argv and _OPTIONS in argv  # sudo was given both.
+
+
+def test_the_fake_sudo_lets_the_login_shell_expand_only_unbraced_parameters(
+    host: _Host,
+) -> None:
+    # A login shell whose "$1" is recognisable.
+    shell = host.tmp / "shells" / "marked"
+    host._script(shell, '#!/bin/bash\nexec bash -c "$2" marked of-the-login-shell\n')
+    host.sudo_settings.write_text(
+        f"FAKE_DIR={shlex.quote(str(host.tmp))}\nFAKE_SHELL={shlex.quote(str(shell))}\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [
+            str(host.bin / "sudo"),
+            *("-u", "other", "-i", "bash", "-c"),
+            'printf "%s\\n" "unbraced=$1" "braced=${1}" "$PWD"',
+            "--",
+            "of-the-command",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"PATH": str(host.bin), "HOME": str(host.tmp)},
+        cwd="/",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "unbraced=of-the-login-shell",
+        "braced=of-the-command",
+        str(host.tmp),
+    ]
 
 
 def test_a_rule_for_shell_dash_c_still_gets_the_target_manager(host: _Host) -> None:

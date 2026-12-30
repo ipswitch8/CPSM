@@ -75,6 +75,7 @@ hiddenimports = [
     # cryptography
     "cryptography.hazmat.primitives.kdf.pbkdf2",
     "cryptography.hazmat.backends.openssl.backend",
+    "bcrypt",  # passphrase-encrypted OpenSSH keys
     # keyring backends
     "keyring.backends",
     "keyring.backends.fail",

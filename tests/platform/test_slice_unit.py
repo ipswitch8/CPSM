@@ -29,6 +29,11 @@ class _Systemctl:
         return subprocess.CompletedProcess(argv, self.returncode, "", "no bus")
 
 
+def _fake_ram(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give install_slice() a RAM size on hosts that have no meminfo."""
+    monkeypatch.setattr(slice_unit, "total_ram_bytes", lambda _meminfo: 16 * _GIB)
+
+
 def _install(directory: Path, runner: _Systemctl, meminfo: str | None = None) -> str | None:
     return slice_unit.install_slice(directory, meminfo=lambda: meminfo or _meminfo(), runner=runner)
 
@@ -128,6 +133,7 @@ def test_the_default_directory_follows_xdg_config_home(tmp_path: Path, monkeypat
 def test_the_cli_installs_the_slice_only_when_isolation_works(
     monkeypatch, capsys, slice_reloads: list[list[str]], available: bool
 ) -> None:
+    _fake_ram(monkeypatch)
     from cpsm import cli
     from cpsm.platform import scope_isolation
 
@@ -158,6 +164,7 @@ def test_the_cli_prints_the_slice_warning(monkeypatch, capsys) -> None:
 def test_gui_startup_installs_the_slice_only_when_isolation_works(
     qapp, monkeypatch, slice_reloads: list[list[str]], available: bool
 ) -> None:
+    _fake_ram(monkeypatch)
     from cpsm import app
     from cpsm.platform import scope_isolation
 
@@ -213,6 +220,7 @@ def test_a_relative_xdg_config_home_is_ignored(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", value)
 
     assert _REAL_DEFAULT_UNIT_DIR() == tmp_path / ".config" / "systemd" / "user"

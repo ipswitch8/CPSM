@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -25,6 +26,16 @@ import pytest
 from cpsm.data.schema import SshKey
 from cpsm.platform.process_runner import ProcessRunner
 from cpsm.services.key_service import KeyExistsError, KeyService, _zero_password
+
+
+@pytest.fixture(autouse=True)
+def _sshpass_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report sshpass as installed on every host; nothing is ever executed."""
+    real = shutil.which
+    monkeypatch.setattr(
+        shutil, "which", lambda cmd, *a, **k: "sshpass" if cmd == "sshpass" else real(cmd, *a, **k)
+    )
+
 
 # ---------------------------------------------------------------------------
 # Helpers

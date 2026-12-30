@@ -1,0 +1,2 @@
+# Shell scripts are run by bash, which rejects CRLF; keep LF on every checkout.
+*.sh text eol=lf

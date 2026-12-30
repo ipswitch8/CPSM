@@ -114,7 +114,7 @@ def test_openssh_identity_file() -> None:
     sb = _make_ssh("openssh")
     argv = sb.build_argv(host="h", user="u", identity_file=Path("/home/u/.ssh/id_ed25519"))
     idx = argv.index("-i")
-    assert argv[idx + 1] == "/home/u/.ssh/id_ed25519"
+    assert argv[idx + 1] == str(Path("/home/u/.ssh/id_ed25519"))
 
 
 def test_openssh_ssh_options() -> None:

@@ -99,9 +99,18 @@ def test_a_line_break_in_a_name_or_option_makes_no_extra_row(
     name = "new\r\n@99|9|forged|layout"
     note = f"1:launching\n{_SESSION}|0|0|%999|1|0|bash|80|24"
     program = tmp_path / "li\nne\rfeed"
-    program.symlink_to(shutil.which("sleep") or "sleep")
+    # bash, not sleep: where coreutils is one multicall binary (Ubuntu 26.04),
+    # it picks the utility from argv[0] and exits under any other name.
+    program.symlink_to(shutil.which("bash") or "bash")
     window_id = _tmux(
-        "new-window", "-d", "-P", "-F", "#{window_id}", "-n", name, f"exec '{program}' 600"
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{window_id}",
+        "-n",
+        name,
+        f"exec '{program}' -c 'read -r -t 600'",
     )
     _tmux("set-option", "-p", "-t", pane_id, "@cpsm_run_as", note)
     time.sleep(0.2)

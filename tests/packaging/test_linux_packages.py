@@ -22,11 +22,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 import cpsm
+from tests.bash_utils import BASH
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "build_linux_packages.sh"
@@ -112,7 +114,7 @@ def _run_script(
     if path is not None:
         env["PATH"] = path
     return subprocess.run(
-        ["bash", str(SCRIPT)],
+        [BASH, SCRIPT.as_posix()],
         env=env,
         capture_output=True,
         text=True,
@@ -154,7 +156,7 @@ class TestScriptContract:
         assert code[0] == "set -euo pipefail"
 
     def test_bash_syntax(self) -> None:
-        r = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True)
+        r = subprocess.run([BASH, "-n", SCRIPT.as_posix()], capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
 
     def test_header_records_tool_choice(self) -> None:
@@ -326,6 +328,9 @@ class TestInputValidation:
         assert shutil.which("rpmbuild", path=str(bindir)) is None
         return str(bindir), marker
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux package build needs symlinked Linux tools"
+    )
     def test_unpinned_image_refused_before_podman(self, tmp_path: Path, fixture_dist: Path) -> None:
         path, marker = self._container_path_env(tmp_path)
         out = tmp_path / "out"
@@ -342,6 +347,9 @@ class TestInputValidation:
         assert "digest-pinned" in r.stderr
         assert not marker.exists(), "podman was invoked with an unpinned image"
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Linux package build needs symlinked Linux tools"
+    )
     def test_pinned_image_reaches_podman(self, tmp_path: Path, fixture_dist: Path) -> None:
         # Positive control: proves the refusal test above isn't passing vacuously.
         path, marker = self._container_path_env(tmp_path)

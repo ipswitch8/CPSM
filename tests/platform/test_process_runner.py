@@ -58,7 +58,8 @@ def test_run_check_false_no_raise_on_nonzero(runner: ProcessRunner) -> None:
 def test_run_utf8_output(runner: ProcessRunner) -> None:
     """Subprocess output containing non-ASCII characters is decoded as UTF-8."""
     result = runner.run(
-        [sys.executable, "-c", "print('café ✓')"],
+        # Bytes, so the child's console code page plays no part.
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write('café ✓'.encode('utf-8'))"],
     )
     assert "café" in result.stdout
     assert "✓" in result.stdout

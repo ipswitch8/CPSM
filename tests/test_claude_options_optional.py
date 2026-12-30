@@ -24,6 +24,7 @@ from cpsm.data.schema import ClaudeLocalConnection, ClaudeRemoteConnection, Cpsm
 from cpsm.services.template_service import TemplateService
 from cpsm.ui.dialogs.connection_editor import ConnectionEditorDialog
 from cpsm.ui.main_window import MainWindow
+from tests.bash_utils import BASH
 
 _LOCAL: dict[str, Any] = {
     "id": "conn-local",
@@ -213,7 +214,7 @@ def _argv_seen_by_claude(script: str) -> list[str]:
     # its format once, which would be indistinguishable from one empty argument.
     stub = 'claude() { printf "%s\\0" "$#" "$@"; }\n'
     out = subprocess.run(
-        ["bash", "-c", stub + script], capture_output=True, check=True, timeout=10
+        [BASH, "-s"], input=(stub + script).encode(), capture_output=True, check=True, timeout=10
     ).stdout
     fields = [a.decode() for a in out.split(b"\0")[:-1]]
     count, argv = int(fields[0]), fields[1:]
@@ -244,7 +245,7 @@ def test_remote_helper_passes_exact_argv(
     rendered = TemplateService().render("claude-remote", conn)
     helper = tmp_path / "helper.sh"
     body = rendered.split("<< 'REMOTE_SCRIPT_EOF'\n", 1)[1].split("\nREMOTE_SCRIPT_EOF", 1)[0]
-    helper.write_text(body, encoding="utf-8")
+    helper.write_text(body, encoding="utf-8", newline="\n")
     value = shlex.split(_options_assignment(rendered).split("=", 1)[1])[0]
     seen = tmp_path / "argv"
     fakes = tmp_path / "bin"
@@ -255,11 +256,11 @@ def test_remote_helper_passes_exact_argv(
         "claude": f'printf "%s\\0" "$#" "$@" > {shlex.quote(str(seen))}',
         "systemd-run": run if wrapped else "exit 1",
     }.items():
-        (fakes / name).write_text(f"#!/bin/bash\n{script}\n", encoding="utf-8")
+        (fakes / name).write_text(f"#!/bin/bash\n{script}\n", encoding="utf-8", newline="\n")
         (fakes / name).chmod(0o755)
 
     subprocess.run(
-        ["bash", str(helper), str(tmp_path), value],
+        [BASH, str(helper), str(tmp_path), value],
         capture_output=True,
         check=True,
         timeout=10,
