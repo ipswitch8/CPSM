@@ -3,7 +3,7 @@
 Tests for sidebar tree double-click wiring.
 
 Covers:
-- Double-click on a connection child → ConnectionEditorDialog opens.
+- Double-click on a connection child → launched, no editor.
 - Double-click on a group child → GroupEditorDialog opens.
 - Double-click on a layout child → LayoutEditorDialog opens.
 - Double-click on a category root → no editor opens.
@@ -145,27 +145,19 @@ def _find_category_item(win: MainWindow, category_data: str):
 # ---------------------------------------------------------------------------
 
 
-def test_sidebar_double_click_connection_opens_editor(
-    qtbot, win: MainWindow, remote_conn: ClaudeRemoteConnection
+def test_sidebar_double_click_connection_launches(
+    qtbot, win: MainWindow, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Double-clicking a connection in the sidebar opens ConnectionEditorDialog."""
-    from cpsm.ui.dialogs.connection_editor import ConnectionEditorDialog
-
-    opened: list[object] = []
-    original_exec = ConnectionEditorDialog.exec
-
-    def _fake_exec(self_dlg):
-        opened.append(self_dlg)
-        return QDialog.DialogCode.Rejected
-
-    ConnectionEditorDialog.exec = _fake_exec  # type: ignore[method-assign]
-    try:
-        item = _find_sidebar_item(win, "category_cat_connections", "conn-sb")
-        assert item is not None, "Connection sidebar item not found"
-        win._on_sidebar_double_clicked(item, 0)
-        assert len(opened) == 1, "ConnectionEditorDialog should have been opened once"
-    finally:
-        ConnectionEditorDialog.exec = original_exec  # type: ignore[method-assign]
+    """Double-clicking a connection in the sidebar launches it, with no editor."""
+    launched: list[str] = []
+    edited: list[object] = []
+    monkeypatch.setattr(win, "_launch_connection", lambda c: launched.append(c.id))
+    monkeypatch.setattr(win, "_open_connection_editor", edited.append)
+    item = _find_sidebar_item(win, "category_cat_connections", "conn-sb")
+    assert item is not None, "Connection sidebar item not found"
+    win._on_sidebar_double_clicked(item, 0)
+    assert launched == ["conn-sb"]
+    assert edited == []
 
 
 # ---------------------------------------------------------------------------

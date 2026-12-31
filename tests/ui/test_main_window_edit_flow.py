@@ -3,7 +3,7 @@
 Tests for Bug 2: wiring ConnectionEditorDialog to the connections tree.
 
 Covers:
-- Double-click in connections tree → ConnectionEditorDialog opens.
+- Edit of a connections-tree row → ConnectionEditorDialog opens.
 - On dialog accept, the connection in self._document is updated.
 - New Connection action opens the dialog with empty data.
 """
@@ -74,8 +74,8 @@ def win(qtbot, doc):
 # ---------------------------------------------------------------------------
 
 
-def test_double_click_connections_tree_opens_editor(qtbot, win: MainWindow) -> None:
-    """Double-clicking a row in the connections tree opens ConnectionEditorDialog."""
+def test_edit_connection_opens_editor(qtbot, win: MainWindow) -> None:
+    """Editing a connection opens ConnectionEditorDialog."""
     opened: list[object] = []
 
     from cpsm.ui.dialogs.connection_editor import ConnectionEditorDialog
@@ -88,8 +88,7 @@ def test_double_click_connections_tree_opens_editor(qtbot, win: MainWindow) -> N
 
     ConnectionEditorDialog.exec = _fake_exec  # type: ignore[method-assign]
     try:
-        index = win._connections_model.index(0, 0)
-        win._on_connection_double_clicked(index)
+        win._open_connection_editor(win._document.connections[0])
 
         assert len(opened) == 1, "Dialog should have been opened once"
     finally:
@@ -127,8 +126,7 @@ def test_on_dialog_accept_updates_connection(qtbot, win: MainWindow, remote_conn
     ConnectionEditorDialog.exec = _fake_exec  # type: ignore[method-assign]
     ConnectionEditorDialog.get_connection_data = _fake_get_data  # type: ignore[method-assign]
     try:
-        index = win._connections_model.index(0, 0)
-        win._on_connection_double_clicked(index)
+        win._open_connection_editor(win._document.connections[0])
 
         assert win._document.connections[0].name == "Updated Name"
     finally:

@@ -609,7 +609,8 @@ screen map.
 
 - **Sidebar** (dock, left) — Connections, Groups, and Discovered. Each
   Connection nests under its Group, and matched discovered sessions nest
-  under their owning Connection.
+  under their owning Connection. Double-clicking a connection opens it (the
+  same as Launch); right-click → **Edit…** edits it.
 - **Screens canvas** (centre) — live render of your physical monitors with
   the active group's layout overlaid. Drag/drop, splits, status colors, etc.
 - **Inspector** (dock, right) — properties of the currently-selected
@@ -635,6 +636,9 @@ Validate command.
 
 Profile-aware form: fields appear/disappear as you switch `launch_profile`.
 Validates as you type; saves are gated on a clean validation pass.
+
+To edit a connection, right-click it → **Edit…**. Double-clicking it does not
+edit: it opens the connection, the same as Launch.
 
 Covered:
 - identity (id, name, profile)

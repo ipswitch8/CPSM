@@ -89,6 +89,7 @@ from cpsm.data.schema import (
     SshShellConnection,
 )
 from cpsm.services.session_health import CHARGED_NOTE, PRE_UPGRADE_NOTE, OomCause
+from cpsm.ui.widgets.double_click import DoubleClickGesture
 
 # ---------------------------------------------------------------------------
 # Drag-drop diagnostic logger (cpsm.ui.dragdrop)
@@ -980,12 +981,13 @@ class MainWindow(QMainWindow):
         self._session_list.folder_move_requested.connect(self._on_sidebar_folder_dropped)
 
         # Wire sidebar double-click
+        self._sidebar_gesture = DoubleClickGesture(self._session_list.tree)
         self._session_list.tree.itemDoubleClicked.connect(self._on_sidebar_double_clicked)
         # Wire sidebar single-click selection to populate the Inspector dock
         # when a Connection is selected (Round B: Connections tab is gone).
         self._session_list.tree.currentItemChanged.connect(self._on_sidebar_item_selected)
-        # Round C: Ctrl-click a Connection while a Group is active to toggle
-        # the connection's membership in that group.
+        # Item clicks: the slot currently does nothing. Ctrl-click only changes
+        # the multi-selection; group membership is on the right-click menu.
         self._session_list.tree.itemClicked.connect(self._on_sidebar_item_clicked)
 
         # Wire sidebar right-click context menu
@@ -1480,6 +1482,7 @@ class MainWindow(QMainWindow):
         model.setHorizontalHeaderLabels(["Connection", "Profile", "Host / Folder"])
         tree.setModel(model)
         tree.selectionModel().selectionChanged.connect(self._on_connection_selected)
+        self._connections_gesture = DoubleClickGesture(tree)
         tree.doubleClicked.connect(self._on_connection_double_clicked)
         tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         tree.customContextMenuRequested.connect(self._on_connections_tab_context_menu)
@@ -2830,12 +2833,21 @@ class MainWindow(QMainWindow):
             self._dock_inspector.resize(target_w, self._dock_inspector.height())
 
     def _on_connection_double_clicked(self, index: Any) -> None:
-        """Open ConnectionEditorDialog for the double-clicked connection."""
+        """Open (launch) the connection on a plain left double-click."""
+        if not self._connections_gesture.plain:
+            return
         row = index.row()
         if row < 0 or row >= len(self._document.connections):
             return
         conn = self._document.connections[row]
-        self._open_connection_editor(conn)
+        self._open_connection(conn)
+
+    def _open_connection(self, conn: Any) -> None:
+        """Double-click action for a connection: the same path as Launch."""
+        try:
+            self._launch_connection(conn)
+        except Exception as exc:
+            QMessageBox.warning(self, "Launch failed", _literal(str(exc)))
 
     def _on_group_double_clicked(self, index: Any) -> None:
         """Open GroupEditorDialog for the double-clicked group."""
@@ -3308,7 +3320,10 @@ class MainWindow(QMainWindow):
         """
 
     def _on_sidebar_double_clicked(self, item: Any, _column: int) -> None:
-        """Dispatch double-click on sidebar tree items to the appropriate editor."""
+        """Double-click on a sidebar row: open a connection, edit a group or layout.
+
+        A connection opens on a plain left double-click only.
+        """
         from PySide6.QtWidgets import QTreeWidgetItem
 
         if not isinstance(item, QTreeWidgetItem):
@@ -3341,8 +3356,8 @@ class MainWindow(QMainWindow):
 
         if category_id == "category_cat_connections":
             conn = self._find_connection_by_id(item_id)
-            if conn is not None:
-                self._open_connection_editor(conn)
+            if conn is not None and self._sidebar_gesture.plain:
+                self._open_connection(conn)
         elif category_id == "category_cat_groups":
             grp = self._find_group_by_id(item_id)
             if grp is not None:

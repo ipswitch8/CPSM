@@ -694,11 +694,11 @@ class TestMainWindowConsumers:
         win._on_sidebar_item_selected(_find(win._session_list, "discovered:21"), None)
         assert seen == ["edge-1"]
 
-    def test_double_click_opens_right_editor_from_folder(
+    def test_double_click_runs_right_action_from_folder(
         self, win: MainWindow, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         opened: list[str] = []
-        monkeypatch.setattr(win, "_open_connection_editor", lambda c: opened.append(f"c:{c.id}"))
+        monkeypatch.setattr(win, "_launch_connection", lambda c: opened.append(f"c:{c.id}"))
         monkeypatch.setattr(win, "_open_group_editor", lambda g: opened.append(f"g:{g.id}"))
         sl = win._session_list
         win._on_sidebar_double_clicked(_find(sl, "edge-1"), 0)

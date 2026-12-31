@@ -10,9 +10,9 @@ Renders a QTreeWidget with four top-level categories:
   ▼ Layouts      — one child per screen_layout
   ▼ Scenes       — one child per scene
 
-Real interactive wiring (double-click → open editor, drag-and-drop, context
-menus) is deferred to later phases.  This phase establishes the stable
-objectNames and the tree structure.
+This module owns the tree, its stable objectNames, and drag-and-drop.  The
+double-click actions (a connection opens, a group or layout opens its editor)
+and the context menus are wired by MainWindow.
 """
 
 from __future__ import annotations
@@ -144,6 +144,26 @@ class _SidebarTreeWidget(QTreeWidget):
         super().__init__(parent)
         self._press_item: QTreeWidgetItem | None = None
         self._press_pos = QPoint()
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        item = self.itemAt(event.position().toPoint())
+        # A connection with discovered sub-rows: double-click opens it, and
+        # must not fold the sub-rows away as well (the arrow still does).
+        keep_expansion = (
+            item is not None
+            and item.childCount() > 0
+            and item.parent() is not None
+            and not is_folder_item(item)
+            and category_id_of_item(item) == _CAT_CONNECTIONS_ID
+        )
+        if not keep_expansion:
+            super().mouseDoubleClickEvent(event)
+            return
+        self.setExpandsOnDoubleClick(False)
+        try:
+            super().mouseDoubleClickEvent(event)
+        finally:
+            self.setExpandsOnDoubleClick(True)
 
     # -- drag source ----------------------------------------------------
 
