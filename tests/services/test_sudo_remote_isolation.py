@@ -715,14 +715,24 @@ def test_the_vendored_release_template_is_the_released_one() -> None:
     assert hashlib.sha256(data).hexdigest() == _V030_SHA256
 
 
+# What "cd ''" does depends on the bash the target runs: up to 5.2 it succeeds
+# without moving, from 5.3 it is an error.  The fake target's ~/.bashrc fixes
+# which, so that both are seen whatever bash runs the tests.
+_EMPTY_CD = 'cd() { [ "$#" = 1 ] && [ -z "$1" ] && %s; builtin cd "$@"; }\n'
+_TARGET_BASH_5_2 = _EMPTY_CD % "return 0"
+_TARGET_BASH_5_3 = _EMPTY_CD % '{ echo "cd: null directory" >&2; return 1; }'
+
+
 @pytest.mark.parametrize("slash", ["", "/"], ids=["no-slash", "trailing-slash"])
 def test_the_0_3_0_launcher_starts_in_the_targets_home_without_options(
     host: _Host, slash: str
 ) -> None:
     """ "sudo -i" leaves "$" alone, so the login shell expands "$1" and "$2" to
-    nothing: 'cd ""' stays in the home, and claude gets no options."""
+    nothing: 'cd ""' stays in the home, and claude gets no options.  This is the
+    reported bug, on a target whose bash is 5.2 or older."""
     theirs = _target_home(host) / "Project"
     theirs.mkdir()
+    (host.target_home / ".bashrc").write_text(_TARGET_BASH_5_2)
     # The released launcher also changes into the folder as the launching user,
     # so this has to be one that both sides can enter.
     result = host.run(
@@ -734,6 +744,20 @@ def test_the_0_3_0_launcher_starts_in_the_targets_home_without_options(
     assert host.log("claude.args") == [""]  # No arguments at all.
     argv = (host.tmp / "sudo.argv").read_text().split("\0")
     assert f"{theirs}{slash}" in argv and _OPTIONS in argv  # sudo was given both.
+
+
+def test_the_0_3_0_launcher_starts_nothing_on_a_target_with_bash_5_3(host: _Host) -> None:
+    """The same lost arguments: there 'cd ""' fails, so claude is never started."""
+    theirs = _target_home(host) / "Project"
+    theirs.mkdir()
+    (host.target_home / ".bashrc").write_text(_TARGET_BASH_5_3)
+
+    result = host.run(host.connection(folder=str(theirs)), isolated=False, template_dir=_V030_DIR)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "cd: null directory" in result.stderr
+    assert "Connection failed (exit: 1)" in result.stdout
+    assert host.log("claude.runs") == []
 
 
 def test_the_fake_sudo_lets_the_login_shell_expand_only_unbraced_parameters(

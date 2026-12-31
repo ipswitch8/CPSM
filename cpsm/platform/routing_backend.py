@@ -298,9 +298,11 @@ class RoutingTmuxBackend(MultiplexerBackend):
         backend = self._owner(session)
         return [self._tag_window(backend, w) for w in backend.list_windows(session)]
 
-    def new_window(self, session: str, name: str | None = None) -> Window:
+    def new_window(
+        self, session: str, name: str | None = None, *, index: int | None = None
+    ) -> Window:
         backend = self._owner(session)
-        return self._tag_window(backend, backend.new_window(session, name=name))
+        return self._tag_window(backend, backend.new_window(session, name=name, index=index))
 
     def kill_window(self, target: str) -> None:
         backend, local = self._route(target)

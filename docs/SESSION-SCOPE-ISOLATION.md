@@ -192,9 +192,72 @@ command, it should wrap `claude $2` in `systemd-run --user --scope` there as wel
 ### R7. Leave no stale scopes
 
 Use `--collect` on every transient unit, so units that ended in failure or OOM are garbage
-collected instead of piling up. Empty `tmux-spawn-*` scopes that still show "active" are a
-sign of inotify exhaustion (see the table above). CPSM's diagnostics view can report
-`fs.inotify.max_user_watches` against current usage.
+collected instead of piling up. `--collect` does not help with an empty scope that still
+shows "active": systemd does not think it has ended. There are two known ways to get one.
+
+1. **inotify exhaustion** (see the table above). At GUI startup, when session isolation is
+   available, CPSM logs `fs.inotify.max_user_watches` against current usage
+   (`_report_inotify_in_background` in `cpsm/app.py`). It is a log line only; no window
+   shows it.
+2. **`respawn-pane -k` on a pane that has only just been created.** Every CPSM launch does
+   this: `new-session` or `split-window`, then respawn at once. The `tmux-spawn-*` scope of
+   the replaced placeholder process stays "active running" with `TasksCurrent=0` for good.
+   How young is young depends on how busy the user manager is. Measured 2026-12-31 (tmux 3.4,
+   systemd 256), empty scopes left by `respawn-pane -k` out of 20:
+
+   | Delay from creating the pane to `respawn-pane -k` | Manager holding about 40,000 units | Quiet manager, plain server | Quiet manager, CPSM's service |
+   |---|---|---|---|
+   | none | not measured | 19 | 19 |
+   | 2 ms | 20 | not measured | not measured |
+   | 10 ms | 20 | 20 | 16 |
+   | 50 ms | 20 | 0 | 0 |
+   | 200 ms | 20 | not measured | not measured |
+   | 300 ms | 1 | 0 | 0 |
+   | 500 ms | 0 | not measured | not measured |
+
+   Through CPSM's own calls on the quiet manager (split or new session, then respawn):
+
+   - on a server CPSM does not manage the environment of (the previously used server), 20 of
+     20 splits left a scope;
+   - on CPSM's service, 0 of 20. The environment copy it makes before a respawn delays the
+     respawn past the window there. That is timing, not protection: a busier manager widens
+     the window.
+
+   Other ways the first process of a young pane ends:
+
+   | How it ended | Empty scopes left |
+   |---|---|
+   | `kill-pane`, or the process exiting by itself, the server staying up | 0 |
+   | SIGHUP, wait for the pane to be dead, then `respawn-pane` | 0 |
+   | the only pane exits by itself after 10 ms, so the server exits too | 10 of 10 |
+   | the only pane exits by itself after 300 ms, so the server exits too | 0 of 10 |
+   | `kill-server` right after `new-session` | 10 of 10 |
+   | `kill-server` 100 ms or more after `new-session` | 0 |
+
+   The journal had no inotify errors while this happened, and scopes of panes that lived
+   longer were collected normally. Why systemd misses the event is not established.
+
+   So after a `respawn-pane -k`, the backend looks for the scope tmux made for the replaced
+   process (by the two pids in its description) and stops it if it has no tasks
+   (`cpsm/platform/spawn_scopes.py`). A scope with any task is never stopped. It does not
+   look when the replaced process already ran in its `cpsm-session-*` scope.
+
+   This covers respawns made by CPSM only. A tool that does the same leaves its own behind.
+   CPSM never runs `kill-server`, and it creates each pane with a shell that stays, so the cases
+   in which the server exits matter to the test suite only.
+
+A manager holding tens of thousands of these cannot create new scopes ("No space left on
+device"); by 2026-12-31 about 62,000 had built up over three days of repeated test runs.
+The test suite therefore gives its
+tmux servers a `DBUS_SESSION_BUS_ADDRESS` with nothing behind it, so they create
+no scopes (unsetting it is not enough, sd-bus falls back to `$XDG_RUNTIME_DIR/bus`). The
+systemd integration tests opt back in with the `user_systemd` fixture, which also stops the
+empty `tmux-spawn-*` scopes of exited servers that each of those tests leaves.
+
+On Linux, `tests/scope_leaks.py` fails a run that leaves units behind, and stops them. It
+counts units that appeared during the run: empty `tmux-spawn-*` scopes whose server has
+exited, empty `cpsm-*` scopes, and `cpsm-*` units with names only the tests use.
+`tests/test_scope_leaks.py` checks both against a pretend user manager.
 
 ## Fixed: a `sudo_user` session started in that user's home
 
@@ -210,8 +273,13 @@ sudo -u "$_SUDO_USER" -i bash -ic 'cd "$1" && claude $2' -- "$_PROJECT_FOLDER" "
 `sudo -i` hands the command to the target's login shell as one string, with a backslash
 before every character except letters, digits, `_`, `-` and `$` (sudo(8)). `$1` and `$2`
 were therefore expanded by that login shell, which has no arguments. The inner `bash` ran
-`cd "" && claude`: it stayed in the home directory, and the Claude options (including
-`--remote-control`) were lost. No error was shown.
+`cd "" && claude`. What that does depends on the bash the target runs:
+
+- **bash 5.2 or older:** `cd ""` succeeds without moving, so Claude started in the target's
+  home directory, and the Claude options (including `--remote-control`) were lost. No error
+  was shown.
+- **bash 5.3 or newer:** `cd ""` fails with `cd: null directory`, so Claude did not start at
+  all.
 
 **Affected.** Every build from 0.2.0 up to and including 0.3.0 build `58504f8`, and later
 development builds before commit `4d92293`. The line is in the launcher of the `v0.2.0`,
@@ -224,8 +292,8 @@ the target user, not the launching user, the only one to change into the folder.
 a folder the launching user could not enter failed with `Cannot cd`.
 
 `tests/services/test_sudo_remote_isolation.py` reproduces the bug with the released
-launcher and a fake `sudo` that escapes as sudo(8) describes. It has not been run against
-real `sudo`.
+launcher and a fake `sudo` that escapes as sudo(8) describes, with the fake target set to
+each of the two `cd ""` behaviours. It has not been run against real `sudo`.
 
 ## Verification checklist (manual or automated)
 

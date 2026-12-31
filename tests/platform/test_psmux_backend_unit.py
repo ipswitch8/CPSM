@@ -696,6 +696,14 @@ class TestNewWindow:
         assert "-Name" in cmd
         assert "editor" in cmd
 
+    def test_an_index_is_not_passed_on(self, backend_and_runner: tuple) -> None:
+        backend, runner = backend_and_runner
+        runner.run.return_value = _make_result(_NEW_WINDOW_JSON)
+        backend.new_window("sess", index=7)
+        cmd = _cmd(runner.run.call_args[0][0])
+        assert "-Index" not in cmd
+        assert "7" not in cmd.split("New-PsmuxWindow")[1]
+
     def test_returns_window(self, backend_and_runner: tuple) -> None:
         backend, runner = backend_and_runner
         runner.run.return_value = _make_result(_NEW_WINDOW_JSON)

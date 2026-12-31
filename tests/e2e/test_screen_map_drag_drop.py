@@ -228,7 +228,8 @@ class TestDropRendersPinnedLauncher:
         assert verb == "bash"
         launcher = Path(path).read_text(encoding="utf-8")
         assert "IdentitiesOnly=yes" in launcher, launcher[:400]
-        assert doc.ssh_keys[0].private_path in launcher, launcher[:400]
+        # The renderer writes the path with "/" on every platform.
+        assert Path(doc.ssh_keys[0].private_path).as_posix() in launcher, launcher[:400]
 
 
 # ---------------------------------------------------------------------------

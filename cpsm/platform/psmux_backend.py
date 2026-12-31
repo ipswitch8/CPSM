@@ -536,8 +536,12 @@ class PsmuxBackend(MultiplexerBackend):
             if isinstance(obj, dict)
         ]
 
-    def new_window(self, session: str, name: str | None = None) -> Window:
+    def new_window(
+        self, session: str, name: str | None = None, *, index: int | None = None
+    ) -> Window:
         """Create a new window in *session* and return it.
+
+        *index* is ignored: ``New-PsmuxWindow`` takes the next free one.
 
         Calls ``New-PsmuxWindow -Session <session> [-Name <name>]
         | ConvertTo-Json``.

@@ -138,8 +138,15 @@ class MultiplexerBackend(ABC):
         ...
 
     @abstractmethod
-    def new_window(self, session: str, name: str | None = None) -> Window:
-        """Create a new window in *session* and return it."""
+    def new_window(
+        self, session: str, name: str | None = None, *, index: int | None = None
+    ) -> Window:
+        """Create a new window in *session* and return it.
+
+        *index* asks for that window index, which must be free.  A backend
+        that cannot choose takes the next free one, so read it from the
+        returned window.
+        """
         ...
 
     @abstractmethod

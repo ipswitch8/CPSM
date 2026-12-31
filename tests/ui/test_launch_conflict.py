@@ -271,7 +271,7 @@ class TestLaunchGroupWithConflicts:
         monkeypatch.setattr(
             MainWindow,
             "_adopt_pid_via_dialog",
-            lambda self, session, label: True,
+            lambda self, session, label, **kwargs: True,
         )
 
         grp = doc.groups[0]
@@ -303,7 +303,7 @@ class TestLaunchGroupWithConflicts:
         monkeypatch.setattr(
             MainWindow,
             "_adopt_pid_via_dialog",
-            lambda self, session, label: False,  # user cancelled
+            lambda self, session, label, **kwargs: False,  # user cancelled
         )
 
         grp = doc.groups[0]

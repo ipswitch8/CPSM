@@ -208,6 +208,25 @@ def _group_reconcile(kind: str) -> list[str]:
     return _commands(backend)
 
 
+def _reconnect_in_place(kind: str) -> list[str]:
+    backend = _backend()
+    session = "cpsm-group-grp-mon-0"
+    listed = MagicMock(attached=True)
+    listed.name = session
+    backend.list_sessions.return_value = [listed]
+    backend.list_panes.return_value = [
+        MagicMock(
+            id="%1",
+            session=session,
+            dead=False,
+            start_command="bash launchers/cpsm-launcher-c1-abcdef12.sh",
+        )
+    ]
+    doc = _document(kind)
+    assert _service(doc, backend).reconnect_in_place(doc, "c1").success
+    return _commands(backend)
+
+
 def _drop(kind: str, *, zone: str, empty: bool, choice: str | None = None) -> list[str]:
     backend = _backend()
     ctrl = _controller(
@@ -287,6 +306,7 @@ _PATHS: dict[str, tuple[Callable[[str], list[str]], str]] = {
         "LayoutController._drop_connection",
     ),
     "reconnect": (_reconnect, "ReconnectWorker.run"),
+    "reconnect-in-place": (_reconnect_in_place, "SessionService._restart"),
     _SHELL_PATH: (_drag_across_viewports, "LayoutController.on_drop_pane"),
 }
 
@@ -902,8 +922,10 @@ def _running_backend(*, dead: bool = False, attached: bool = True) -> MagicMock:
     session = MagicMock(attached=attached)
     session.name = "cpsm-c1"
     backend.list_sessions.return_value = [session]
+    backend.list_windows.return_value = [MagicMock(index=0)]
     backend.list_panes.return_value = [
         MagicMock(
+            id="%1",
             session="cpsm-c1",
             dead=dead,
             start_command="bash launchers/cpsm-launcher-c1-abcdef12.sh",
@@ -934,6 +956,7 @@ def test_dead_pane_is_launched_again() -> None:
 
     assert result.success and not result.already_running
     backend.respawn_pane.assert_called_once()
+    assert backend.respawn_pane.call_args.args[0] == "%1"
 
 
 def test_explicit_pane_is_still_respawned() -> None:

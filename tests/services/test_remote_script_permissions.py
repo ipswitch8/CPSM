@@ -333,6 +333,7 @@ class TestFallbackChain:
         )
         assert "r-x" in cmd, "the ACL must grant read+execute only, not write"
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX ACLs and groups")
     @pytest.mark.skipif(
         shutil.which("setfacl") is None or shutil.which("getfacl") is None,
         reason="ACL tools not installed",

@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -35,6 +36,7 @@ from cpsm.platform.scope_isolation import (
     scope_unit_of,
     verify_launch,
 )
+from cpsm.platform.spawn_scopes import stop_if_left_empty
 from cpsm.platform.tmux_server import (
     ENV_NAMES_OPTION,
     PANE_ENV_EXCLUDED_PREFIXES,
@@ -519,13 +521,21 @@ class TmuxBackend(MultiplexerBackend):
         )
 
     def _probe_capabilities(self) -> BackendCapabilities:
-        """Probe tmux version and populate :class:`BackendCapabilities`."""
-        result = self._runner.run(
-            [*self._socket_argv(), "-V"],
-            timeout=5.0,
-            check=False,
-        )
-        version = result.stdout.strip()  # e.g. "tmux 3.4"
+        """Probe tmux version and populate :class:`BackendCapabilities`.
+
+        Without a tmux to run, every feature reads as unsupported: commands that
+        never touch a session (``validate``, ``import``) must still work.
+        """
+        try:
+            result = self._runner.run(
+                [*self._socket_argv(), "-V"],
+                timeout=5.0,
+                check=False,
+            )
+            version = result.stdout.strip()  # e.g. "tmux 3.4"
+        except OSError as exc:
+            logger.warning("cannot run %s: %s", self._tmux, exc)
+            version = ""
 
         return BackendCapabilities(
             name="tmux",
@@ -694,10 +704,13 @@ class TmuxBackend(MultiplexerBackend):
         )
         return self._parse_windows(session, result.stdout)
 
-    def new_window(self, session: str, name: str | None = None) -> Window:
-        """Create a new window in *session* and return it."""
+    def new_window(
+        self, session: str, name: str | None = None, *, index: int | None = None
+    ) -> Window:
+        """Create a new window in *session*, at *index* if given, and return it."""
         self._sync_environment(session_target(session))
-        args = ["new-window", "-t", session_target(session), "-P", "-F", self._WINDOW_FMT]
+        target = session_target(session, "" if index is None else str(index))
+        args = ["new-window", "-t", target, "-P", "-F", self._WINDOW_FMT]
         if name is not None:
             args += ["-n", name]
         result = self._run(args)
@@ -936,9 +949,11 @@ class TmuxBackend(MultiplexerBackend):
         args = ["respawn-pane"]
         if kill_existing:
             args.append("-k")
+        replaced = self._replaced_process(target) if kill_existing else None
         unit = scope_unit_of(command)
         if unit is None:
             self._run([*args, "-t", target, command])
+            self._stop_empty_spawn_scope(replaced)
             return
 
         # display-message falls back to the active pane when the window or pane
@@ -969,10 +984,35 @@ class TmuxBackend(MultiplexerBackend):
             )
         finally:
             self._restore_remain_on_exit(pane_id, previous, respawned)
+            if respawned:
+                self._stop_empty_spawn_scope(replaced)
         if pid is not None:
             with self._placements_lock:
                 due = self._clock() + PLACEMENT_RECHECK_S
                 self._placements.append((due, pane_id, unit, pid))
+
+    def _replaced_process(self, target: str) -> tuple[int, int] | None:
+        """Return ``(pane pid, server pid)`` of the process a respawn will end.
+
+        None when there is none, or when it cannot be holding a ``tmux-spawn``
+        scope open: no cgroups here, or it already runs in its session scope.
+        """
+        if not sys.platform.startswith("linux"):
+            return None
+        parts = self._display(target, "#{pane_pid}|#{pane_dead}|#{pid}").split("|")
+        if len(parts) != 3 or _parse_bool(parts[1]):
+            return None
+        pane_pid, server_pid = _parse_int(parts[0]), _parse_int(parts[2])
+        if pane_pid is None or server_pid is None:
+            return None
+        cgroup = self._read_cgroup(pane_pid)
+        if not cgroup or "/cpsm-session-" in cgroup:
+            return None
+        return pane_pid, server_pid
+
+    def _stop_empty_spawn_scope(self, replaced: tuple[int, int] | None) -> None:
+        if replaced is not None:
+            stop_if_left_empty(*replaced, runner=self._runner, sleep=self._sleep)
 
     def _restore_remain_on_exit(self, pane_id: str, previous: str, respawned: bool) -> None:
         """Put the pane option back, and drop a pane only it was keeping."""

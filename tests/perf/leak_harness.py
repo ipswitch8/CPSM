@@ -153,9 +153,15 @@ class LeakReport:
 # RSS ~0 -- the signature of glibc malloc arenas, not Python objects.  Neither
 # tracemalloc nor shiboken can see that memory, so measure it directly.
 #
-# mallinfo2() only describes the MAIN arena.  A threaded process spreads
-# allocations across per-thread arenas, which is exactly the case here, so use
-# malloc_info() instead: it emits XML covering every arena.
+# Two different quantities, both summed over every arena:
+#
+# native_heap_bytes()    what glibc holds from the OS (malloc_info XML).  The
+#                        footprint, but it only moves when the free space
+#                        already in the arenas runs out, so it depends on what
+#                        the process allocated and freed earlier.
+# native_in_use_bytes()  what is currently allocated (mallinfo2).  Moves with
+#                        every allocation, whether it is served from a free
+#                        hole or from new arena space.  Assert on this one.
 # ---------------------------------------------------------------------------
 
 _libc = ctypes.CDLL("libc.so.6")
@@ -200,12 +206,35 @@ def native_heap_bytes() -> int:
     return max(vals) if vals else 0
 
 
-def malloc_trim() -> None:
-    """Ask glibc to return free arena memory to the OS."""
-    try:
-        _libc.malloc_trim(0)
-    except Exception:
-        pass
+class _Mallinfo2(ctypes.Structure):
+    _fields_ = [
+        (name, ctypes.c_size_t)
+        for name in (
+            "arena",
+            "ordblks",
+            "smblks",
+            "hblks",
+            "hblkhd",
+            "usmblks",
+            "fsmblks",
+            "uordblks",
+            "fordblks",
+            "keepcost",
+        )
+    ]
+
+
+def native_in_use_bytes() -> int:
+    """Bytes currently allocated through glibc malloc, all arenas.
+
+    ``uordblks`` is the in-use arena chunks, ``hblkhd`` the mmapped ones.
+    Needs glibc 2.33 or newer, and raises ``AttributeError`` without it rather
+    than report a zero that would read as "clean".
+    """
+    mallinfo2 = _libc.mallinfo2
+    mallinfo2.restype = _Mallinfo2
+    info = mallinfo2()
+    return int(info.uordblks + info.hblkhd)
 
 
 def _qt_wrapper_census() -> Counter[str]:

@@ -402,9 +402,12 @@ class ItmuxBackend(MultiplexerBackend):
         )
         return self._parse_windows(session, result.stdout)
 
-    def new_window(self, session: str, name: str | None = None) -> Window:
+    def new_window(
+        self, session: str, name: str | None = None, *, index: int | None = None
+    ) -> Window:
         """Create a new window in *session* and return it.  Identical to tmux."""
-        args = ["new-window", "-t", session_target(session), "-P", "-F", self._WINDOW_FMT]
+        target = session_target(session, "" if index is None else str(index))
+        args = ["new-window", "-t", target, "-P", "-F", self._WINDOW_FMT]
         if name is not None:
             args += ["-n", name]
         result = self._run(args)

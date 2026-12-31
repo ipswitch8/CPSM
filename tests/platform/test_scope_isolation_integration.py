@@ -33,6 +33,7 @@ from cpsm.services.session_service import SessionService, _extract_cpsm_conn_id
 
 pytestmark = [
     pytest.mark.integration,
+    pytest.mark.usefixtures("user_systemd"),
     pytest.mark.skipif(not sys.platform.startswith("linux"), reason="systemd user scopes"),
 ]
 

@@ -864,6 +864,19 @@ class MainWindow(QMainWindow):
         self._show_launch_failure("\n".join(errors))
         return False
 
+    def _report_stopped_copies(self, result: Any) -> None:
+        """Say what a reconnect or resume of one connection did to its other
+        copies: which were stopped, or could not be.
+        """
+        from cpsm.services.session_service import UNANSWERED_SERVER
+
+        warnings = getattr(result, "warnings", None)
+        if not isinstance(warnings, list):
+            return
+        notes = [str(w) for w in warnings if not str(w).startswith(UNANSWERED_SERVER)]
+        if notes:
+            QMessageBox.warning(self, "Other copies", _literal("\n".join(notes)))
+
     def _report_unanswering_server(self, results: list[Any]) -> None:
         """Show the warnings saying a launch may have duplicated a session."""
         from cpsm.services.session_service import UNANSWERED_SERVER
@@ -1190,6 +1203,7 @@ class MainWindow(QMainWindow):
         )
         widget.drop_pane_on_viewport_requested.connect(self._on_screen_map_drop_pane_on_viewport)
         widget.pane_clicked.connect(self._on_screen_map_pane_clicked)
+        widget.reconnect_requested.connect(self._on_screen_map_reconnect)
         widget.remove_disconnected_monitor_requested.connect(
             self._on_screen_map_remove_disconnected_monitor
         )
@@ -1227,6 +1241,7 @@ class MainWindow(QMainWindow):
 
         widget = ActiveSessionsWidget(poller=poller)
         widget.setObjectName("widget_active_sessions")
+        widget.reconnect_requested.connect(self._on_active_session_reconnect)
         self._active_sessions_widget = widget
         return widget
 
@@ -3472,8 +3487,16 @@ class MainWindow(QMainWindow):
 
         from cpsm.ui.dialogs.adopt_session import AdoptSessionDialog
 
+        # Ask before the outside process is closed: it may be all that runs.
+        restarts = False
+        if self._services is not None:
+            try:
+                restarts = self._services.session.is_running(self._document, conn.id) is True
+            except Exception as exc:
+                QMessageBox.warning(self, "Adopt failed", _literal(str(exc)))
+                return
         target_label = (conn.name or conn.id) if conn is not None else target_connection_id
-        dlg = AdoptSessionDialog(session, target_label, parent=self)
+        dlg = AdoptSessionDialog(session, target_label, parent=self, restarts_pane=restarts)
         dlg.exec()
         if not dlg.adopted:
             return
@@ -3506,10 +3529,19 @@ class MainWindow(QMainWindow):
             )
         else:
             launch_doc = self._document
+        session = self._services.session
         try:
-            self._report_launch_errors(self._services.session.launch(launch_doc, conn.id))
-        except Exception:
+            # launch() would leave a running instance alone, without --continue.
+            if session.is_running(launch_doc, conn.id) is True:
+                result = session.resume(launch_doc, conn.id)
+                if self._report_launch_errors(result):
+                    self._report_stopped_copies(result)
+                    self.statusBar().showMessage(f"Resumed {conn.name or conn.id}", 3000)
+            else:
+                self._report_launch_errors(session.launch(launch_doc, conn.id))
+        except Exception as exc:
             logging.getLogger(__name__).exception("Adoption launch failed for %s", conn.id)
+            QMessageBox.warning(self, "Adopt failed", _literal(str(exc)))
 
     def _ignore_discovered_pid(self, pid: int) -> None:
         """User chose 'Ignore' on a Discovered row; hide it for the rest of
@@ -4679,8 +4711,14 @@ class MainWindow(QMainWindow):
     # Launch helpers
     # ------------------------------------------------------------------
 
-    def _launch_connection(self, conn: Any) -> bool | None:
-        """Launch *conn* via SessionService if available; surface errors in status bar."""
+    def _launch_connection(
+        self, conn: Any, confirmed: tuple[Any, bool] | None = None
+    ) -> bool | None:
+        """Launch *conn* via SessionService if available; surface errors in status bar.
+
+        *confirmed* holds the document to launch when the auth and
+        outside-session questions have already been asked.
+        """
         if self._services is None:
             self.statusBar().showMessage(
                 f"No services — cannot launch {conn.name or conn.id}", 3000
@@ -4690,25 +4728,27 @@ class MainWindow(QMainWindow):
         if session_svc is None:
             self.statusBar().showMessage("Session service unavailable", 3000)
             return None
-        if not self._ensure_auth_for_connection(conn):
-            return None
-        # Conflict check: is there an outside-CPSM session for this conn?
-        resolution = self._resolve_launch_conflicts([conn.id])
-        if resolution is None:
-            return None  # user cancelled
-        action = resolution.get(conn.id, "duplicate")
-        if action == "skip":
-            self.statusBar().showMessage(f"Skipped {conn.name or conn.id}", 3000)
-            return None
-        if action == "adopt":
-            self._adopt_discovered_session(
-                self._services.discovery.find_for_connection(self._document, conn.id),
-                conn.id,
-            )
-            return None
+        if confirmed is None:
+            if not self._ensure_auth_for_connection(conn):
+                return None
+            # Conflict check: is there an outside-CPSM session for this conn?
+            resolution = self._resolve_launch_conflicts([conn.id])
+            if resolution is None:
+                return None  # user cancelled
+            action = resolution.get(conn.id, "duplicate")
+            if action == "skip":
+                self.statusBar().showMessage(f"Skipped {conn.name or conn.id}", 3000)
+                return None
+            if action == "adopt":
+                self._adopt_discovered_session(
+                    self._services.discovery.find_for_connection(self._document, conn.id),
+                    conn.id,
+                )
+                return None
         # action == "duplicate"
+        document = self._document if confirmed is None else confirmed[0]
         try:
-            result = session_svc.launch(self._document, conn.id)
+            result = session_svc.launch(document, conn.id)
             if not self._report_launch_errors(result):
                 return False
             if getattr(result, "already_running", False) is True:
@@ -5350,23 +5390,43 @@ class MainWindow(QMainWindow):
         # --continue). Skip handling: model_copy the group with the
         # skipped members removed before calling launch_group.
         launch_doc = self._document
+        adopted: list[str] = []
+        # A layout may list a connection twice; only one copy resumes.
+        unresumed: dict[str, Any] = {}
+        resumed: set[str] = set()
         for cid, action in resolution.items():
             if action == "adopt":
                 conn = self._find_connection_by_id(cid)
                 if conn is None:
                     continue
                 disc = self._services.discovery.find_for_connection(launch_doc, cid)
+                try:
+                    # Before anything is closed: a server must be able to answer.
+                    resume_here = session_svc.is_running(launch_doc, cid, group_id=grp.id) is True
+                except Exception as exc:
+                    QMessageBox.warning(self, "Launch Failed", _literal(str(exc)))
+                    return
                 # Race: outside pid may have exited between conflict
                 # resolution and now. If so, skip the close-the-pid dialog
                 # and still mutate the doc with --continue so Claude
                 # resumes the saved conversation.
-                if disc is not None and not self._adopt_pid_via_dialog(disc, conn.name or conn.id):
+                if disc is not None and not self._adopt_pid_via_dialog(
+                    disc, conn.name or conn.id, restarts_pane=resume_here
+                ):
                     self.statusBar().showMessage(
                         f"Group launch cancelled at {conn.name or conn.id}", 3000
                     )
                     return
                 # Mutate the doc to append --continue for Claude profiles.
                 launch_doc = self._mutate_doc_with_continue(launch_doc, cid)
+                adopted.append(cid)
+                unresumed[cid] = conn
+                # launch_group leaves a running member alone, so resume it here.
+                if resume_here:
+                    result = session_svc.resume(launch_doc, cid, group_id=grp.id)
+                    if self._report_launch_errors(result):
+                        resumed.add(cid)
+                        self._report_stopped_copies(result)
         skipped = {cid for cid, a in resolution.items() if a == "skip"}
         if skipped:
             new_members = [m for m in grp.members if m not in skipped]
@@ -5380,9 +5440,14 @@ class MainWindow(QMainWindow):
                 launch_doc,
                 grp.id,
                 monitors=self._query_live_monitors(),
+                **({"start_once": unresumed, "resumed": resumed} if unresumed else {}),
             )
             if not self._report_launch_errors(result):
                 return
+            # A layout need not hold every member; one adopted still has to run.
+            for cid in adopted:
+                if session_svc.is_running(launch_doc, cid, group_id=grp.id) is False:
+                    self._report_launch_errors(session_svc.resume(launch_doc, cid, group_id=grp.id))
             msg = f"Launched group {grp.name}"
             if skipped:
                 msg += f" (skipped {len(skipped)})"
@@ -5428,11 +5493,13 @@ class MainWindow(QMainWindow):
             return None
         return dict(dlg.chosen_actions)
 
-    def _adopt_pid_via_dialog(self, session: Any, target_label: str) -> bool:
+    def _adopt_pid_via_dialog(
+        self, session: Any, target_label: str, *, restarts_pane: bool = False
+    ) -> bool:
         """Run the AdoptSessionDialog for *session*. Returns True on success."""
         from cpsm.ui.dialogs.adopt_session import AdoptSessionDialog
 
-        dlg = AdoptSessionDialog(session, target_label, parent=self)
+        dlg = AdoptSessionDialog(session, target_label, parent=self, restarts_pane=restarts_pane)
         dlg.exec()
         return bool(dlg.adopted)
 
@@ -5838,14 +5905,39 @@ class MainWindow(QMainWindow):
     # Fix #9 — Reconnect method
     # ------------------------------------------------------------------
 
-    def _reconnect_connection(self, conn: Any) -> None:
-        """Kill then relaunch *conn*."""
+    def _reconnect_connection(self, conn: Any, pane_id: str | None = None) -> None:
+        """Restart *conn* without ending other connections' panes.
+
+        Its other running copies are stopped, and the user is told.  *pane_id*
+        is the pane the reconnect was asked from, when it was a pane.
+        """
         killed = False
+        confirmed: tuple[Any, bool] | None = None
         try:
             # The relaunch would be refused: do not kill anything first.
             if self._own_server_refuses("Reconnect failed"):
                 return
             if self._services is not None:
+                # Only this connection's pane is replaced while anything runs
+                # beside it; a session with nothing running is stopped below.
+                # Raises, with nothing stopped, when a server cannot be asked.
+                session = self._services.session
+                session.reconnects_in_place(self._document, conn.id)
+                # Asked before anything is stopped or replaced.
+                confirmed = self._confirm_reconnect(conn)
+                if confirmed is None:
+                    return
+                # The dialogs take time; a split made meanwhile must survive.
+                in_place = session.reconnects_in_place(self._document, conn.id) is True
+                if in_place:
+                    document, adopted = confirmed
+                    result = session.reconnect_in_place(
+                        document, conn.id, only_one=adopted, pane_id=pane_id
+                    )
+                    if self._report_launch_errors(result):
+                        self.statusBar().showMessage(f"Reconnected {conn.id}", 3000)
+                        self._report_stopped_copies(result)
+                    return
                 try:
                     sess_name = self._services.session.session_name(conn.id)
                     # kill_session logs and returns False on failure.
@@ -5854,10 +5946,75 @@ class MainWindow(QMainWindow):
                     pass
             # If the kill failed, the launch reports what actually happened
             # (for example "already running"); don't overwrite that.
-            if self._launch_connection(conn) is True and killed:
+            if self._launch_connection(conn, confirmed) is True and killed:
                 self.statusBar().showMessage(f"Reconnected {conn.id}", 3000)
         except Exception as exc:
             QMessageBox.warning(self, "Reconnect failed", _literal(str(exc)))
+
+    def _confirm_reconnect(self, conn: Any) -> tuple[Any, bool] | None:
+        """Ask what a reconnect of *conn* needs to know first.
+
+        Returns None to leave everything as it is, else the document to
+        launch and whether an outside session was adopted, in which case the
+        document adds ``--continue``.
+        """
+        if not self._ensure_auth_for_connection(conn):
+            return None
+        resolution = self._resolve_launch_conflicts([conn.id])
+        if resolution is None:
+            return None  # user cancelled
+        action = resolution.get(conn.id, "duplicate")
+        if action == "skip":
+            self.statusBar().showMessage(f"Skipped {conn.name or conn.id}", 3000)
+            return None
+        if action != "adopt":
+            return (self._document, False)
+        assert self._services is not None  # only discovery answers "adopt"
+        outside = self._services.discovery.find_for_connection(self._document, conn.id)
+        # It may have exited since; its conversation is still on disk.
+        if outside is not None:
+            restarts = self._services.session.is_running(self._document, conn.id) is True
+            if not self._adopt_pid_via_dialog(
+                outside, conn.name or conn.id, restarts_pane=restarts
+            ):
+                return None
+        self._refresh_discovered_sessions()
+        return (self._mutate_doc_with_continue(self._document, conn.id), True)
+
+    def _reconnect_by_id(self, connection_id: str | None, pane_id: str | None = None) -> None:
+        """Reconnect the connection a pane's Reconnect action is about."""
+        conn = self._find_connection_by_id(connection_id) if connection_id else None
+        if conn is None:
+            self.statusBar().showMessage("No connection to reconnect in that pane", 3000)
+            return
+        if pane_id is None:
+            self._reconnect_connection(conn)
+        else:
+            self._reconnect_connection(conn, pane_id=pane_id)
+
+    def _on_screen_map_reconnect(self, pane_id: str) -> None:
+        """Slot: "Reconnect" on a pane of the screen map (a layout pane id)."""
+        records = self._screen_map_widget.pane_registry
+        self._reconnect_by_id(
+            next((r.connection_id for r in records if r.pane_id == pane_id), None)
+        )
+
+    def _on_active_session_reconnect(self, pane_id: str) -> None:
+        """Slot: "Reconnect" on a row of Active Sessions (a tmux pane id)."""
+        from cpsm.services.session_service import _extract_cpsm_conn_id
+
+        poller = getattr(self._services, "status_poller", None)
+        self._reconnect_by_id(
+            next(
+                (
+                    _extract_cpsm_conn_id(getattr(st, "start_command", "") or "")
+                    for st in getattr(poller, "last_snapshot", None) or []
+                    if st.pane_id == pane_id
+                ),
+                None,
+            ),
+            pane_id,
+        )
 
     # ------------------------------------------------------------------
     # Fix #4 — ScreenMapWidget drop handlers
@@ -5889,11 +6046,16 @@ class MainWindow(QMainWindow):
         (defaults to the active group).
 
         Only does anything if the group already has at least one running
-        tmux session named ``cpsm-group-{group_id}-mon-*``. The re-launch
-        path is in-place: alive panes stay, dead panes get respawned,
-        excess panes are killed, missing panes are split-pane'd in,
-        select-layout is reapplied. Terminals are spawned only for
-        sessions with no attached client (i.e. fresh ones).
+        tmux session named ``cpsm-group-{group_id}-mon-*``.  The re-launch
+        is in place (``SessionService.launch_group``): each slot of the layout
+        has its own copy of its connection, live copies already in place
+        stay, surplus ones move to slots without one, a dead pane is
+        respawned, missing panes are split in, CPSM's panes that
+        the layout no longer holds are killed (not on a legacy server), a
+        pane CPSM did not start is never killed, and the layout is reapplied.
+        An existing session gets a terminal only when it has no attached
+        client.  A layout with no pane left at all is not reconciled: the
+        running sessions are left as they are.
         """
         if self._services is None or self._document is None:
             return

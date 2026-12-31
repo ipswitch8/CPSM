@@ -413,11 +413,11 @@ class ActiveSessionsWidget(QWidget):
 
     Signals
     -------
-    attach_requested(connection_id: str)
+    attach_requested(pane_id: str)
         Emitted when the user clicks "Attach" on a row.
-    reconnect_requested(connection_id: str)
+    reconnect_requested(pane_id: str)
         Emitted when the user clicks "Reconnect" on a row.
-    kill_requested(connection_id: str)
+    kill_requested(pane_id: str)
         Emitted when the user clicks "Kill" on a row.
     """
 

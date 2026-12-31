@@ -56,6 +56,7 @@ from cpsm.workers.status_poller import PaneState, StatusPoller
 
 pytestmark = [
     pytest.mark.integration,
+    pytest.mark.usefixtures("user_systemd"),
     pytest.mark.skipif(not sys.platform.startswith("linux"), reason="systemd user scopes"),
 ]
 
@@ -698,6 +699,11 @@ def test_legacy_sessions_are_managed_in_place(servers: Servers) -> None:
     sent = [call[3:] for call in servers.legacy_runner.calls if call[1] == "-S"]
     assert sent
     for call in servers.legacy_runner.calls:
+        if call[0] == "systemctl":
+            # Looking for, and stopping, the empty scope a respawn leaves (R7).
+            assert call[2] in ("list-units", "show", "stop"), call
+            assert call[2] != "stop" or call[-1].startswith("tmux-spawn-"), call
+            continue
         assert "kill-server" not in call and "start-server" not in call, call
         assert "new-session" not in call, call
         assert call[-1] == "-V" or call[3] == "-N", call
@@ -1010,6 +1016,12 @@ def test_equal_session_names_on_two_servers_are_two_sessions(servers: Servers) -
     servers.legacy_tmux("split-window", "-t", f"={name}:0", "sleep 120")
     backend = servers.router()
     backend.primary.new_session(name, width=200, height=50)
+    # What CPSM leaves in an empty slot.  A bare shell would count as the user's.
+    (empty,) = backend.primary.list_panes(None)
+    placeholder = build_pane_command(
+        "#!/bin/bash\nexec sleep infinity\n", "placeholder-vp-0", servers.tmp, isolate=False
+    )
+    backend.primary.respawn_pane(empty.id, placeholder)
     before = _running(backend)
     doc = _monitors(["old", None])
 
@@ -1592,3 +1604,74 @@ def test_later_windows_of_a_group_keep_a_failed_launcher_pane(servers: Servers) 
     backend.kill_window(f"{session}:1")
     assert service.launch_group(doc, "grp").success
     assert _kept(session) == "failed"  # and one added back by a reconcile
+
+
+def test_swapping_legacy_viewports_moves_the_panes_and_leaves_no_shell(
+    servers: Servers,
+) -> None:
+    name = _legacy_group(servers, 0, "old")
+    servers.legacy_tmux("new-window", "-t", f"={name}:1", _launcher(servers, "other"))
+    backend = servers.router()
+    before = {cid: _pid_of(backend, cid) for cid in ("old", "other")}
+    doc = _document()
+    viewports = [
+        Viewport(
+            id=f"vp-{index}",
+            geometry_pct=GeometryPct(x=index * 50, y=0, w=50, h=100),
+            panes=[Pane(connection_id=cid)],
+        )
+        for index, cid in enumerate(("other", "old"))
+    ]
+    layout = doc.screen_layouts[0].model_copy(update={"monitors": [Monitor(viewports=viewports)]})
+    doc = doc.model_copy(update={"screen_layouts": [layout]})
+
+    result = _service(backend, doc, servers.tmp).launch_group(doc, "grp")
+
+    assert result.success, result.member_results
+    panes = [p for p in backend.list_panes(None) if p.session == name]
+    assert {p.window_index: p.pid for p in panes} == {0: before["other"], 1: before["old"]}
+    assert len(panes) == 2
+
+
+def _spread(doc: CpsmDocument, *monitors: list[list[str]]) -> CpsmDocument:
+    """*doc* with a layout of monitors of viewports of connection ids."""
+    layout = doc.screen_layouts[0].model_copy(
+        update={
+            "monitors": [
+                Monitor(
+                    viewports=[
+                        Viewport(
+                            id=f"vp-{m}-{v}",
+                            geometry_pct=GeometryPct(
+                                x=v * 100 / len(viewports), y=0, w=100 / len(viewports), h=100
+                            ),
+                            panes=[Pane(connection_id=cid) for cid in ids],
+                        )
+                        for v, ids in enumerate(viewports)
+                    ]
+                )
+                for m, viewports in enumerate(monitors)
+            ]
+        }
+    )
+    return doc.model_copy(update={"screen_layouts": [layout]})
+
+
+@pytest.mark.parametrize(
+    "monitors",
+    [([["old"], ["old"]],), ([["old"]], [["old"]])],
+    ids=["two-viewports", "two-monitors"],
+)
+def test_a_legacy_connection_listed_twice_is_never_copied(
+    servers: Servers, monitors: tuple[list[list[str]], ...]
+) -> None:
+    _legacy_group(servers, 0, "old")
+    backend = servers.router()
+    before = _pid_of(backend, "old")
+    doc = _spread(_document(), *monitors)
+
+    for _ in range(3):
+        result = _service(backend, doc, servers.tmp).launch_group(doc, "grp")
+
+        assert result.success, result.member_results
+        assert _pid_of(backend, "old") == before  # one copy, the same process

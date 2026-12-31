@@ -1350,7 +1350,13 @@ def _capture_ssh_argv(script: str) -> list[list[str]]:
         # claude/sudo stay function stubs: they are only ever called normally,
         # never via exec.
         fh.write("claude() { return 0; }\nsudo() { return 0; }\n")
-        fh.write("export -f claude sudo\n\n")
+        fh.write("export -f claude sudo\n")
+        # Put the fakes first from inside bash too: Git for Windows' bash.exe
+        # places its own directories, with a real ssh, ahead of the inherited
+        # PATH.  cygpath turns "C:\\..." into a form PATH can hold.
+        fh.write(f"_fakes={shlex.quote(bindir)}\n")
+        fh.write('if command -v cygpath >/dev/null; then _fakes=$(cygpath -u "$_fakes"); fi\n')
+        fh.write('PATH="$_fakes:$PATH"\n\n')
         fh.write(script)
         script_path = fh.name
 

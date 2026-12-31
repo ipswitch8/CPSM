@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -183,7 +184,11 @@ def test_the_app_wires_launches_and_polls_to_one_tracker() -> None:
     services = app._make_services()
 
     assert services.status_poller._health is services.session_health
-    listener = services.session._backend.primary.launch_listener
+    backend = services.session._backend
+    # Only a POSIX host has the routing backend with its own and legacy servers.
+    if os.name == "posix":
+        backend = backend.primary
+    listener = backend.launch_listener
     assert listener == services.session_health.note_launch
 
 

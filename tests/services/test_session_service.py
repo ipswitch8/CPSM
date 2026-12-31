@@ -863,10 +863,16 @@ class TestSessionReuse:
         existing_session = MagicMock()
         existing_session.name = "cpsm-web01"
         backend.list_sessions.return_value = [existing_session]
+        # A real session always has a window with a pane.
+        backend.list_windows.return_value = [MagicMock(index=0)]
+        backend.list_panes.return_value = [
+            MagicMock(id="%3", session="cpsm-web01", dead=True, start_command="")
+        ]
         svc = _make_service(doc_remote, backend=backend, tmp_dir=tmp_path)
         result = svc.launch(doc_remote, "web01")
         assert result.success
         backend.new_session.assert_not_called()
+        assert backend.respawn_pane.call_args.args[0] == "%3"
 
 
 class TestSceneMissingGroups:

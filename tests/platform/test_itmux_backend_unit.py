@@ -365,6 +365,13 @@ class TestNewWindow:
         assert "-n" in argv
         assert "editor" in argv
 
+    def test_argv_at_an_index(self) -> None:
+        backend, runner = _make_backend()
+        runner.run.return_value = _make_result("@2|3|bash|even-horizontal\n")
+        backend.new_window("mysess", index=3)
+        argv = runner.run.call_args[0][0]
+        assert argv[argv.index("-t") + 1] == "=mysess:3"
+
     def test_returns_window(self) -> None:
         backend, runner = _make_backend()
         runner.run.return_value = _make_result("@2|2|editor|tiled\n")

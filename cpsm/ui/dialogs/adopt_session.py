@@ -59,6 +59,9 @@ class AdoptSessionDialog(QDialog):
         happen after the close completes.
     parent:
         Optional Qt parent widget.
+    restarts_pane:
+        True when CPSM already runs this connection in a pane, which the
+        relaunch restarts; the dialog says so.
 
     Attributes
     ----------
@@ -81,6 +84,7 @@ class AdoptSessionDialog(QDialog):
         *,
         poll_interval_ms: int | None = None,
         timeout_ms: int | None = None,
+        restarts_pane: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("dialog_adopt_session")
@@ -94,6 +98,7 @@ class AdoptSessionDialog(QDialog):
         self._timeout_ms = timeout_ms if timeout_ms is not None else self._DEFAULT_TIMEOUT_MS
         self._elapsed_ms = 0
         self.adopted = False
+        self._restarts_pane = restarts_pane
 
         self._build_ui()
         self._show_phase_1()
@@ -158,6 +163,11 @@ class AdoptSessionDialog(QDialog):
             f"Close that session, then CPSM will relaunch it as "
             f"<b>{self._target_label}</b> in a managed tmux pane "
             f"(with <code>--continue</code> appended for Claude profiles)."
+            + (
+                " CPSM's own running pane for this connection will be restarted."
+                if self._restarts_pane
+                else ""
+            )
         )
         self._status.setVisible(False)
         self._set_buttons(

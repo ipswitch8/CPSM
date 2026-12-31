@@ -37,6 +37,7 @@ from cpsm.workers.status_poller import PaneStatus, _classify, _process_poll
 
 pytestmark = [
     pytest.mark.integration,
+    pytest.mark.usefixtures("user_systemd"),
     pytest.mark.skipif(not sys.platform.startswith("linux"), reason="systemd user scopes"),
 ]
 

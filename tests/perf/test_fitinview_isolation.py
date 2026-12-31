@@ -20,9 +20,12 @@ view transform" in general:
   * fitInView(itemsBoundingRect()) — the combination as shipped
   * setTransform(current)    — applying a transform, unrelated to fitInView
 
-Growth-curve shape is the discriminator, not a single delta: glibc claims arena
-memory in large chunks, so one before/after difference is dominated by whether
-the run happened to straddle a chunk boundary. See test_growth_curve.py.
+Growth is measured as bytes IN USE (``native_in_use_bytes``), not bytes glibc
+holds from the OS. The OS figure only moves once the arenas' free space runs
+out: after enough earlier tests in the same process, the leaked allocations fit
+into holes those tests left behind and the leak reads as 0.0 B/call.
+malloc_trim() does not help, because it releases the pages but keeps the holes
+inside the arena's size.
 """
 
 from __future__ import annotations
@@ -39,7 +42,7 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtWidgets import QGraphicsRectItem
 
 from cpsm.ui.widgets.screen_map import ScreenMapWidget
-from tests.perf.leak_harness import malloc_trim, native_heap_bytes
+from tests.perf.leak_harness import native_in_use_bytes
 
 pytestmark = [pytest.mark.ui, pytest.mark.perf, pytest.mark.slow]
 
@@ -55,28 +58,14 @@ def _curve(label: str, call: Any) -> tuple[str, float]:
         call()
     for _ in range(3):
         gc.collect()
-    # Return any free arena space to the OS before establishing the baseline.
-    #
-    # Without this the measurement depends on whatever ran EARLIER in the
-    # process. glibc keeps freed memory in its arena rather than returning it,
-    # so a test module that allocated and freed a lot beforehand leaves space
-    # the loop below can satisfy its allocations from -- the curve then reports
-    # PLATEAU and the "this loop grows" assertions fail, describing the
-    # allocator's history rather than the call under test.
-    #
-    # Observed concretely: tests/perf/ alone passes 31/31, and this module
-    # alone passes, but running tests/lint/ first flipped
-    # test_fit_in_view_as_shipped_leaks_at_same_rate to fail. A measurement
-    # that changes with what preceded it is not measuring its subject.
-    malloc_trim()
-    base = native_heap_bytes()
+    base = native_in_use_bytes()
     samples: list[int] = []
     for _c in range(CHECKPOINTS):
         for _ in range(PER_CHECKPOINT):
             call()
         for _ in range(3):
             gc.collect()
-        samples.append(native_heap_bytes() - base)
+        samples.append(native_in_use_bytes() - base)
 
     third = max(1, CHECKPOINTS // 3)
     first = samples[third - 1]
@@ -130,8 +119,8 @@ class TestFitInViewIsolation:
         """The defect: fitInView leaks even with a pre-built, constant rect.
 
         Documents upstream Qt 6.11 / PySide6 6.11 behaviour. If a future Qt
-        fixes it this test will fail — which is the correct signal, because the
-        guard added in cpsm/ui/widgets/screen_map.py could then be revisited.
+        fixes it this test will fail — which is the correct signal, because
+        docs/MEMORY-LEAK-INVESTIGATION.md could then be updated.
         """
         fixed = QRectF(0, 0, 1920, 1080)
         _, rate = _curve(
@@ -139,9 +128,9 @@ class TestFitInViewIsolation:
             lambda: view._view.fitInView(fixed, Qt.AspectRatioMode.KeepAspectRatio),
         )
         assert rate > 100.0, (
-            f"fitInView grew only {rate:.1f} B/call — the upstream leak this "
-            f"project guards against may have been fixed in Qt; revisit "
-            f"ScreenMapWidget._fit_view_if_needed and docs/MEMORY-LEAK-INVESTIGATION.md"
+            f"fitInView grew only {rate:.1f} B/call — the upstream tight-loop "
+            f"growth may have been fixed in Qt; revisit "
+            f"docs/MEMORY-LEAK-INVESTIGATION.md"
         )
 
     def test_fit_in_view_as_shipped_leaks_at_same_rate(self, view: ScreenMapWidget) -> None:
@@ -190,13 +179,13 @@ class TestTightLoopGrowthIsAHarnessArtifact:
             gc.collect()
         if app is not None:
             app.processEvents()
-        base = native_heap_bytes()
+        base = native_in_use_bytes()
         for i in range(self.ITERS):
             fit()
             between(i)
         for _ in range(3):
             gc.collect()
-        return (native_heap_bytes() - base) / self.ITERS
+        return (native_in_use_bytes() - base) / self.ITERS
 
     def test_tight_loop_grows_but_any_yield_removes_it(self, view: ScreenMapWidget) -> None:
         from PySide6.QtWidgets import QApplication
@@ -211,9 +200,6 @@ class TestTightLoopGrowthIsAHarnessArtifact:
             f"  iterations           : {self.ITERS}\n"
             f"  tight loop           : {tight:.1f} B/call\n"
             f"  processEvents()/50   : {paced:.1f} B/call\n"
-            f"  (tight-loop figure depends on how many fitInView calls this\n"
-            f"   process already made; growth saturates once the arena has\n"
-            f"   expanded, which is itself evidence against an unbounded leak)\n"
             f"  => the growth is a HARNESS ARTIFACT of an unyielding loop;\n"
             f"     a real app spins its event loop and polls every 3 s, so it\n"
             f"     never accumulates. See CORRECTION 8 in\n"
@@ -223,15 +209,9 @@ class TestTightLoopGrowthIsAHarnessArtifact:
         with open(_RESULTS, "a", encoding="utf-8") as fh:
             fh.write(text + "\n\n")
 
-        # NOT asserted: that the tight loop grows. Whether it does depends on
-        # how many fitInView calls this PROCESS has already made. Running this
-        # test after the four above (~33,000 calls) measured 0.0 B/call, because
-        # the arena had already expanded and had free space to reuse. That
-        # saturation is itself evidence against an unbounded leak: a real leak
-        # does not stop just because you have leaked enough already.
-        #
-        # What IS asserted is the property that matters and holds regardless of
-        # process history: with yielding, growth stays at noise.
+        # NOT asserted here: that the tight loop grows (TestFitInViewIsolation
+        # does that). What IS asserted is the property that matters: with
+        # yielding, growth stays at noise.
         assert paced <= 64.0, (
             f"yielding every 50 calls grew {paced:.1f} B/call — the CORRECTION 8 "
             f"conclusion (that the tight-loop growth is an artifact of not "
