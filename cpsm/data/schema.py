@@ -19,6 +19,7 @@ from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
     Tag,
+    ValidationInfo,
     field_validator,
     model_serializer,
     model_validator,
@@ -38,15 +39,35 @@ _MAX_JUMP_HOST_DEPTH = 4
 _RC_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
+class _Rejected(ValueError):
+    """A validation failure whose ``reason`` repeats no value from the file,
+    other than the id of the connection a ``jump_host`` chain starts at.
+
+    The message may quote the value; load errors show only ``reason``.
+    """
+
+    def __init__(self, message: str, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _reject_leading_dash(value: str | None, info: ValidationInfo) -> str | None:
+    """Field-validator body for values that end up on an ssh or sudo command
+    line, where a leading "-" would make them an option."""
+    if value is not None and value.startswith("-"):
+        reason = "must not start with '-'"
+        raise _Rejected(f"{info.field_name} '{value}' {reason}", f"{info.field_name} {reason}")
+    return value
+
+
 def _validate_rc_name(value: str | None) -> str | None:
     """Validate ``remote_control_name``. ``None`` / empty → caller falls back
     to ``connection.name`` (or ``id``) at render time."""
     if value is None or value == "":
         return None
     if not _RC_NAME_RE.match(value):
-        raise ValueError(
-            f"remote_control_name '{value}' must match ^[A-Za-z0-9_.-]{{1,64}}$ (no whitespace)"
-        )
+        rule = "must match ^[A-Za-z0-9_.-]{1,64}$ (no whitespace)"
+        raise _Rejected(f"remote_control_name '{value}' {rule}", f"remote_control_name {rule}")
     return value
 
 
@@ -72,22 +93,34 @@ def normalize_folder_path(value: str) -> str:
     spelling for "no folder".
     """
     if not isinstance(value, str):
-        raise ValueError("folder must be a string")
+        raise _Rejected("folder must be a string", "folder must be a string")
     if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
-        raise ValueError("folder must not contain control characters")
+        raise _Rejected(
+            "folder must not contain control characters",
+            "folder must not contain control characters",
+        )
     if value.strip() == "":
-        raise ValueError("folder must not be empty (omit it for the root)")
+        raise _Rejected(
+            "folder must not be empty (omit it for the root)",
+            "folder must not be empty (omit it for the root)",
+        )
     if value.startswith("/") or value.endswith("/"):
-        raise ValueError(f"folder '{value}' must not start or end with '/'")
+        raise _Rejected(
+            f"folder '{value}' must not start or end with '/'",
+            "folder must not start or end with '/'",
+        )
     segments = [seg.strip() for seg in value.split("/")]
     if any(seg == "" for seg in segments):
-        raise ValueError(f"folder '{value}' must not contain empty segments")
-    if len(segments) > MAX_FOLDER_DEPTH:
-        raise ValueError(f"folder '{value}' is deeper than the maximum of {MAX_FOLDER_DEPTH}")
-    if any(len(seg) > MAX_FOLDER_SEGMENT_LENGTH for seg in segments):
-        raise ValueError(
-            f"folder '{value}' has a name longer than {MAX_FOLDER_SEGMENT_LENGTH} characters"
+        raise _Rejected(
+            f"folder '{value}' must not contain empty segments",
+            "folder must not contain empty segments",
         )
+    if len(segments) > MAX_FOLDER_DEPTH:
+        rule = f"is deeper than the maximum of {MAX_FOLDER_DEPTH}"
+        raise _Rejected(f"folder '{value}' {rule}", f"folder {rule}")
+    if any(len(seg) > MAX_FOLDER_SEGMENT_LENGTH for seg in segments):
+        rule = f"has a name longer than {MAX_FOLDER_SEGMENT_LENGTH} characters"
+        raise _Rejected(f"folder '{value}' {rule}", f"folder {rule}")
     return "/".join(segments)
 
 
@@ -140,7 +173,8 @@ def all_group_folders(doc: CpsmDocument) -> list[str]:
 def _validate_id_slug(value: str, field_name: str = "id") -> str:
     """Validate that *value* matches the ID slug regex from §2.5."""
     if not _ID_SLUG_RE.match(value):
-        raise ValueError(f"{field_name} '{value}' must match ^[a-z0-9][a-z0-9-]{{1,62}}$")
+        rule = "must match ^[a-z0-9][a-z0-9-]{1,62}$"
+        raise _Rejected(f"{field_name} '{value}' {rule}", f"{field_name} {rule}")
     return value
 
 
@@ -306,6 +340,11 @@ class ClaudeRemoteConnection(BaseModel):
     # See _RC_NAME_RE for character constraints (no whitespace).
     remote_control_name: str | None = None
 
+    @field_validator("host", "user", "sudo_user")
+    @classmethod
+    def validate_no_leading_dash(cls, v: str | None, info: ValidationInfo) -> str | None:
+        return _reject_leading_dash(v, info)
+
     @field_validator("folder")
     @classmethod
     def validate_folder(cls, v: str | None) -> str | None:
@@ -370,6 +409,11 @@ class ClaudeLocalConnection(BaseModel):
     remote_control_enabled: bool = False
     remote_control_name: str | None = None
 
+    @field_validator("sudo_user")
+    @classmethod
+    def validate_no_leading_dash(cls, v: str | None, info: ValidationInfo) -> str | None:
+        return _reject_leading_dash(v, info)
+
     @field_validator("folder")
     @classmethod
     def validate_folder(cls, v: str | None) -> str | None:
@@ -431,6 +475,11 @@ class SshShellConnection(BaseModel):
     tags: list[str] = Field(default_factory=list)
     notes: str | None = None
 
+    @field_validator("host", "user", "sudo_user")
+    @classmethod
+    def validate_no_leading_dash(cls, v: str | None, info: ValidationInfo) -> str | None:
+        return _reject_leading_dash(v, info)
+
     @field_validator("folder")
     @classmethod
     def validate_folder(cls, v: str | None) -> str | None:
@@ -477,6 +526,11 @@ class LocalShellConnection(BaseModel):
     reconnect_max_attempts: int = Field(default=0, ge=0)
     tags: list[str] = Field(default_factory=list)
     notes: str | None = None
+
+    @field_validator("sudo_user")
+    @classmethod
+    def validate_no_leading_dash(cls, v: str | None, info: ValidationInfo) -> str | None:
+        return _reject_leading_dash(v, info)
 
     @field_validator("folder")
     @classmethod
@@ -526,6 +580,11 @@ class CustomConnection(BaseModel):
     reconnect_max_attempts: int = Field(default=0, ge=0)
     tags: list[str] = Field(default_factory=list)
     notes: str | None = None
+
+    @field_validator("host", "user", "sudo_user")
+    @classmethod
+    def validate_no_leading_dash(cls, v: str | None, info: ValidationInfo) -> str | None:
+        return _reject_leading_dash(v, info)
 
     @field_validator("folder")
     @classmethod
@@ -632,9 +691,9 @@ class GeometryPct(BaseModel):
     @model_validator(mode="after")
     def validate_bounds(self) -> GeometryPct:
         if self.x + self.w > 100 + 1e-9:
-            raise ValueError(f"x ({self.x}) + w ({self.w}) exceeds 100")
+            raise _Rejected(f"x ({self.x}) + w ({self.w}) exceeds 100", "x + w exceeds 100")
         if self.y + self.h > 100 + 1e-9:
-            raise ValueError(f"y ({self.y}) + h ({self.h}) exceeds 100")
+            raise _Rejected(f"y ({self.y}) + h ({self.h}) exceeds 100", "y + h exceeds 100")
         return self
 
 
@@ -674,17 +733,22 @@ class Split(BaseModel):
     @model_validator(mode="after")
     def validate_split(self) -> Split:
         if len(self.children) < 2:
-            raise ValueError(f"Split must have at least 2 children, got {len(self.children)}")
+            rule = "Split must have at least 2 children"
+            raise _Rejected(f"{rule}, got {len(self.children)}", rule)
         if self.ratios is not None:
             if len(self.ratios) != len(self.children) - 1:
-                raise ValueError(
+                raise _Rejected(
                     f"ratios length {len(self.ratios)} must equal "
-                    f"len(children) - 1 = {len(self.children) - 1}"
+                    f"len(children) - 1 = {len(self.children) - 1}",
+                    "ratios length must equal len(children) - 1",
                 )
             if any(r <= 0 or r >= 1 for r in self.ratios):
-                raise ValueError("each ratio must be strictly between 0 and 1")
+                raise _Rejected(
+                    "each ratio must be strictly between 0 and 1",
+                    "each ratio must be strictly between 0 and 1",
+                )
             if sum(self.ratios) >= 1:
-                raise ValueError("ratios must sum to less than 1")
+                raise _Rejected("ratios must sum to less than 1", "ratios must sum to less than 1")
         return self
 
 
@@ -717,8 +781,9 @@ class Viewport(BaseModel):
             if cid is None:
                 continue
             if cid in seen:
-                raise ValueError(
-                    f"connection_id '{cid}' appears more than once in viewport '{self.id}'"
+                raise _Rejected(
+                    f"connection_id '{cid}' appears more than once in viewport '{self.id}'",
+                    "a connection_id appears more than once in a viewport",
                 )
             seen.add(cid)
         return self
@@ -923,7 +988,10 @@ class Monitor(BaseModel):
         seen: set[str] = set()
         for vp in self.viewports:
             if vp.id in seen:
-                raise ValueError(f"viewport id '{vp.id}' is not unique within this monitor")
+                raise _Rejected(
+                    f"viewport id '{vp.id}' is not unique within this monitor",
+                    "a viewport id is not unique within this monitor",
+                )
             seen.add(vp.id)
         return self
 
@@ -935,9 +1003,10 @@ class Monitor(BaseModel):
             for j in range(i + 1, len(vps)):
                 overlap_pct = _compute_overlap_pct(vps[i].geometry_pct, vps[j].geometry_pct)
                 if overlap_pct > 1.0:
-                    raise ValueError(
+                    raise _Rejected(
                         f"Viewports '{vps[i].id}' and '{vps[j].id}' overlap by "
-                        f"{overlap_pct:.2f}% (max 1%) within the same monitor"
+                        f"{overlap_pct:.2f}% (max 1%) within the same monitor",
+                        f"viewports #{i + 1} and #{j + 1} overlap by more than 1%",
                     )
         return self
 
@@ -1093,9 +1162,10 @@ def _check_jump_host_chain(start: str, jump_map: dict[str, str], all_conn_ids: s
         if next_hop is None:
             return  # Chain terminates cleanly within allowed depth
         if next_hop in visited:
-            raise ValueError(
+            raise _Rejected(
                 f"jump_host chain starting at '{start}' contains a cycle: "
-                f"{' -> '.join(visited)} -> {next_hop}"
+                f"{' -> '.join(visited)} -> {next_hop}",
+                f"jump_host chain starting at connection '{start}' contains a cycle",
             )
         visited.append(next_hop)
         current = next_hop
@@ -1105,13 +1175,16 @@ def _check_jump_host_chain(start: str, jump_map: dict[str, str], all_conn_ids: s
     next_hop = jump_map.get(current)
     if next_hop is not None:
         if next_hop in visited:
-            raise ValueError(
+            raise _Rejected(
                 f"jump_host chain starting at '{start}' contains a cycle: "
-                f"{' -> '.join(visited)} -> {next_hop}"
+                f"{' -> '.join(visited)} -> {next_hop}",
+                f"jump_host chain starting at connection '{start}' contains a cycle",
             )
-        raise ValueError(
+        raise _Rejected(
             f"jump_host chain starting at '{start}' exceeds max depth "
-            f"{_MAX_JUMP_HOST_DEPTH}: {' -> '.join(visited)} -> {next_hop}"
+            f"{_MAX_JUMP_HOST_DEPTH}: {' -> '.join(visited)} -> {next_hop}",
+            f"jump_host chain starting at connection '{start}' exceeds max depth "
+            f"{_MAX_JUMP_HOST_DEPTH}",
         )
 
 

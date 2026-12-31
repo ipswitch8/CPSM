@@ -28,6 +28,7 @@ from cpsm.data.importer import (
     convert,
     load_and_convert,
 )
+from cpsm.data.load_errors import describe_load_error
 
 # ---------------------------------------------------------------------------
 # Fixture path
@@ -592,3 +593,111 @@ class TestToPlain:
         preview = load_and_convert(empty)
         assert len(preview.document.connections) == 0
         assert len(preview.document.groups) == 0
+
+
+@pytest.mark.parametrize("field", ["host", "ssh_user", "sudo_user"])
+def test_an_entry_with_an_option_like_value_is_skipped(field: str) -> None:
+    good = {"name": "good", "host": "example.com", "ssh_user": "alice", "project_folder": "~/p"}
+    bad = {**good, "name": "bad", field: "-oProxyCommand=x", "group": "g"}
+
+    preview = convert({"projects": [good, bad]}, Path("legacy.yaml"))
+
+    assert [c.id for c in preview.document.connections] == ["good"]
+    assert preview.document.groups == []
+    (skipped,) = [t for t in preview.transforms if t.kind == "skipped"]
+    assert field in skipped.detail and "must not start with '-'" in skipped.detail
+
+
+def _convert_entries(*entries: dict, **legacy: object):
+    good = {"name": "alpha", "host": "a.example.com", "ssh_user": "deploy"}
+    return convert({**legacy, "projects": [good, *entries]}, Path("legacy.yaml"))
+
+
+@pytest.mark.parametrize("name, text", [(2024, "2024"), (True, "true"), (1.5, "1.5")])
+def test_a_numeric_or_boolean_name_is_read_as_text(name: object, text: str) -> None:
+    preview = _convert_entries({"name": name, "host": "b.example.com", "ssh_user": "u"})
+
+    assert [c.name for c in preview.document.connections] == ["alpha", text]
+
+
+def test_a_numeric_group_is_read_as_text() -> None:
+    preview = _convert_entries(
+        {"name": "beta", "host": "b.example.com", "ssh_user": "u", "group": 2024}
+    )
+
+    assert [g.name for g in preview.document.groups] == ["2024"]
+
+
+def test_a_name_too_short_for_an_id_skips_only_that_entry() -> None:
+    preview = _convert_entries({"name": 5, "host": "b.example.com", "ssh_user": "u"})
+
+    [skipped] = [t for t in preview.transforms if t.kind == "skipped"]
+    assert skipped.target_path == "projects[name='5']"
+    assert [c.id for c in preview.document.connections] == ["alpha"]
+
+
+@pytest.mark.parametrize("group", [["Hunter2SECRET"], {"a": "Hunter2SECRET"}])
+def test_an_entry_with_a_group_that_is_not_text_is_skipped(group: object) -> None:
+    preview = _convert_entries(
+        {"name": "beta", "host": "b.example.com", "ssh_user": "u", "group": group}
+    )
+
+    [skipped] = [t for t in preview.transforms if t.kind == "skipped"]
+    assert skipped.target_path == "projects[name='beta']"
+    assert skipped.detail.startswith("'group' is not text")
+    assert "SECRET" not in skipped.detail
+    assert [c.id for c in preview.document.connections] == ["alpha"]
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("host", 12345),
+        ("ssh_user", 12345),
+        ("sudo_user", 12345),
+        ("project_folder", {"a": "Hunter2SECRET"}),
+        ("claude_options", ["Hunter2SECRET"]),
+    ],
+)
+def test_an_entry_with_a_field_that_is_not_text_is_skipped_by_name(
+    field: str, value: object
+) -> None:
+    bad = {"name": "beta", "host": "b.example.com", "ssh_user": "u", field: value}
+    later = {"name": "Beta", "host": "c.example.com", "ssh_user": "u"}
+
+    preview = _convert_entries(bad, later)
+
+    [skipped] = [t for t in preview.transforms if t.kind == "skipped"]
+    assert skipped.target_path == "projects[name='beta']"
+    assert skipped.detail == f"'{field}' is not text — skipped"
+    assert "SECRET" not in skipped.detail and "12345" not in skipped.detail
+    # The skipped entry holds no id: the next one is not renamed around it.
+    assert [c.id for c in preview.document.connections] == ["alpha", "beta"]
+    assert not [t for t in preview.transforms if t.kind == "renamed"]
+
+
+@pytest.mark.parametrize(
+    "defaults, named",
+    [
+        ("Hunter2SECRET", "'defaults' must be a mapping"),
+        (["Hunter2SECRET"], "'defaults' must be a mapping"),
+        ({"claude_options": ["Hunter2SECRET"]}, "'defaults.claude_options' must be text"),
+        ({"ssh_options": 5}, "'defaults.ssh_options' must be text"),
+    ],
+)
+def test_bad_defaults_are_a_clear_error_without_the_value(defaults: object, named: str) -> None:
+    with pytest.raises(ValueError) as raised:
+        _convert_entries(defaults=defaults)
+
+    message = describe_load_error(Path("legacy.yaml"), raised.value)
+    assert named in message and "SECRET" not in message
+
+
+def test_unsupported_keys_that_are_not_text_do_not_stop_the_import() -> None:
+    entry = {"name": "beta", "host": "b.example.com", "ssh_user": "u", 5: 1, "x": 2}
+    entry[("Hunter2SECRET",)] = 3
+
+    preview = _convert_entries(entry)
+
+    assert [c.id for c in preview.document.connections] == ["alpha", "beta"]
+    assert "SECRET" not in " ".join(t.detail for t in preview.transforms)

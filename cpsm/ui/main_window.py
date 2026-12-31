@@ -28,6 +28,7 @@ import contextlib
 import logging
 import os
 import re
+import traceback
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -76,6 +77,7 @@ from PySide6.QtWidgets import (
 
 from cpsm.data import folders as folder_ops
 from cpsm.data.folders import FolderError
+from cpsm.data.load_errors import describe_failure, describe_load_error
 from cpsm.data.schema import (
     ClaudeLocalConnection,
     ClaudeRemoteConnection,
@@ -374,6 +376,14 @@ def _literal(message: str) -> str:
     if not GuiQt.mightBeRichText(message):
         return message
     return GuiQt.convertFromPlainText(message, Qt.WhiteSpaceMode.WhiteSpaceNormal)
+
+
+def _report_failure(parent: QWidget, title: str, doing: str, reason: str, error: Exception) -> None:
+    """Log and show why *doing* failed.  *reason* must hold no config values."""
+    # Where it happened, but not the exception's message, which may quote them.
+    frames = "".join(traceback.format_tb(error.__traceback__))
+    logging.getLogger(__name__).error("Could not %s: %s\n%s", doing, reason, frames)
+    QMessageBox.warning(parent, title, _literal(f"Could not {doing}:\n\n{reason}"))
 
 
 class MainWindow(QMainWindow):
@@ -2637,7 +2647,7 @@ class MainWindow(QMainWindow):
             message = f"Repaired monitor identifiers in layout '{layout.name}' ({count} monitors)."
         self.statusBar().showMessage(message, 5000)
 
-    def _save_document(self) -> None:
+    def _save_document(self) -> bool:
         """Persist the current document if a repository is wired.
 
         Temporary groups (created by "Launch selected as temporary group"
@@ -2646,13 +2656,13 @@ class MainWindow(QMainWindow):
         and pin them; only the on-disk YAML is filtered.
         """
         if self._services is None:
-            return
+            return True
         repo = getattr(self._services, "repository", None)
         if repo is None:
-            return
+            return True
         target = self._config_path()
         if target is None:
-            return
+            return True
         save_doc = self._document
         if self._temp_group_ids or self._temp_layout_ids:
             save_doc = self._document.model_copy(
@@ -2667,10 +2677,15 @@ class MainWindow(QMainWindow):
                     ],
                 }
             )
+        failure: Exception | None = None
         try:
             repo.save(save_doc, target)
         except Exception as exc:
-            QMessageBox.warning(self, "Save Failed", _literal(str(exc)))
+            failure = exc
+        if failure is None:
+            return True
+        _report_failure(self, "Save Failed", "save the config", describe_failure(failure), failure)
+        return False
 
     def _make_conn_editor_kwargs(self, conn: Connection | None) -> dict[str, Any]:
         """Build kwargs dict for ConnectionEditorDialog."""
@@ -4916,6 +4931,7 @@ class MainWindow(QMainWindow):
                 "StrictHostKeyChecking=accept-new",
                 "-i",
                 str(key_path),
+                "--",
                 f"{user}@{host}",
                 "true",
             ]
@@ -5345,6 +5361,7 @@ class MainWindow(QMainWindow):
             "IdentitiesOnly=yes",
             "-i",
             str(priv_path),
+            "--",
             f"{user}@{host}",
             "true",
         ]
@@ -5551,8 +5568,8 @@ class MainWindow(QMainWindow):
     def _on_save_config_action(self) -> None:
         """Save the current config and show status feedback."""
         try:
-            self._save_document()
-            self.statusBar().showMessage(f"Saved to {self._config_path()}", 3000)
+            if self._save_document():
+                self.statusBar().showMessage(f"Saved to {self._config_path()}", 3000)
         except Exception as exc:
             QMessageBox.warning(self, "Save Config failed", _literal(str(exc)))
 
@@ -5571,7 +5588,15 @@ class MainWindow(QMainWindow):
                 return
             if self._services is None:
                 return
-            doc = self._services.config.load(Path(path))
+            failure: Exception | None = None
+            try:
+                doc = self._services.config.load(Path(path))
+            except Exception as exc:
+                failure = exc
+            if failure is not None:
+                problems = describe_load_error(Path(path), failure)
+                _report_failure(self, "Open Config failed", "open the config", problems, failure)
+                return
             self._services.config_path = Path(path)
             self.load_document(doc)
             self.statusBar().showMessage(f"Opened {path}", 3000)
@@ -5582,6 +5607,9 @@ class MainWindow(QMainWindow):
         """Import a legacy .claude-projects.yaml file."""
         from PySide6.QtWidgets import QFileDialog
 
+        failure: Exception | None = None
+        source = target_path = Path()
+        doing = "import the legacy file"
         try:
             # Confirm intent first — this action is only useful for
             # migrating an existing CC_multi.sh / claude-multi-manager.sh
@@ -5608,6 +5636,7 @@ class MainWindow(QMainWindow):
             if not path:
                 return
             from cpsm.services.import_service import ImportService
+            from cpsm.ui.dialogs.import_skipped import show_skipped_entries
 
             source = Path(path)
             target = self._config_path()
@@ -5633,24 +5662,50 @@ class MainWindow(QMainWindow):
                 from cpsm.data.reimport import apply_reimport
                 from cpsm.ui.dialogs.reimport_merge import ReimportMergeDialog
 
+                doing = "read the legacy file"
                 preview = ImportService().import_legacy(source)
+                # Before the merge dialog, which cannot list what was left out.
+                doing = "show the skipped entries"
+                skipped = show_skipped_entries(self, preview.transforms)
+                doing = "show the merge choices"
                 dlg = ReimportMergeDialog(
                     existing=self._document, source_preview=preview, parent=self
                 )
                 if dlg.exec() != QDialog.DialogCode.Accepted:
                     return
+                doing = "merge it into your config"
                 merged = apply_reimport(self._document, preview.document, dlg.merge_decisions)
+                doing = "show the merged config"
                 self.load_document(merged)
-                self._save_document()
-                self.statusBar().showMessage(f"Merged import from {path}", 3000)
+                if self._save_document() is False:
+                    return
+                note = f" ({skipped} skipped)" if skipped else ""
+                self.statusBar().showMessage(f"Merged import from {path}{note}", 3000)
                 return
-            ImportService().import_legacy_to(source, target)
+            doing = "read the legacy file"
+            ImportService().import_legacy(source, log_warnings=False)  # the next read logs
+            doing = "write the new config"
+            preview = ImportService().import_legacy_to(source, target)
             if self._services is not None:
+                doing = "load the new config"
+                target_path = target
                 doc = self._services.config.load(target)
+                doing = "show the new config"
                 self.load_document(doc)
-            self.statusBar().showMessage(f"Imported from {path}", 3000)
+            doing = "show the skipped entries"
+            skipped = show_skipped_entries(self, preview.transforms)
+            note = f" ({skipped} skipped)" if skipped else ""
+            self.statusBar().showMessage(f"Imported from {path}{note}", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Import failed", _literal(str(exc)))
+            failure = exc
+        if failure is not None:
+            if doing == "read the legacy file":
+                reason = describe_load_error(source, failure)
+            elif doing == "load the new config":
+                reason = describe_load_error(target_path, failure)
+            else:
+                reason = describe_failure(failure)
+            _report_failure(self, "Import failed", doing, reason, failure)
 
     def _on_validate_action(self) -> None:
         """Validate the current document and show results."""

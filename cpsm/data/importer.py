@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
+from cpsm.data.load_errors import LegacyFormatError, ignore_yaml_warnings, safe_label
 from cpsm.data.schema import (
     ClaudeRemoteConnection,
     CpsmDocument,
@@ -77,6 +79,10 @@ _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
 _NON_SLUG_CHAR_RE = re.compile(r"[^a-z0-9-]+")
 
 
+_TOO_FEW = "the name needs at least two letters or digits"
+_NO_ID = f"cannot derive id slug: {_TOO_FEW}"
+
+
 def _slugify(name: str) -> str:
     """Convert *name* to a valid CPSM id slug.
 
@@ -122,7 +128,8 @@ def _unique_slug(base: str, seen: set[str]) -> tuple[str, bool]:
         return base, False
     counter = 2
     while True:
-        candidate = f"{base}-{counter}"
+        suffix = f"-{counter}"
+        candidate = base[: 63 - len(suffix)].rstrip("-") + suffix
         if candidate not in seen:
             return candidate, True
         counter += 1
@@ -141,6 +148,36 @@ def _group_slug(group_name: str) -> str:
 # ---------------------------------------------------------------------------
 # Core conversion
 # ---------------------------------------------------------------------------
+
+
+_TEXT_FIELDS = ("host", "ssh_user", "sudo_user", "project_folder", "claude_options")
+
+
+def _text_problem(value: Any) -> str | None:
+    """Why *value* cannot be a text field of the config; ``None`` if it can."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return "is not text"
+    # A lone surrogate is written as an escape that then fails to load.
+    if any("\ud800" <= ch <= "\udfff" for ch in value):
+        return "is not valid Unicode"
+    return None
+
+
+def _as_text(value: Any) -> Any:
+    """A YAML number, boolean or date used as a name, as the text it stands for.
+
+    Anything else is returned as it is.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float, date)):
+        try:
+            return str(value)
+        except ValueError:  # an integer too long to print: not usable text
+            return value
+    return value
 
 
 def convert(
@@ -169,7 +206,19 @@ def convert(
     # ------------------------------------------------------------------
     # 1. Settings from defaults block
     # ------------------------------------------------------------------
-    defaults: dict[str, Any] = legacy.get("defaults") or {}
+    if not isinstance(legacy, dict):
+        raise LegacyFormatError("the file must be a mapping")
+    defaults = legacy.get("defaults")
+    if defaults is None:
+        defaults = {}
+    if not isinstance(defaults, dict):
+        raise LegacyFormatError("'defaults' must be a mapping")
+    for key in ("claude_options", "ssh_options"):
+        problem = _text_problem(defaults.get(key))
+        if problem == "is not text":
+            raise LegacyFormatError(f"'defaults.{key}' must be text")
+        if problem:
+            raise LegacyFormatError(f"'defaults.{key}' {problem}")
     raw_claude_opts: str | None = defaults.get("claude_options")
     raw_ssh_opts: str | None = defaults.get("ssh_options")
 
@@ -217,7 +266,11 @@ def convert(
     # ------------------------------------------------------------------
     # 3. Connections and groups
     # ------------------------------------------------------------------
-    raw_projects: list[dict[str, Any]] = legacy.get("projects") or []
+    raw_projects = legacy.get("projects")
+    if raw_projects is None:
+        raw_projects = []
+    if not isinstance(raw_projects, list):
+        raise LegacyFormatError("'projects' must be a list")
 
     connections: list[ClaudeRemoteConnection] = []
     conn_id_set: set[str] = set()
@@ -241,13 +294,31 @@ def convert(
                 ImportTransform(
                     kind="skipped",
                     target_path="projects[]",
-                    detail=f"entry is not a mapping: {entry!r}",
+                    detail=f"entry is not a mapping (it is of type {type(entry).__name__})",
                 )
             )
             continue
 
-        name: str | None = entry.get("name")
-        if not name:
+        name = _as_text(entry.get("name"))
+        unnamed = name is None or name == ""
+        clean = _text_problem(name) is None
+        where = (
+            "projects[]" if unnamed else f"projects[name='{name if clean else safe_label(name)}']"
+        )
+
+        # Warn about unknown/unsupported fields, whether or not the entry is
+        # then skipped.
+        unknown_fields = set(entry.keys()) - _KNOWN_FIELDS
+        for uf in sorted(safe_label(field) for field in unknown_fields):
+            transforms.append(
+                ImportTransform(
+                    kind="warning",
+                    target_path=where,
+                    detail=(f"field '{uf}' is not representable in the new schema and was dropped"),
+                )
+            )
+
+        if unnamed:
             transforms.append(
                 ImportTransform(
                     kind="skipped",
@@ -257,43 +328,41 @@ def convert(
             )
             continue
 
-        # Warn about unknown/unsupported fields
-        unknown_fields = set(entry.keys()) - _KNOWN_FIELDS
-        for uf in sorted(unknown_fields):
+        # Contents of anything that is not usable text are not shown.
+        group_name = _as_text(entry.get("group"))
+        fields = {"name": name, "group": group_name}
+        fields.update((field, entry.get(field)) for field in _TEXT_FIELDS)
+        problems = [
+            f"'{field}' {problem}"
+            for field, value in fields.items()
+            if (problem := _text_problem(value))
+        ]
+        if problems:
             transforms.append(
                 ImportTransform(
-                    kind="warning",
-                    target_path=f"projects[name='{name}']",
-                    detail=(f"field '{uf}' is not representable in the new schema and was dropped"),
+                    kind="skipped",
+                    target_path=where,
+                    detail="; ".join(problems) + " — skipped",
                 )
             )
+            continue
 
         # Derive id
         try:
             base_slug = _slugify(name)
-        except ValueError as exc:
+        except ValueError:
             transforms.append(
                 ImportTransform(
                     kind="skipped",
                     target_path=f"projects[name='{name}']",
-                    detail=f"cannot derive id slug: {exc}",
+                    detail=_NO_ID,
                 )
             )
             continue
 
         conn_id, collided = _unique_slug(base_slug, conn_id_set)
-        conn_id_set.add(conn_id)
 
-        if collided:
-            transforms.append(
-                ImportTransform(
-                    kind="renamed",
-                    target_path=f"connections[{conn_id}]",
-                    detail=(f"id derived as '{conn_id}' from name='{name}' (collision suffixed)"),
-                )
-            )
-
-        # Build connection
+        # Build connection.  Each of these is text or left out (checked above).
         host: str = entry.get("host") or ""
         user: str = entry.get("ssh_user") or ""
         sudo_user: str | None = entry.get("sudo_user") or None
@@ -302,7 +371,23 @@ def convert(
         # Per-entry claude_options; fall back to defaults
         per_entry_opts: str | None = entry.get("claude_options")
         if per_entry_opts is None:
-            per_entry_opts = raw_claude_opts or "--resume"
+            per_entry_opts = "--resume" if raw_claude_opts is None else raw_claude_opts
+
+        # ssh and sudo would read these as options; the schema refuses them.
+        dashed = [
+            field
+            for field, value in (("host", host), ("ssh_user", user), ("sudo_user", sudo_user))
+            if value and value.startswith("-")
+        ]
+        if dashed:
+            transforms.append(
+                ImportTransform(
+                    kind="skipped",
+                    target_path=f"projects[name='{name}']",
+                    detail=f"{', '.join(dashed)} must not start with '-' — skipped",
+                )
+            )
+            continue
 
         conn = ClaudeRemoteConnection(
             id=conn_id,
@@ -316,6 +401,16 @@ def convert(
             claude_options=per_entry_opts,
         )
         connections.append(conn)
+        conn_id_set.add(conn_id)
+
+        if collided:
+            transforms.append(
+                ImportTransform(
+                    kind="renamed",
+                    target_path=f"connections[{conn_id}]",
+                    detail=(f"id derived as '{conn_id}' from name='{name}' (collision suffixed)"),
+                )
+            )
 
         transforms.append(
             ImportTransform(
@@ -326,7 +421,6 @@ def convert(
         )
 
         # Group membership
-        group_name: str | None = entry.get("group")
         if group_name:
             group_members.setdefault(group_name, []).append(conn_id)
 
@@ -339,12 +433,12 @@ def convert(
     for group_display_name, member_ids in group_members.items():
         try:
             base_gslug = _group_slug(group_display_name)
-        except ValueError as exc:
+        except ValueError:
             transforms.append(
                 ImportTransform(
                     kind="skipped",
                     target_path=f"groups[name='{group_display_name}']",
-                    detail=f"cannot derive group id slug: {exc}",
+                    detail=f"cannot derive group id slug: {_TOO_FEW}",
                 )
             )
             continue
@@ -403,7 +497,7 @@ def convert(
 # ---------------------------------------------------------------------------
 
 
-def load_and_convert(source_path: Path) -> ImportPreview:
+def load_and_convert(source_path: Path, *, log_warnings: bool = True) -> ImportPreview:
     """Read the legacy YAML at *source_path* (read-only) and run ``convert``.
 
     The file is **never** opened for write.
@@ -412,6 +506,8 @@ def load_and_convert(source_path: Path) -> ImportPreview:
     ----------
     source_path:
         Path to a ``.claude-projects.yaml`` file.
+    log_warnings:
+        ``False`` when the caller reads the same file again and that read logs.
 
     Returns
     -------
@@ -419,10 +515,11 @@ def load_and_convert(source_path: Path) -> ImportPreview:
     """
     from ruamel.yaml import YAML
 
-    yaml = YAML(typ="safe")
+    # pure: the C parser, installed on some machines only, behaves differently.
+    yaml = YAML(typ="safe", pure=True)
     yaml.preserve_quotes = False  # safe loader, no round-trip needed
 
-    with open(source_path, encoding="utf-8") as fh:
+    with open(source_path, encoding="utf-8") as fh, ignore_yaml_warnings(log=log_warnings):
         raw = yaml.load(fh)
 
     if raw is None:

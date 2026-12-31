@@ -76,6 +76,7 @@ def _render(**kwargs) -> str:
 # ---------------------------------------------------------------------------
 
 _FN_RE = re.compile(r"^_secure_remote_cmd\(\) \{.*?^\}$", re.S | re.M)
+_SQ_RE = re.compile(r"^_sq\(\) \{.*?^\}$", re.S | re.M)
 
 
 def _extract_secure_fn(rendered: str) -> str:
@@ -86,7 +87,9 @@ def _extract_secure_fn(rendered: str) -> str:
         "If it was renamed, update this test — do not delete it: it is the only "
         "check that the remote helper is actually locked down."
     )
-    return match.group(0)
+    quote = _SQ_RE.search(rendered)
+    assert quote is not None, "_sq(), which _secure_remote_cmd quotes with, is gone"
+    return f"{quote.group(0)}\n{match.group(0)}"
 
 
 def _emit_secure_cmd(rendered: str, script_path: str, sudo_user: str) -> str:
@@ -383,3 +386,26 @@ class TestFallbackChain:
         )
         assert "other::---" in acl, f"the ACL path left 'other' with access:\n{acl}"
         assert _mode(str(victim)) & 0o007 == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs the snippet under a POSIX sh")
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+def test_a_hostile_sudo_user_stays_data_in_the_secure_command(tmp_path: Path, shell: str) -> None:
+    """The remote login shell may be a plain sh, which does not read ``$'...'``.
+
+    ``sh`` is deliberately whatever POSIX shell the system provides, as in
+    test_pane_command.py; the test does not run on Windows.
+    """
+    victim = tmp_path / "helper.sh"
+    victim.write_text("#!/bin/bash\n", encoding="utf-8")
+    sudo_user = "x\n'; touch PWNED #"
+    command = _emit_secure_cmd(_render(), str(victim), sudo_user)
+
+    subprocess.run(
+        [BASH if shell == "bash" else shell, "-c", command],
+        capture_output=True,
+        timeout=15,
+        cwd=tmp_path,
+    )
+
+    assert not (tmp_path / "PWNED").exists(), command

@@ -142,6 +142,7 @@ echo "$1" >> "$FAKE_DIR/shell.log"
 exec bash "$@"
 """
 _SU = """#!/bin/bash
+printf '%s\\0' "$@" > "$FAKE_DIR/su.argv"
 export FAKE_AS=target
 bash -c "$4"
 """
@@ -314,6 +315,9 @@ class _Host:
             encoding="utf-8",
         )
         env.update(self.launcher_env)
+        # Never the real claude: the fake, or none where a test removed it.
+        claude = shutil.which("claude", path=env["PATH"])
+        assert claude in (None, str(self.bin / "claude")), claude
         return subprocess.run(
             [str(self.bin / "bash"), str(script)],
             input=typed,
@@ -1029,3 +1033,76 @@ def test_the_oom_protocol_holds_for_an_unwrapped_claude(
     if said is not None:
         assert f"Claude exited with status: {said}\n" in result.stdout
     assert host.scopes() == []
+
+
+@_PATHS
+def test_the_remote_helper_starts_nothing_when_it_cannot_cd(host: _Host, sudo_user: str) -> None:
+    missing = host.tmp / "no such $(touch PWNED) folder"
+
+    result = host.run(host.connection("claude-remote", sudo_user, str(missing)))
+
+    assert f"ERROR: Cannot cd to {missing}\n" in result.stdout, result.stdout + result.stderr
+    assert "Connection failed (exit: 1)" in result.stdout
+    assert "Continuing" not in result.stdout
+    assert host.log("claude.runs") == []
+    assert not list(host.tmp.rglob("PWNED"))
+
+
+@pytest.mark.parametrize("folder", ["~", "~/project", "~someone/project"])
+@_LINGER
+def test_a_leading_tilde_means_the_target_users_home_with_sudo(
+    host: _Host, linger: str, folder: str
+) -> None:
+    host.linger = linger
+    home = _target_home(host)
+    (home / "project").mkdir()
+
+    result = host.run(host.connection(folder=folder), typed=_SHELL_THEN_QUIT)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected = home if folder == "~" else home / "project"
+    _claude_ran_in(host, expected)
+    assert host.log("shell.cwd") == [str(expected)]
+
+
+@_PATHS
+def test_the_remote_helper_takes_a_dash_folder_as_a_name(host: _Host, sudo_user: str) -> None:
+    # The fake ssh and su keep the launcher's directory, so that is "relative to".
+    folder = host.tmp / "-"
+    folder.mkdir()
+    previous = host.tmp / "previous"
+    previous.mkdir()
+    host.launcher_env = {"OLDPWD": str(previous)}
+
+    result = host.run(host.connection("claude-remote", sudo_user, "-"))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    _claude_ran_in(host, folder)
+
+
+@_PATHS
+def test_the_remote_helper_does_not_go_back_for_a_missing_dash_folder(
+    host: _Host, sudo_user: str
+) -> None:
+    previous = host.tmp / "previous"
+    previous.mkdir()
+    host.launcher_env = {"OLDPWD": str(previous)}
+
+    result = host.run(host.connection("claude-remote", sudo_user, "-"))
+
+    assert "ERROR: Cannot cd to -\n" in result.stdout, result.stdout + result.stderr
+    assert host.log("claude.runs") == []
+
+
+@pytest.mark.parametrize(
+    "sudo_user",
+    ["two words", "o'ther", "x;touch PWNED", "$(touch PWNED)", "`touch PWNED`", "a&&touch PWNED"],
+    ids=["space", "quote", "semicolon", "substitution", "backticks", "and"],
+)
+def test_a_hostile_su_user_name_is_one_argument_to_su(host: _Host, sudo_user: str) -> None:
+    result = host.run(host.connection("claude-remote", sudo_user))
+
+    argv = (host.tmp / "su.argv").read_text(encoding="utf-8").split("\0")[:-1]
+    assert argv[:3] == ["-", sudo_user, "-c"] and len(argv) == 4, argv
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not list(host.tmp.rglob("PWNED"))

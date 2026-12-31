@@ -659,3 +659,40 @@ class TestDeploymentIsDeliberatelyNotPinned:
             assert _TEST_PASSWORD not in argv, "password leaked into argv"
             # And the deployment path stays unpinned.
             assert not any("IdentitiesOnly" in a for a in argv), argv
+
+
+class TestDestinationCannotBeAnOption:
+    def test_every_deploy_argv_ends_options_before_the_destination(
+        self,
+        key_service: KeyService,
+        mock_runner: MagicMock,
+        sample_ssh_key: SshKey,
+        mock_conn: MagicMock,
+    ) -> None:
+        # Verification never matches, so all of ssh-copy-id, the manual ssh
+        # and both verifications run.
+        mock_runner.run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+        key_service.deploy(key=sample_ssh_key, connection=mock_conn)
+
+        argvs = [c.args[0] for c in mock_runner.run.call_args_list]
+        assert len(argvs) == 4
+        for argv in argvs:
+            where = argv.index("ubuntu@example.com")
+            assert argv[where - 1] == "--", argv
+
+    @pytest.mark.parametrize("field", ["host", "user"])
+    def test_a_dashed_value_is_refused_before_anything_runs(
+        self,
+        key_service: KeyService,
+        mock_runner: MagicMock,
+        sample_ssh_key: SshKey,
+        mock_conn: MagicMock,
+        field: str,
+    ) -> None:
+        setattr(mock_conn, field, "-oProxyCommand=x")
+
+        result = key_service.deploy(key=sample_ssh_key, connection=mock_conn)
+
+        assert not result.success and "must not start with '-'" in result.errors[0]
+        mock_runner.run.assert_not_called()

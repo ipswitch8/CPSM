@@ -130,15 +130,27 @@ def test_openssh_ssh_options() -> None:
 def test_openssh_remote_command() -> None:
     sb = _make_ssh("openssh")
     argv = sb.build_argv(host="h", user="u", remote_command=["bash", "-c", "uptime"])
-    assert "--" in argv
-    cmd_start = argv.index("--") + 1
-    assert argv[cmd_start:] == ["bash", "-c", "uptime"]
+    # "--" ends ssh's options, so the command follows the destination directly:
+    # a second "--" would reach the remote shell as part of the command.
+    assert argv[argv.index("--") :] == ["--", "u@h", "bash", "-c", "uptime"]
 
 
 def test_openssh_no_remote_command() -> None:
     sb = _make_ssh("openssh")
     argv = sb.build_argv(host="h", user="u")
-    assert "--" not in argv
+    assert argv[-2:] == ["--", "u@h"]
+
+
+@pytest.mark.parametrize("host, user", [("h", "-oProxyCommand=x"), ("-h", "u")])
+def test_openssh_dashed_destination_stays_behind_the_separator(host: str, user: str) -> None:
+    argv = _make_ssh("openssh").build_argv(host=host, user=user)
+    assert argv.index("--") < argv.index(f"{user}@{host}")
+
+
+@pytest.mark.parametrize("host, user", [("h", "-load"), ("-h", "-u")])
+def test_plink_refuses_a_dashed_user_or_host(host: str, user: str) -> None:
+    with pytest.raises(ValueError, match="must not start"):
+        _make_ssh("plink").build_argv(host=host, user=user)
 
 
 # ---------------------------------------------------------------------------

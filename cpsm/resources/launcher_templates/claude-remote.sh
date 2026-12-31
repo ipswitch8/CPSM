@@ -70,11 +70,15 @@ _IDENTITY_FILE={{identity_file|}}
 # the first -- a fix applied to one call site would look right and leave the
 # rest unpinned. scp accepts both -i and -o, so the same argument works there.
 _PIN_IDENTITY={{pin_identity|}}
-_ID_ARG=""
+#
+# An array, so that an identity path with spaces stays one argument.  Every
+# command line also ends the options with "--" before the destination, so that
+# a user or host starting with "-" cannot be read as an option.
+_ID_ARG=()
 if [ -n "${_IDENTITY_FILE}" ]; then
-    _ID_ARG="-i ${_IDENTITY_FILE}"
+    _ID_ARG=(-i "${_IDENTITY_FILE}")
     if [ -n "${_PIN_IDENTITY}" ]; then
-        _ID_ARG="-o IdentitiesOnly=yes ${_ID_ARG}"
+        _ID_ARG=(-o IdentitiesOnly=yes "${_ID_ARG[@]}")
     fi
 fi
 
@@ -112,10 +116,12 @@ case "${_dir}" in
         ;;
 esac
 
-cd "${_dir}" 2>/dev/null || {
+# "cd -" means the previous directory, even after "--".
+case "${_dir}" in -*) _dir="./${_dir}" ;; esac
+
+cd -- "${_dir}" 2>/dev/null || {
     echo "ERROR: Cannot cd to $1"
-    echo "Current directory: $(pwd)"
-    echo "Continuing anyway..."
+    exit 1
 }
 
 # Where the kernel's OOM-kill counter for this shell's cgroup is read from.
@@ -229,7 +235,7 @@ REMOTE_SCRIPT_EOF
 # and hands read+execute to the sudo account via the group bit.
 #
 # Group selection, in order: the group NAMED for the sudo account (the usual
-# per-user-group layout, and what an operator means by "group cur"), else that
+# per-user-group layout), else that
 # account's primary group. If neither can be applied — an unprivileged SSH user
 # cannot chgrp into a group it is not a member of — fall back to a POSIX ACL,
 # which any file OWNER may set without privileges.
@@ -239,7 +245,9 @@ REMOTE_SCRIPT_EOF
 # world-readable script on a shared host is not.
 # ---------------------------------------------------------------------------
 _secure_remote_cmd() {
-    _q_script=$(printf '%q' "${_REMOTE_SCRIPT}")
+    # _sq, not printf '%q': for a value with a newline or other control
+    # character %q writes bash's $'...' form, which a POSIX sh misreads.
+    _q_script=$(_sq "${_REMOTE_SCRIPT}")
 
     if [ -z "${_SUDO_USER}" ]; then
         # No privilege drop: the SSH user executes the helper itself, so the
@@ -248,10 +256,10 @@ _secure_remote_cmd() {
         return 0
     fi
 
-    _q_sudo=$(printf '%q' "${_SUDO_USER}")
+    _q_sudo=$(_sq "${_SUDO_USER}")
     # Single-quoted format string: $_s, $_su, $_g and $(id -gn ...) are written
     # verbatim and expand on the REMOTE host, not here. Only the two %s
-    # substitutions carry local values, and both are printf '%q'-quoted for the
+    # substitutions carry local values, and both are quoted with _sq for the
     # extra shell layer the remote login shell adds when sshd runs the command.
     printf '%s' \
         "_s=${_q_script}; _su=${_q_sudo}; chmod 0750 \"\$_s\" && { \
@@ -287,7 +295,7 @@ _connect() {
     # likeliest cause is a stale helper owned by another account that this
     # user cannot replace, which is worth seeing.
     # shellcheck disable=SC2086
-    if ! ssh ${_ID_ARG} ${_SSH_OPTIONS} "${_USER}@${_HOST}" \
+    if ! ssh "${_ID_ARG[@]}" ${_SSH_OPTIONS} -- "${_USER}@${_HOST}" \
             "rm -f ${_REMOTE_SCRIPT} 2>/dev/null || true; (umask 077; : > ${_REMOTE_SCRIPT})" \
             >/dev/null 2>&1; then
         echo "WARNING: could not pre-create ${_REMOTE_SCRIPT} on ${_HOST} with a" >&2
@@ -299,12 +307,12 @@ _connect() {
     # actually went wrong (e.g. wrong password, SSH key not deployed,
     # connection refused).
     # shellcheck disable=SC2086
-    if ! scp ${_ID_ARG} ${_SSH_OPTIONS} \
+    if ! scp "${_ID_ARG[@]}" ${_SSH_OPTIONS} -- \
             "${_REMOTE_SCRIPT}" \
             "${_USER}@${_HOST}:${_REMOTE_SCRIPT}"; then
         echo "SCP failed, falling back to SSH pipe..." >&2
         # shellcheck disable=SC2086
-        if ! ssh ${_ID_ARG} ${_SSH_OPTIONS} "${_USER}@${_HOST}" \
+        if ! ssh "${_ID_ARG[@]}" ${_SSH_OPTIONS} -- "${_USER}@${_HOST}" \
                 "umask 077; cat > ${_REMOTE_SCRIPT}" \
                 < "${_REMOTE_SCRIPT}"; then
             echo "ERROR: could not upload remote helper script to ${_USER}@${_HOST}." >&2
@@ -317,11 +325,11 @@ _connect() {
     # leave the sudo account unable to read the helper (a confusing launch
     # failure) or, worse, leave the file at whatever mode the upload produced.
     # shellcheck disable=SC2086
-    if ! ssh ${_ID_ARG} ${_SSH_OPTIONS} "${_USER}@${_HOST}" "$(_secure_remote_cmd)"; then
+    if ! ssh "${_ID_ARG[@]}" ${_SSH_OPTIONS} -- "${_USER}@${_HOST}" "$(_secure_remote_cmd)"; then
         echo "ERROR: could not secure ${_REMOTE_SCRIPT} on ${_HOST}." >&2
         # Do not run a helper we could not lock down.
         # shellcheck disable=SC2086
-        ssh ${_ID_ARG} ${_SSH_OPTIONS} "${_USER}@${_HOST}" \
+        ssh "${_ID_ARG[@]}" ${_SSH_OPTIONS} -- "${_USER}@${_HOST}" \
             "rm -f ${_REMOTE_SCRIPT}" >/dev/null 2>&1 || true
         return 1
     fi
@@ -336,7 +344,7 @@ _connect() {
         _run="su - $(_sq "${_SUDO_USER}") -c $(_sq "${_run}")"
     fi
     # shellcheck disable=SC2086
-    ssh -tt ${_ID_ARG} ${_SSH_OPTIONS} "${_USER}@${_HOST}" "${_run}"
+    ssh -tt "${_ID_ARG[@]}" ${_SSH_OPTIONS} -- "${_USER}@${_HOST}" "${_run}"
 }
 
 # ---------------------------------------------------------------------------
@@ -344,7 +352,7 @@ _connect() {
 # ---------------------------------------------------------------------------
 _cleanup_remote() {
     # shellcheck disable=SC2086
-    ssh ${_ID_ARG} ${_SSH_OPTIONS} "${_USER}@${_HOST}" \
+    ssh "${_ID_ARG[@]}" ${_SSH_OPTIONS} -- "${_USER}@${_HOST}" \
         "rm -f ${_REMOTE_SCRIPT}" 2>/dev/null || true
     rm -f "${_REMOTE_SCRIPT}" 2>/dev/null || true
 }

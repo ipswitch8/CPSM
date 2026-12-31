@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -88,6 +89,12 @@ class _Run:
         }.items():
             (self.bin / name).write_text(text, encoding="utf-8")
             (self.bin / name).chmod(0o755)
+        # The remote helper is a login shell, which rebuilds PATH and then reads
+        # this: the fake claude goes back in front, or nothing runs.
+        (tmp / ".profile").write_text(
+            f'export PATH="{self.bin}:$PATH"\n'
+            f'[ "$(command -v claude)" = "{self.bin}/claude" ] || exit 99\n'
+        )
         self.cgroup_file = tmp / "self-cgroup"
         self.cgroup_file.write_text("0::/unit.scope\n")
         self.events = tmp / "cgroups" / "unit.scope" / "memory.events"
@@ -154,6 +161,7 @@ class _Run:
             "FAKE_UPLOADED": str(self.tmp / "uploaded.sh"),
             "FAKE_SSH_KILL": "1" if self.kill_ssh else "",
         }
+        assert shutil.which("claude", path=env["PATH"]) == str(self.bin / "claude")
         return subprocess.run(
             ["bash", str(script)],
             input=typed,

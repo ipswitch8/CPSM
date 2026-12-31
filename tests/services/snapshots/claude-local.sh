@@ -59,14 +59,30 @@ _target_manager() {
     esac
 }
 
+# Sets _dir to folder $1 with a leading "~" or "~name" expanded, "~" being the
+# home $2.  The folder arrives as written (quoted), so no shell has done this.
+_expand_tilde() {
+    local name home
+    _dir=$1
+    # shellcheck disable=SC2088  # a literal "~" is what is matched
+    case "${_dir}" in
+        "~" | "~/"*) _dir="$2${_dir#"~"}" ;;
+        "~"*)
+            name=${_dir%%/*}
+            home=$(getent passwd "${name#"~"}" 2>/dev/null | cut -d: -f6)
+            [ -z "${home}" ] || _dir="${home}${_dir#"${name}"}"
+            ;;
+    esac
+}
+
 # Runs as the target user, inside the session scope.  $1 = project folder,
 # $2 = claude options.  86: OOM-killed.  87: SIGKILL, but not an OOM kill.
 _judged_claude() {
-    local before status
-    local dir="$1"
-    case "${dir}" in /*) ;; *) dir="${HOME}/${dir}" ;; esac
-    cd -- "${dir}" || {
-        echo "ERROR: Cannot cd to ${dir}"
+    local before status _dir
+    _expand_tilde "$1" "${HOME}"
+    case "${_dir}" in /*) ;; *) _dir="${HOME}/${_dir}" ;; esac
+    cd -- "${_dir}" || {
+        echo "ERROR: Cannot cd to ${_dir}"
         exit 1
     }
     before=$(_oom_kills)
@@ -93,7 +109,7 @@ _in_target_scope() {
     "${scope[@]}" --unit="cpsm-probe-$2" true >/dev/null 2>&1 || exit 85
     "${scope[@]}" --unit="$2" --description="$5" -- bash -ic "$(
         declare -p _PROC_CGROUP _CGROUP_ROOT
-        declare -f _oom_kills _was_oom_kill _judged_claude
+        declare -f _oom_kills _was_oom_kill _expand_tilde _judged_claude
     )
 _judged_claude \"\$@\"" cpsm "$6" "$7"
     local status=$?
@@ -125,7 +141,7 @@ _run_in_target_manager() {
     unit="cpsm-session-${_CONN_ID}-$(date +%s)-$$-${_ATTEMPT}"
     script="$(
         declare -p _PROC_CGROUP _CGROUP_ROOT
-        declare -f _oom_kills _was_oom_kill _judged_claude _in_target_scope
+        declare -f _oom_kills _was_oom_kill _expand_tilde _judged_claude _in_target_scope
     )
 _in_target_scope \"\$@\""
     _publish "${_uid}:${unit}"
@@ -157,7 +173,11 @@ _in_target_scope \"\$@\""
 _connect() {
     # Run claude as a child process (NOT exec) so control returns to the [r/s/q] loop on exit.
     if [ -z "${_SUDO_USER}" ]; then
-        cd "${_PROJECT_FOLDER}" || {
+        local _dir
+        _expand_tilde "${_PROJECT_FOLDER}" "${HOME}"
+        # "cd -" means the previous directory, even after "--".
+        case "${_dir}" in -*) _dir="./${_dir}" ;; esac
+        cd -- "${_dir}" || {
             echo "ERROR: Cannot cd to ${_PROJECT_FOLDER}"
             return 1
         }
@@ -183,7 +203,7 @@ _connect() {
     # arrive unexpanded, has no newline (an escaped one is dropped), and gets
     # its values as base64, which holds nothing that shell could expand.
     sudo -u "${_SUDO_USER}" -i bash -ic \
-        'd="$(printf %s "${1}" | base64 -d)"; case "${d}" in /*) ;; *) d="${HOME}/${d}" ;; esac; cd -- "${d}" || { echo "ERROR: Cannot cd to ${d}"; exit 1; }; claude $(printf %s "${2}" | base64 -d)' -- \
+        'd="$(printf %s "${1}" | base64 -d)"; case "${d}" in "~" | "~/"*) d="${HOME}${d#?}" ;; "~"*) n="${d%%/*}"; h="$(getent passwd "${n#?}" | cut -d: -f6)"; d="${h:-${HOME}/${n}}${d#"${n}"}" ;; /*) ;; *) d="${HOME}/${d}" ;; esac; cd -- "${d}" || { echo "ERROR: Cannot cd to ${d}"; exit 1; }; claude $(printf %s "${2}" | base64 -d)' -- \
         "$(printf %s "${_PROJECT_FOLDER}" | base64 | tr -d '\n')" \
         "$(printf %s "${_CLAUDE_OPTIONS}" | base64 | tr -d '\n')"
 }
@@ -245,13 +265,11 @@ while true; do
                 # With sudo_user this is still the launching user's shell: start
                 # it in the project folder if that user can get there.
                 if [ -n "${_SUDO_USER}" ]; then
-                    _dir="${_PROJECT_FOLDER}"
+                    _home=$(getent passwd "${_SUDO_USER}" 2>/dev/null | cut -d: -f6)
+                    _expand_tilde "${_PROJECT_FOLDER}" "${_home:-/nonexistent}"
                     case "${_dir}" in
                         /*) ;;
-                        *)
-                            _home=$(getent passwd "${_SUDO_USER}" 2>/dev/null | cut -d: -f6)
-                            _dir="${_home:-/nonexistent}/${_dir}"
-                            ;;
+                        *) _dir="${_home:-/nonexistent}/${_dir}" ;;
                     esac
                     cd -- "${_dir}" 2>/dev/null \
                         || echo "Note: cannot cd to ${_dir}; the shell starts in ${PWD}."

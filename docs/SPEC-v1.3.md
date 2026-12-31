@@ -200,6 +200,7 @@ launch_templates:
 - FK integrity on save (jump_host, identity_file_ref, custom_template_id, members, panes[].connection_id, default_layout_id, inherits_from, scenes.groups). `null` connection_id skips FK check.
 - jump_host chains acyclic, max depth 4.
 - Discriminated union enforced per launch_profile.
+- connections[].host, user and sudo_user may not start with `-`. The legacy importer skips such an entry and reports it.
 - viewports[].id unique within layout. panes[].connection_id unique within viewport (treating null as not-a-key).
 - Same non-null connection_id may appear across viewports/layouts (multi-group).
 - geometry_pct: 0 ≤ x,y ≤ 100; w,h > 0; x+w ≤ 100; y+h ≤ 100.
@@ -276,7 +277,7 @@ group_folders: [Archive]
 
 Main window: menu bar / toolbar / sidebar tree (with profile icons 🔗💻⌨$⚙) / tabbed main content (Connections, Groups, Layouts, Screen Map, Active Sessions) / inspector dock / status bar.
 
-Dialogs: dlg_welcome, dlg_import_preview, dlg_reimport_merge, dlg_connection_editor, dlg_group_editor, dlg_layout_editor, dlg_ssh_key_manager, dlg_generate_key, dlg_deploy_key, dlg_settings, dlg_launcher_templates, dlg_drop_disambiguation, dlg_validation_errors, dlg_about, dlg_confirm_destroy, dlg_launch_progress.
+Dialogs: dlg_welcome, dlg_import_preview, dlg_reimport_merge, dlg_connection_editor, dlg_group_editor, dlg_layout_editor, dlg_ssh_key_manager, dlg_generate_key, dlg_deploy_key, dlg_settings, dlg_launcher_templates, dlg_drop_disambiguation, dlg_validation_errors, dlg_about, dlg_confirm_destroy, dlg_launch_progress, dlg_config_load_error.
 
 Selenium: every interactive widget gets stable `setObjectName()` from domain id (never positional indexes); `setAccessibleName()`, `setAccessibleDescription()`. CI lint enforces.
 
@@ -284,7 +285,9 @@ Shortcuts: Ctrl+N new conn, Ctrl+Shift+N new group, Ctrl+S save, Ctrl+O open, Ct
 
 ## 4. YAML Editor
 
-ruamel.yaml round-trip (typ='rt'). Pydantic v2 discriminated union on launch_profile. Atomic writes. Comments preserved. First-run welcome offers Import / Empty / Open. Import never modifies source `.claude-projects.yaml`. Re-import shows three-way merge: File → Import into an existing config opens `dlg_reimport_merge` and applies the per-connection decisions via `cpsm.data.reimport.apply_reimport` (Update takes only legacy-owned fields and keeps `folder` and other CPSM-only data; groups, layouts, keys, settings and folders are never overwritten); the live config is never replaced wholesale.
+ruamel.yaml round-trip (typ='rt'). Pydantic v2 discriminated union on launch_profile. Atomic writes. Comments preserved. First-run welcome offers Import / Empty / Open. Import never modifies source `.claude-projects.yaml`. Re-import shows three-way merge: File → Import into an existing config opens `dlg_reimport_merge` and applies the per-connection decisions via `cpsm.data.reimport.apply_reimport` (Update takes only legacy-owned fields and keeps `folder` and other CPSM-only data; groups, layouts, keys, settings and folders are never overwritten); the live config is never replaced wholesale. Entries the importer skips are listed with their reasons after a first-run import and File → Import.
+
+Only a missing config file is a first run. One that exists but cannot be loaded opens `dlg_config_load_error`, which lists the problems and offers Quit (default) or Back up and start fresh; the latter writes and verifies `<name>.<timestamp>.bak` beside the file before the Welcome dialog. `cpsm import --force` over such a file makes the same backup first and prints its path; if the backup fails, nothing is overwritten.
 
 Connection Editor field set adapts to selected `launch_profile` (per §2.3). Switching profile clears now-forbidden fields with confirm. "Test Connection" runs `ssh -o BatchMode=yes -o ConnectTimeout=5 user@host true` for remote profiles, `Path.is_dir()` for local, renders preview for custom.
 
@@ -470,7 +473,7 @@ All queries use `-F` pipe-delimited format strings; fields holding text a user o
 
 #### Sessions run as another user (`claude-local` with `sudo_user`, Linux)
 
-- Only the target changes into `project_folder`, on both paths below; the launching user need not be able to enter it. A relative folder is under the target's home. If the target cannot enter it, the launcher prints `ERROR: Cannot cd to …` and does not start claude. (A leading `~` is not expanded.) `[s]hell` at the reconnect prompt is still the launching user's shell: it starts in the folder if that user can enter it, else where the launcher is, with a note.
+- Only the target changes into `project_folder`, on both paths below; the launching user need not be able to enter it. A relative folder is under the target's home. If the target cannot enter it, the launcher prints `ERROR: Cannot cd to …` and does not start claude. A leading `~` or `~name` is expanded (`~` is the target's home). `[s]hell` at the reconnect prompt is still the launching user's shell: it starts in the folder if that user can enter it, else where the launcher is, with a note.
 - When CPSM isolates sessions, the launcher uses the target's own service manager if `loginctl show-user` reports `Linger=yes`, `user@<uid>.service` is active and the login shell is `bash`, `sh`, `dash`, `zsh` or `ksh`: `sudo -u <user> -H <login shell> -c …`, which starts that shell again as a login shell, goes to the target's home, exports `XDG_RUNTIME_DIR=/run/user/<uid>`, probes `systemd-run --user --scope`, then runs claude in `cpsm-session-<id>-…scope` in that manager's `cpsm.slice` with the session caps and `OOMPolicy=continue`. Folder, options and names are passed as positional arguments. It is one `sudo` call, and runs the same program with the same leading `-c` as `sudo -i`.
 - `sudo -i` builds a new environment whatever sudoers says, but plain `sudo -u` passes the caller's on under `Defaults !env_reset`. The launcher therefore starts that one `sudo` under `env -i` with only `SHELL` (the target's), `DISPLAY`, `PATH`, `TERM`, `LANG`, `LANGUAGE`, `LC_*`, `LINGUAS`, `TZ` and the other default `env_keep`/`env_check` names, so no other exported variable (API keys, agent sockets) reaches the target. Known difference: names a site adds to `env_keep` reach the session through `sudo -i` only.
 - Otherwise it runs `sudo -u <user> -i` inside the launching-side scope, prints why, and the UI shows "charged to the launching user". `sudo -i` joins the command into one string for the target's login shell and puts a backslash before every character except letters, digits, `_`, `-` and `$` (sudo(8)), so a plain `$1` is expanded by that login shell, where it is empty. The script therefore uses only `${..}` and `$(..)`, has no newline, and receives the folder and options base64-encoded. Releases up to 0.3.0 used `$1` and `$2`, so the target ran `cd "" && claude`: with bash 5.2 or older claude started in the target's home without its options, and with bash 5.3 or newer `cd ""` fails and claude did not start (`docs/SESSION-SCOPE-ISOLATION.md`).
@@ -541,7 +544,7 @@ world-readable, but it is not zero group exposure.
 
 Detection via `sys.platform`. Multiplexer auto-discovery: Linux=tmux only; Windows=itmux→PSMUX→WSL-tmux (advisory).
 
-Paths via pathlib.Path. Config: $XDG_CONFIG_HOME/cpsm/.cpsm.yaml or %APPDATA%\cpsm\.cpsm.yaml; ~/.cpsm.yaml fallback. Local project_folder validated as dir at save; remote validated at launch.
+Paths via pathlib.Path. Config: $XDG_CONFIG_HOME/cpsm/.cpsm.yaml or %APPDATA%\cpsm\.cpsm.yaml; ~/.cpsm.yaml fallback. Local project_folder validated as dir at save; remote validated at launch. The built-in launchers expand a leading `~` or `~name` in project_folder (not `$VAR`), and if the folder cannot be entered they print a message naming it and start nothing.
 
 Terminal launcher with geometry: wezterm/alacritty/kitty/konsole/xterm/gnome-terminal (via wmctrl fallback) on Linux; wt.exe/pwsh on Windows.
 

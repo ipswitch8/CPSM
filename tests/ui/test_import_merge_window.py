@@ -17,6 +17,7 @@ from cpsm.data.repository import CpsmRepository
 from cpsm.data.schema import (
     ClaudeRemoteConnection,
     CpsmDocument,
+    CustomConnection,
     GeometryPct,
     Group,
     Monitor,
@@ -111,6 +112,10 @@ def env(qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Env:  # type
     monkeypatch.setattr(
         QMessageBox, "warning", lambda *a, **kw: pytest.fail(f"unexpected warning: {a}")
     )
+    # A dialog no test asked for would wait for a click for ever.
+    monkeypatch.setattr(
+        ReimportMergeDialog, "exec", lambda self: pytest.fail("merge dialog not expected")
+    )
     return e
 
 
@@ -191,3 +196,199 @@ def test_import_without_existing_config_still_writes_fresh(
     )
     win._on_import_action()
     assert {c.id for c in repo.load(cfg).connections} == {"alpha", "beta"}
+
+
+def _choose_update(monkeypatch: pytest.MonkeyPatch, env: _Env) -> None:
+    _accept(monkeypatch, env)
+    monkeypatch.setattr(
+        ReimportMergeDialog, "merge_decisions", property(lambda self: {"alpha": "update"})
+    )
+
+
+def test_updating_a_custom_connection_with_no_port_succeeds(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    custom = CustomConnection(
+        id="alpha", launch_profile="custom", custom_template_id="tmpl", folder="Prod"
+    )
+    env.win.load_document(env.win._document.model_copy(update={"connections": [custom]}))
+    _choose_update(monkeypatch, env)
+
+    env.win._on_import_action()  # the fixture fails the test on any warning
+
+    [alpha] = CpsmRepository().load(env.cfg).connections
+    assert (alpha.launch_profile, alpha.host, alpha.port) == (
+        "claude-remote",
+        "new.example.com",
+        22,
+    )
+    assert alpha.folder == "Prod"
+    assert env.win.statusBar().currentMessage().startswith("Merged import from ")
+
+
+def test_a_merge_failure_names_the_connection_and_field_but_no_value(
+    env: _Env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A connection that does not validate, as one edited in memory could be.
+    broken = env.win._document.connections[0].model_copy(update={"port": "Hunter2SECRET"})
+    env.win._document = env.win._document.model_copy(update={"connections": [broken]})
+    before = env.cfg.read_bytes()
+    warnings: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: warnings.append(text))
+    _choose_update(monkeypatch, env)
+
+    env.win._on_import_action()
+
+    [message] = warnings
+    for text in (message, caplog.text):
+        assert "alpha" in text and "port" in text and "valid integer" in text
+        assert "SECRET" not in text
+    assert "could not be read" not in message and env.cfg.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "error, shown",
+    [
+        (RuntimeError("Hunter2SECRET"), "RuntimeError"),
+        (PermissionError(13, "Permission denied"), "Permission denied"),
+    ],
+    ids=["other", "os"],
+)
+def test_a_save_failure_is_reported_as_a_save_failure_without_values(
+    env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+    shown: str,
+) -> None:
+    warnings: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        QMessageBox, "warning", lambda parent, title, text: warnings.append((title, text))
+    )
+    monkeypatch.setattr(env.win._services.repository, "save", MagicMock(side_effect=error))
+    _accept(monkeypatch, env)
+
+    env.win._on_import_action()
+
+    # Loading the merged config saves too (it adds missing layouts), so there
+    # can be more than one report; all of them must be save failures.
+    assert warnings and {title for title, _ in warnings} == {"Save Failed"}
+    assert all(shown in message for _, message in warnings) and shown in caplog.text
+    assert "SECRET" not in str(warnings) + caplog.text
+    assert not env.win.statusBar().currentMessage().startswith("Merged import")
+
+
+@pytest.mark.parametrize("fails", [True, False], ids=["save-fails", "save-works"])
+def test_save_says_saved_only_when_it_saved(
+    env: _Env, monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    titles: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: titles.append(title))
+    if fails:
+        error = PermissionError(13, "Permission denied")
+        monkeypatch.setattr(env.win._services.repository, "save", MagicMock(side_effect=error))
+    env.win.statusBar().clearMessage()
+
+    env.win._on_save_config_action()
+
+    assert titles == (["Save Failed"] if fails else [])
+    assert env.win.statusBar().currentMessage().startswith("Saved to ") is not fails
+
+
+@pytest.mark.parametrize(
+    "broken, doing",
+    [
+        ("cpsm.ui.dialogs.import_skipped.show_skipped_entries", "show the skipped entries"),
+        ("cpsm.ui.dialogs.reimport_merge.ReimportMergeDialog.__init__", "show the merge choices"),
+        ("cpsm.ui.dialogs.reimport_merge.ReimportMergeDialog.exec", "show the merge choices"),
+    ],
+    ids=["skipped-list", "dialog-build", "dialog-run"],
+)
+def test_a_failure_after_reading_is_not_reported_as_unreadable(
+    env: _Env, monkeypatch: pytest.MonkeyPatch, broken: str, doing: str
+) -> None:
+    messages: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: messages.append(text))
+
+    def explode(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("Hunter2SECRET")
+
+    monkeypatch.setattr(broken, explode)
+
+    env.win._on_import_action()
+
+    [message] = messages
+    assert f"Could not {doing}" in message and "RuntimeError" in message
+    assert "read" not in message and "SECRET" not in message
+
+
+@pytest.mark.parametrize("has_config", [True, False], ids=["merge", "fresh"])
+def test_the_window_import_logs_a_reused_anchor_once(
+    env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    has_config: bool,
+) -> None:
+    env.legacy.write_text(_LEGACY + "x: [&a 1, &a 2]\n", encoding="utf-8")
+    if not has_config:
+        env.win._document = CpsmDocument()
+        env.win._services.config_path = tmp_path / "new.yaml"
+        env.win._services.config.load.side_effect = lambda path: CpsmRepository().load(path)
+    _accept(monkeypatch, env)
+
+    env.win._on_import_action()
+
+    logged = [r.getMessage() for r in caplog.records if "anchor" in r.getMessage()]
+    assert logged == ["the file uses a reused YAML anchor"]
+
+
+def _no_config_yet(env: _Env, path: Path) -> None:
+    env.win._document = CpsmDocument()
+    env.win._services.config_path = path
+
+
+def _warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: shown.append(text))
+    return shown
+
+
+@pytest.mark.parametrize("has_config", [True, False], ids=["merge", "fresh"])
+def test_an_unparseable_legacy_file_shows_and_logs_no_values(
+    env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    has_config: bool,
+) -> None:
+    env.legacy.write_text("projects: !!int Hunter2SECRET\n", encoding="utf-8")
+    if not has_config:
+        _no_config_yet(env, tmp_path / "new.yaml")
+    shown = _warnings(monkeypatch)
+
+    env.win._on_import_action()
+
+    [message] = shown
+    assert "Could not read the legacy file" in message and "ValueError" in message
+    assert "SECRET" not in message + caplog.text
+
+
+def test_a_new_config_that_fails_to_load_shows_and_logs_no_values(
+    env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+) -> None:
+    _no_config_yet(env, tmp_path / "new.yaml")
+    env.win._services.config.load.side_effect = ValueError("Hunter2SECRET")
+    shown = _warnings(monkeypatch)
+
+    env.win._on_import_action()
+
+    [message] = shown
+    assert "Could not load the new config" in message and "ValueError" in message
+    assert "SECRET" not in message + caplog.text
+    # The log still says where it happened.
+    assert "Traceback" not in caplog.text and 'File "' in caplog.text
+    assert "in _on_import_action" in caplog.text

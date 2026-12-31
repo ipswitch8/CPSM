@@ -29,12 +29,12 @@ from __future__ import annotations
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import tempfile
 import textwrap
 import types
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -46,6 +46,7 @@ from cpsm.services.template_service import (
     _ssh_option_values,
 )
 from tests.bash_utils import BASH
+from tests.fake_net import path_preamble, read_calls, write_executable, write_fake_net
 
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
@@ -1104,21 +1105,36 @@ class TestBashSyntax:
 # ---------------------------------------------------------------------------
 
 
-def _run_sandboxed(script: str, sentinel_paths: list[str]) -> subprocess.CompletedProcess[str]:
-    """Write *script* to a temp file and execute it under bash with stub functions.
+class _Sandboxed(NamedTuple):
+    result: subprocess.CompletedProcess[str]
+    calls: list[list[str]]  # what the fake ssh and scp were handed
+    ssh_path: str  # what "command -v ssh" said inside the sandbox
+    fake_dir: str  # the name of the directory holding the fakes
 
-    A preamble is prepended that stubs out ``claude``, ``sudo``, ``ssh``, and
-    ``scp`` so the script terminates quickly without requiring real binaries.
+
+def _run_sandboxed(
+    script: str,
+    *,
+    remote_home: Path | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> _Sandboxed:
+    """Execute *script* under bash with stubs for everything that leaves it.
+
+    ``ssh`` and ``scp`` are fake executables first on ``PATH``
+    (:mod:`tests.fake_net`): ``exec ssh`` would bypass a shell function and run
+    the real one.  With *remote_home* the fake ssh also runs the remote command
+    there, as sshd would.  ``claude`` is a fake executable too, and the script
+    does not start unless all three resolve to the fakes.  ``sudo`` is stubbed by
+    a function and, for ``env ... sudo``, by an executable.  ``HOME`` is empty
+    but for the same ``PATH`` setup, so that no startup file of the person running
+    the tests can put a real program back in front.
 
     stdin is fed ``q\\n`` so that the [r/s/q] reconnect loop receives ``q`` as
-    the first ``read -n 1`` call and exits cleanly.  The script is run with a
-    short timeout.
+    the first ``read -n 1`` call and exits cleanly.
     """
     preamble = textwrap.dedent(
         """\
-        # Sandbox stubs — replace real binaries so the script exits quickly.
         echo cpsm-sandbox-ran
-        claude() { echo "stub-claude $*"; return 0; }
         sudo() {
             # Emulate: sudo -u <user> -i bash -ic '<body>' -- <args...>
             # Skip option flags; when we hit 'bash' execute the remaining argv.
@@ -1132,41 +1148,61 @@ def _run_sandboxed(script: str, sentinel_paths: list[str]) -> subprocess.Complet
             done
             return 0
         }
-        ssh() {
-            # Ignore all ssh calls — we only care about local-side execution.
-            return 0
-        }
-        scp() { return 0; }
-        export -f claude sudo ssh scp
+        export -f sudo
         """
     )
 
-    # Write rendered script to a NamedTemporaryFile so bash can execute it.
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".sh", delete=False, encoding="utf-8", newline="\n"
-    ) as fh:
-        fh.write(preamble)
-        fh.write("\n")
-        fh.write(script)
-        script_path = fh.name
-
-    try:
+    with tempfile.TemporaryDirectory(prefix="cpsm-sandbox-") as tmp:
+        bindir = Path(tmp) / "fakebin"
+        bindir.mkdir()
+        log = Path(tmp) / "calls.log"
+        resolved = Path(tmp) / "ssh.path"
+        write_fake_net(bindir, log)
+        write_executable(bindir / "sudo", "#!/bin/bash\nexit 0\n")
+        home = Path(tmp) / "home"
+        home.mkdir()
+        for name in (".bashrc", ".profile"):
+            (home / name).write_text(path_preamble(bindir), encoding="utf-8", newline="\n")
+        script_path = Path(tmp) / "script.sh"
+        script_path.write_text(
+            preamble
+            + path_preamble(bindir)
+            + f"command -v ssh > {shlex.quote(resolved.as_posix())}\n"
+            + script,
+            encoding="utf-8",
+            newline="\n",
+        )
+        env = dict(os.environ, HOME=home.as_posix())
+        env.pop("TMUX_PANE", None)
+        env.pop("CPSM_FAKE_REMOTE_HOME", None)
+        env.pop("CPSM_FAKE_REMOTE_SHELL", None)
+        env.pop("CPSM_FAKE_SSH_FAILS", None)
+        env.pop("CPSM_FAKE_SCP_STATUS", None)
+        env.update(extra_env or {})
+        if remote_home is not None:
+            env["CPSM_FAKE_REMOTE_HOME"] = remote_home.as_posix()
         result = subprocess.run(
-            [BASH, script_path],
+            [BASH, script_path.as_posix()],
             # Feed 'q\n' so the [r/s/q] loop's `read -n 1` gets 'q' and exits.
             input="q\n",
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=5,
+            timeout=60,
+            env=env,
+            cwd=tmp,
+            start_new_session=True,
         )
-    finally:
-        os.unlink(script_path)
-
-    # Without this, a bash that never ran the script would pass every
-    # "nothing was injected" assertion.
-    assert "cpsm-sandbox-ran" in result.stdout, result.stderr
-    return result
+        # Without this, a bash that never ran the script would pass every
+        # "nothing was injected" assertion.
+        assert "cpsm-sandbox-ran" in result.stdout, result.stderr
+        assert result.returncode != 99, "the fake ssh/scp/claude were not first on PATH"
+        return _Sandboxed(
+            result,
+            read_calls(log),
+            resolved.read_text(encoding="utf-8").strip(),
+            bindir.name,
+        )
 
 
 # Forward slashes, so bash and Python name the same directory on every platform.
@@ -1229,7 +1265,7 @@ class TestActualInjection:
         rendered = svc.render("claude-local", conn)
 
         try:
-            _run_sandboxed(rendered, sentinels)
+            _run_sandboxed(rendered)
             for sentinel in sentinels:
                 assert not Path(sentinel).exists(), (
                     f"Injection sentinel {sentinel!r} was created — "
@@ -1249,7 +1285,7 @@ class TestActualInjection:
         rendered = svc.render("claude-local", conn)
 
         try:
-            _run_sandboxed(rendered, sentinels)
+            _run_sandboxed(rendered)
             for sentinel in sentinels:
                 assert not Path(sentinel).exists(), (
                     f"Injection sentinel {sentinel!r} was created — "
@@ -1258,22 +1294,24 @@ class TestActualInjection:
         finally:
             _cleanup_sentinels(sentinels)
 
-    def test_ssh_shell_no_injection(self) -> None:
-        """ssh-shell: malicious project_folder must not execute on the local side."""
+    def test_ssh_shell_no_injection(self, tmp_path: Path) -> None:
+        """ssh-shell: a malicious project_folder runs neither here nor remotely."""
         pid = os.getpid()
         sentinel = f"{_TMP}/cpsm-pwn-ssh-shell-{pid}"
         _cleanup_sentinels([sentinel])
 
         svc = TemplateService()
-        conn = _make_ssh_shell_conn(
-            project_folder=f"/tmp/safe; touch {sentinel}",
-        )
+        folder = f"/tmp/safe $(touch {sentinel}); touch {sentinel}"
+        conn = _make_ssh_shell_conn(project_folder=folder)
         rendered = svc.render("ssh-shell", conn, settings=_make_settings())
 
-        # ssh-shell uses `exec ssh ...` so the sandbox ssh stub terminates the
-        # script before any injection could happen on the local side.
         try:
-            _run_sandboxed(rendered, [sentinel])
+            run = _run_sandboxed(rendered, remote_home=tmp_path)
+            assert run.ssh_path.endswith(f"/{run.fake_dir}/ssh"), run.ssh_path
+            assert [call[0] for call in run.calls] == ["ssh"], run.calls
+            assert "ops@bastion.example.com" in run.calls[0]
+            # The remote side got as far as refusing the folder, by its name.
+            assert f"ERROR: Cannot cd to {folder}" in run.result.stdout, run.result.stderr
             assert not Path(sentinel).exists(), (
                 f"Injection sentinel {sentinel!r} was created — "
                 "shell injection succeeded in ssh-shell rendered script!"
@@ -1302,7 +1340,8 @@ class TestActualInjection:
         )
 
         try:
-            _run_sandboxed(rendered, [sentinel])
+            run = _run_sandboxed(rendered)
+            assert {call[0] for call in run.calls} == {"ssh", "scp"}, run.calls
             assert not Path(sentinel).exists(), (
                 f"Injection sentinel {sentinel!r} was created — "
                 "the claude-remote heredoc performed parameter expansion!"
@@ -1319,70 +1358,15 @@ class TestActualInjection:
 def _capture_ssh_argv(script: str) -> list[list[str]]:
     """Run *script* and return the argv of every ssh/scp invocation it makes.
 
-    Uses fake ssh/scp EXECUTABLES placed early on PATH, deliberately not the
-    exported shell functions :func:`_run_sandboxed` uses.  ssh-shell.sh runs
-    ``exec ssh ...``, and ``exec`` bypasses shell functions to execute a real
-    binary — so a function stub is never called, the harness records nothing,
-    and every assertion made against it is vacuously true.  Measured: with
-    function stubs, ssh-shell recorded 0 invocations while claude-remote
-    recorded 5.
+    Uses the fake ssh/scp executables of :mod:`tests.fake_net`.  ssh-shell.sh
+    runs ``exec ssh ...``, and ``exec`` bypasses shell functions to execute a
+    real binary — so a function stub is never called, the harness records
+    nothing, and every assertion made against it is vacuously true.
 
-    A fake binary is also the more faithful test: it observes exactly the argv
-    a real ssh would have been handed.
-
-    Returns one token list per invocation, in call order.
+    Returns ``[program, argument, ...]`` per invocation, in call order, with
+    each argument exactly as handed over, newlines and all.
     """
-    bindir = tempfile.mkdtemp(prefix="cpsm-fakebin-")
-    log_path = os.path.join(bindir, "calls.log")
-    for name in ("ssh", "scp"):
-        stub = os.path.join(bindir, name)
-        with open(stub, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write("#!/bin/bash\n")
-            fh.write(f'printf "%s " "{name}" >> {shlex.quote(log_path)}\n')
-            fh.write(f'printf "%s " "$@" >> {shlex.quote(log_path)}\n')
-            fh.write(f'printf "\\n" >> {shlex.quote(log_path)}\n')
-            fh.write("exit 0\n")
-        os.chmod(stub, 0o755)
-
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".sh", delete=False, encoding="utf-8", newline="\n"
-    ) as fh:
-        # claude/sudo stay function stubs: they are only ever called normally,
-        # never via exec.
-        fh.write("claude() { return 0; }\nsudo() { return 0; }\n")
-        fh.write("export -f claude sudo\n")
-        # Put the fakes first from inside bash too: Git for Windows' bash.exe
-        # places its own directories, with a real ssh, ahead of the inherited
-        # PATH.  cygpath turns "C:\\..." into a form PATH can hold.
-        fh.write(f"_fakes={shlex.quote(bindir)}\n")
-        fh.write('if command -v cygpath >/dev/null; then _fakes=$(cygpath -u "$_fakes"); fi\n')
-        fh.write('PATH="$_fakes:$PATH"\n\n')
-        fh.write(script)
-        script_path = fh.name
-
-    env = dict(os.environ)
-    env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
-    try:
-        subprocess.run(
-            [BASH, script_path],
-            # The [r/s/q] reconnect loop's `read -n 1` needs a 'q' to exit.
-            input="q\n",
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=10,
-            env=env,
-        )
-        if not os.path.exists(log_path):
-            return []
-        with open(log_path, encoding="utf-8") as fh:
-            return [ln.split() for ln in fh.read().splitlines() if ln.strip()]
-    finally:
-        try:
-            os.unlink(script_path)
-        except OSError:
-            pass
-        shutil.rmtree(bindir, ignore_errors=True)
+    return _run_sandboxed(script).calls
 
 
 class TestIdentitiesOnlyPinning:
@@ -1514,6 +1498,62 @@ class TestIdentitiesOnlyPinning:
         assert calls, "no ssh invocation was recorded — the stub never fired"
         for argv in calls:
             assert "IdentitiesOnly=yes" in argv, argv
+
+
+# What makes claude-remote take each of its ssh/scp call sites.
+_UPLOAD_PATHS = {
+    "uploaded": {},
+    "scp-fails": {"CPSM_FAKE_SCP_STATUS": "1"},
+    "cannot-secure": {"CPSM_FAKE_SSH_FAILS": "chmod 0750"},
+}
+
+
+def _ssh_calls(profile: str, how: str, **fields: str) -> list[list[str]]:
+    make = _make_ssh_shell_conn if profile == "ssh-shell" else _make_remote_conn
+    conn = make()
+    for name, value in fields.items():
+        setattr(conn, name, value)
+    rendered = TemplateService().render(profile, conn, settings=_make_settings())
+    calls = _run_sandboxed(rendered, extra_env=_UPLOAD_PATHS[how]).calls
+    expected = {"uploaded": 5, "scp-fails": 6, "cannot-secure": 5}
+    assert len(calls) == (1 if profile == "ssh-shell" else expected[how]), calls
+    return calls
+
+
+_LAUNCHES = [
+    ("ssh-shell", "uploaded"),
+    *(("claude-remote", how) for how in _UPLOAD_PATHS),
+]
+
+
+@pytest.mark.parametrize(("profile", "how"), _LAUNCHES)
+class TestSshArguments:
+    """What ssh and scp are handed, argument by argument, at every call site."""
+
+    @pytest.mark.parametrize("field", ["user", "host"])
+    def test_the_destination_cannot_be_an_option(self, profile: str, how: str, field: str) -> None:
+        """Even for a value that did not come through the schema."""
+        hostile = "-oProxyCommand=touch PWNED"
+
+        calls = _ssh_calls(profile, how, **{field: hostile})
+
+        for program, *arguments in calls:
+            end = arguments.index("--")
+            assert not any(hostile in option for option in arguments[:end]), arguments
+            # scp names its local file between "--" and the destination.
+            assert hostile in arguments[end + (1 if program == "ssh" else 2)], arguments
+
+    @pytest.mark.parametrize(
+        "path", ["/home/alice/my keys/id key", "-dash key"], ids=["spaces", "dash"]
+    )
+    def test_the_identity_path_is_one_argument(self, profile: str, how: str, path: str) -> None:
+        calls = _ssh_calls(profile, how, identity_file=path)
+
+        for _program, *arguments in calls:
+            options = arguments[: arguments.index("--")]
+            at = options.index("-i")
+            assert options[at + 1] == path, arguments
+            assert options[at - 2 : at] == ["-o", "IdentitiesOnly=yes"], arguments
 
 
 class TestSshOptionValues:

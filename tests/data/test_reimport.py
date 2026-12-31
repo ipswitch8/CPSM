@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import warnings
+
 import pytest
 
+from cpsm.data.load_errors import ReimportError
 from cpsm.data.reimport import apply_reimport
 from cpsm.data.schema import (
     ClaudeLocalConnection,
@@ -275,3 +278,54 @@ def test_inputs_not_mutated(existing: CpsmDocument, source: CpsmDocument) -> Non
     out.connections[0].host = "mutated"
     out.groups[0].members.append("zzz")
     assert existing.model_dump() == before_e
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [
+        {"launch_profile": "custom", "custom_template_id": "tmpl"},
+        {"launch_profile": "claude-local", "project_folder": "/srv"},
+        {"launch_profile": "ssh-shell", "host": "h.example.com", "user": "u"},
+        {"launch_profile": "local-shell", "project_folder": "/srv"},
+    ],
+    ids=lambda fields: fields["launch_profile"],
+)
+def test_updating_a_minimal_connection_of_any_profile_succeeds(existing: dict) -> None:
+    before = CpsmDocument.model_validate({"connections": [{"id": "alpha", **existing}]})
+    source = CpsmDocument.model_validate(
+        {
+            "connections": [
+                {
+                    "id": "alpha",
+                    "launch_profile": "claude-remote",
+                    "host": "new.example.com",
+                    "user": "deploy",
+                    "project_folder": "/srv/alpha",
+                }
+            ]
+        }
+    )
+
+    [alpha] = apply_reimport(before, source, {"alpha": "update"}).connections
+
+    assert (alpha.launch_profile, alpha.host, alpha.port) == (
+        "claude-remote",
+        "new.example.com",
+        22,
+    )
+
+
+def test_a_failed_merge_warns_about_no_value() -> None:
+    """``model_dump`` warns about a mistyped field and quotes it, unless told not to."""
+    existing = CpsmDocument.model_validate(
+        {"connections": [{"id": "alpha", "launch_profile": "local-shell", "project_folder": "/s"}]}
+    )
+    broken = existing.connections[0].model_copy(update={"env": "Hunter2SECRET"})
+    existing = existing.model_copy(update={"connections": [broken]})
+
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        with pytest.raises(ReimportError):
+            apply_reimport(existing, existing.model_copy(deep=False), {"alpha": "update"})
+
+    assert not [str(w.message) for w in seen if "SECRET" in str(w.message)]

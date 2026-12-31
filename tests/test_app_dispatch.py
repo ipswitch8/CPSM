@@ -466,7 +466,7 @@ def test_a_save_failure_is_shown_literally(qapp, monkeypatch, tmp_path) -> None:
     window._save_document()
 
     (text,) = shown
-    assert _rendered(text) == _MARKUP
+    assert _rendered(text) == "Could not save the config:\n\nOSError: " + _MARKUP
     window.close()
 
 

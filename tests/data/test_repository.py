@@ -18,8 +18,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from cpsm.data.repository import CpsmRepository, resolve_config_path
+from cpsm.data.repository import CpsmRepository, back_up_file, resolve_config_path
 from cpsm.data.schema import CpsmDocument
 
 # ---------------------------------------------------------------------------
@@ -484,3 +485,104 @@ class TestMigrations:
             assert doc["schema_version"] == 2
         finally:
             mig_module.MIGRATIONS[:] = original
+
+
+def test_a_rejected_load_leaves_nothing_to_save_into(tmp_path) -> None:
+    good, bad = tmp_path / "good.yaml", tmp_path / "bad.yaml"
+    good.write_text("schema_version: 1\n", encoding="utf-8")
+    bad.write_text("schema_version: 1\nnot_a_key: 1\n", encoding="utf-8")
+    repo = CpsmRepository()
+    document = repo.load(good)
+
+    with pytest.raises(ValidationError):
+        repo.load(bad)
+    repo.save(document)
+
+    assert bad.read_text(encoding="utf-8") == "schema_version: 1\nnot_a_key: 1\n"
+    assert "not_a_key" not in good.read_text(encoding="utf-8")
+
+
+def test_back_up_file_never_replaces_an_earlier_backup(tmp_path) -> None:
+    original = tmp_path / "cpsm.yaml"
+    original.write_bytes(b"one\r\n")
+    first = back_up_file(original)
+    original.write_bytes(b"two\n")
+    second = back_up_file(original)
+
+    assert first != second and first.parent == second.parent == tmp_path
+    assert (first.read_bytes(), second.read_bytes()) == (b"one\r\n", b"two\n")
+    assert first.name.startswith("cpsm.yaml.") and first.suffix == ".bak"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_back_up_file_is_owner_only_from_the_moment_it_exists(tmp_path, monkeypatch) -> None:
+    original = tmp_path / "cpsm.yaml"
+    original.write_bytes(b"one\n")
+    original.chmod(0o644)
+    created: list[tuple[int, int]] = []
+    real_open = os.open
+
+    def spy(path, flags, mode=0o777, **kwargs):
+        fd = real_open(path, flags, mode, **kwargs)
+        if str(path).endswith(".bak"):
+            created.append((flags, os.fstat(fd).st_mode & 0o777))
+        return fd
+
+    monkeypatch.setattr(os, "open", spy)
+    previous = os.umask(0)
+    try:
+        backup = back_up_file(original)
+    finally:
+        os.umask(previous)
+
+    [(flags, mode_at_creation)] = created
+    assert mode_at_creation == 0o600
+    assert backup.stat().st_mode & 0o777 == 0o600
+    assert flags & os.O_EXCL and flags & os.O_CREAT and flags & os.O_NOFOLLOW
+    assert backup.read_bytes() == b"one\n"
+
+
+def test_back_up_file_gets_the_windows_owner_only_acl(tmp_path, monkeypatch) -> None:
+    original = tmp_path / "cpsm.yaml"
+    original.write_bytes(b"password: kept\n")
+    win32security = object()
+    applied: list[tuple[Path, object, int]] = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "win32security", win32security)
+    monkeypatch.setattr(
+        "cpsm.data.repository._set_owner_only_acl_windows",
+        lambda path, module: applied.append((path, module, path.stat().st_size)),
+    )
+
+    backup = back_up_file(original)
+
+    # Applied while the copy was still empty, so its content was never exposed.
+    assert applied == [(backup, win32security, 0)]
+    assert backup.read_bytes() == b"password: kept\n"
+
+
+def test_back_up_file_reports_a_failed_windows_acl_as_oserror(tmp_path, monkeypatch) -> None:
+    original = tmp_path / "cpsm.yaml"
+    original.write_bytes(b"one\n")
+
+    def refuse(path, module):
+        raise RuntimeError("access denied")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "win32security", object())
+    monkeypatch.setattr("cpsm.data.repository._set_owner_only_acl_windows", refuse)
+
+    with pytest.raises(OSError, match="access denied"):
+        back_up_file(original)
+
+
+def test_back_up_file_verifies_the_copy(tmp_path, monkeypatch) -> None:
+    original = tmp_path / "cpsm.yaml"
+    original.write_bytes(b"one\n")
+    read_bytes = Path.read_bytes
+    monkeypatch.setattr(
+        Path, "read_bytes", lambda p: b"short" if p.suffix == ".bak" else read_bytes(p)
+    )
+
+    with pytest.raises(OSError, match="does not match"):
+        back_up_file(original)

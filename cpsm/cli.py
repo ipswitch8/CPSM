@@ -267,6 +267,27 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _unloadable_message(config_path: Path | None, error: Exception) -> str:
+    """The readable problem list for a config that exists but cannot be loaded."""
+    from cpsm.data.load_errors import describe_load_error, safe_text
+    from cpsm.data.repository import resolve_config_path
+
+    path = resolve_config_path(config_path)
+    return f"{safe_text(path, 300)} cannot be loaded:\n{describe_load_error(path, error)}"
+
+
+def _report_unloadable(
+    args: argparse.Namespace, config_path: Path | None, error: Exception, **result: object
+) -> int:
+    """Report an unloadable config for a command whose JSON result is *result*."""
+    message = _unloadable_message(config_path, error)
+    if args.json_output:
+        print(json.dumps({"success": False, **result, "errors": [message], "warnings": []}))
+    else:
+        print(f"ERROR: {message}", file=sys.stderr)
+    return EXIT_VALIDATION_FAILED
+
+
 # ---------------------------------------------------------------------------
 # Subcommand handlers
 # ---------------------------------------------------------------------------
@@ -276,9 +297,13 @@ def cmd_validate(args: argparse.Namespace) -> int:
     """Handle: cpsm validate [--config PATH] [--json]."""
     from pydantic import ValidationError as PydanticValidationError
 
+    from cpsm.data.load_errors import load_problems, safe_text
+    from cpsm.data.repository import resolve_config_path
+
     svc = _make_services()
     config_path = Path(args.config) if args.config else None
 
+    failure: Exception | None = None
     try:
         doc = svc.config.load(config_path)
     except FileNotFoundError as exc:
@@ -292,20 +317,31 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 )
             )
         else:
-            print(f"ERROR: Config file not found: {exc}", file=sys.stderr)
+            print(f"ERROR: Config file not found: {safe_text(exc, 300)}", file=sys.stderr)
         return EXIT_VALIDATION_FAILED
-    except PydanticValidationError as exc:
+    except Exception as exc:
+        failure = exc
+
+    # Reported outside the except block: see load_errors.describe_load_error.
+    if isinstance(failure, PydanticValidationError):
         # Schema parse failure — surface each pydantic error as an issue
         issues_data = []
-        for err in exc.errors():
-            loc = ".".join(str(p) for p in err["loc"]) if err["loc"] else "<root>"
-            issues_data.append({"path": loc, "message": err["msg"], "severity": "error"})
+        for place, reason in load_problems(resolve_config_path(config_path), failure):
+            issues_data.append({"path": place, "message": reason, "severity": "error"})
         if args.json_output:
             print(json.dumps({"valid": False, "issues": issues_data}))
         else:
             print(f"ERROR: Config schema parse failed ({len(issues_data)} issue(s)):")
             for item in issues_data:
                 print(f"  [ERROR] {item['path']}: {item['message']}")
+        return EXIT_VALIDATION_FAILED
+    if failure is not None:
+        message = _unloadable_message(config_path, failure)
+        if args.json_output:
+            issue = {"path": "<config>", "message": message, "severity": "error"}
+            print(json.dumps({"valid": False, "issues": [issue]}))
+        else:
+            print(f"ERROR: {message}", file=sys.stderr)
         return EXIT_VALIDATION_FAILED
 
     issues = svc.config.validate(doc)
@@ -326,7 +362,8 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
     print(f"Config has {len(issues)} issue(s):")
     for issue in issues:
-        print(f"  [{issue.severity.upper()}] {issue.location}: {issue.message}")
+        where, what = safe_text(issue.location, 200), safe_text(issue.message, 300)
+        print(f"  [{issue.severity.upper()}] {where}: {what}")
     return EXIT_VALIDATION_FAILED
 
 
@@ -365,6 +402,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
     _activate_isolation()
     config_path = Path(args.config) if args.config else None
 
+    failure: Exception | None = None
     try:
         doc = svc.config.load(config_path)
     except FileNotFoundError as exc:
@@ -383,6 +421,12 @@ def cmd_launch(args: argparse.Namespace) -> int:
         else:
             print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_GENERIC
+    except Exception as exc:
+        failure = exc
+    if failure is not None:
+        return _report_unloadable(
+            args, config_path, failure, connection_id=args.connection_id, session_name=""
+        )
 
     # Validate connection exists before launching
     conn = svc.config.find_connection(doc, args.connection_id)
@@ -460,6 +504,7 @@ def cmd_launch_group(args: argparse.Namespace) -> int:
     _activate_isolation()
     config_path = Path(args.config) if args.config else None
 
+    failure: Exception | None = None
     try:
         doc = svc.config.load(config_path)
     except FileNotFoundError as exc:
@@ -479,6 +524,12 @@ def cmd_launch_group(args: argparse.Namespace) -> int:
         else:
             print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_GENERIC
+    except Exception as exc:
+        failure = exc
+    if failure is not None:
+        return _report_unloadable(
+            args, config_path, failure, group_id=args.group_id, session_name="", member_statuses=[]
+        )
 
     # Validate group exists
     grp = svc.config.find_group(doc, args.group_id)
@@ -569,6 +620,7 @@ def cmd_launch_scene(args: argparse.Namespace) -> int:
     _activate_isolation()
     config_path = Path(args.config) if args.config else None
 
+    failure: Exception | None = None
     try:
         doc = svc.config.load(config_path)
     except FileNotFoundError as exc:
@@ -587,6 +639,12 @@ def cmd_launch_scene(args: argparse.Namespace) -> int:
         else:
             print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_GENERIC
+    except Exception as exc:
+        failure = exc
+    if failure is not None:
+        return _report_unloadable(
+            args, config_path, failure, scene_id=args.scene_id, group_statuses=[]
+        )
 
     # Validate scene exists
     scene = svc.config.find_scene(doc, args.scene_id)
@@ -713,6 +771,8 @@ def cmd_install_desktop(args: argparse.Namespace) -> int:
 
 def cmd_import(args: argparse.Namespace) -> int:
     """Handle: cpsm import <legacy.yaml> -o <out.yaml> [--force]."""
+    from cpsm.data.load_errors import describe_failure, describe_load_error, safe_text
+    from cpsm.data.repository import CpsmRepository, back_up_file
     from cpsm.services.import_service import ImportService
 
     source = Path(args.source)
@@ -731,13 +791,51 @@ def cmd_import(args: argparse.Namespace) -> int:
         )
         return EXIT_TARGET_EXISTS
 
+    # A config that cannot be loaded may only need a correction by hand, so
+    # --force keeps a verified copy of it before replacing it.
+    existing = target.expanduser().resolve()
+    if existing.exists():
+        failure: Exception | None = None
+        try:
+            CpsmRepository().load(existing)
+        except Exception as exc:
+            failure = exc
+        if failure is not None:
+            try:
+                backup = back_up_file(existing)
+            except OSError as copy_failure:
+                print(
+                    f"ERROR: {safe_text(target, 300)} cannot be loaded and could not be "
+                    f"backed up, so it was not overwritten: {safe_text(copy_failure, 300)}",
+                    file=sys.stderr,
+                )
+                return EXIT_GENERIC
+            # stderr, so the JSON on stdout stays parseable.
+            print(
+                f"WARNING: {safe_text(target, 300)} could not be loaded:\n"
+                f"{describe_load_error(existing, failure)}\n"
+                f"It was copied to {safe_text(backup, 300)} before being overwritten.",
+                file=sys.stderr,
+            )
+
+    import_failure: Exception | None = None
+    reading = True
     try:
+        ImportService.import_legacy(source, log_warnings=False)  # the next read logs
+        reading = False
         preview = ImportService.import_legacy_to(source, target)
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_SOURCE_NOT_FOUND
     except Exception as exc:
-        print(f"ERROR: Import failed: {exc}", file=sys.stderr)
+        import_failure = exc
+    if import_failure is not None:
+        problems = (
+            describe_load_error(source, import_failure)
+            if reading
+            else describe_failure(import_failure)
+        )
+        print(f"ERROR: Import failed: {problems}", file=sys.stderr)
         return EXIT_GENERIC
 
     transforms_out = [

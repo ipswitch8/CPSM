@@ -75,8 +75,8 @@ class ConfigService:
         Resolution order follows §2.1 via ``resolve_config_path``.
         """
         resolved = resolve_config_path(path)
-        self._path = resolved
         doc = self._repo.load_or_create(resolved)
+        self._path = resolved  # only now: save() writes here by default
         logger.info("Loaded config from %s", resolved)
         return doc
 

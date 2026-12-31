@@ -43,6 +43,33 @@ Claude options); folders, auth method, keys, groups, layouts and settings are
 kept. A row that differs only in kept fields (such as its folder) defaults
 to Skip. Cancel changes nothing.
 
+Legacy entries and groups that cannot be imported are listed, with the reason,
+after a first-run import or **File → Import** (the window lists the first 200)
+and in the `cpsm import` JSON output.
+
+- An entry needs a `name`. A number, boolean or date given as `name` or `group`
+  is read as text (`2024`, `true`).
+- An entry is skipped if `name` or `group` is anything else, such as a list or
+  mapping, or if `host`, `ssh_user`, `sudo_user`, `project_folder` or
+  `claude_options` is given as anything but text. These five and `group` may be
+  left out or null. Text holding a lone surrogate (such as `\ud800`) is not
+  accepted: the entry is skipped.
+- An entry is skipped if `host`, `ssh_user` or `sudo_user` starts with `-`, or
+  its name has too few letters or digits to make an id from.
+- A group whose name cannot make an id is skipped; its entries are still
+  imported.
+- Other keys of an entry are not imported, whatever their value; `cpsm import`
+  reports each as a warning.
+- The import stops, naming the part at fault, if the file is neither empty nor a
+  mapping, `projects` is not a list, `defaults` is not a mapping, or
+  `defaults.claude_options` or `defaults.ssh_options` is not valid text. `projects`,
+  `defaults` and the two options may be left out or null.
+
+`cpsm import <legacy.yaml> -o <out.yaml>` refuses to replace an existing file
+without `--force`. With `--force`, a file that cannot be loaded is first copied
+to `<name>.<timestamp>.bak` beside it and the path is printed; if that copy
+fails, nothing is overwritten.
+
 ### Run from source
 
 ```bash
@@ -145,7 +172,20 @@ groups:          []        # named bundles of connections (each owns a layout)
 launch_templates:[]        # custom `bash` snippets for profile=custom
 ```
 
-Every id must match `^[a-z0-9][a-z0-9-]{1,62}$`.
+Every id must match `^[a-z0-9][a-z0-9-]{1,62}$`. A connection's `host`, `user`
+and `sudo_user` may not start with `-`.
+
+If the file exists but cannot be loaded, CPSM does not treat this as a first
+run. It shows the problems and offers **Quit** (the default, so you can correct
+the file) or **Back up and start fresh**, which copies it to
+`<name>.<timestamp>.bak` beside it before opening the Welcome dialog.
+The problem list (also printed by the CLI and written to the log) says where
+each problem is (an item by its id and name, and the field, where the problem is
+in one) and which rule was broken. For a file that does not parse, it gives the
+line and column where they are known. It repeats no other value from the file,
+and shows a key that is not text as `<mapping>`, `<list>` or `<key>`. Key names
+that are text are shown as written (escaped, and cut to 80 characters), so a
+typo such as `{password:VALUE}` shows `VALUE` as part of a key name.
 
 ### `settings` block
 
@@ -255,6 +295,10 @@ lingered form.
 Each connection has a `launch_profile` that selects how it starts. The
 Connection editor in the GUI shows only the fields valid for the chosen
 profile.
+
+In the built-in profiles, a `project_folder` may start with `~` or `~/` (the
+home of the account the session runs as). `$VAR` is not expanded. If the folder
+cannot be entered, the launch stops with a message naming it.
 
 ### `claude-remote` — Claude Code over SSH
 
@@ -702,6 +746,8 @@ These are reached from context menus, the screen map, or the launch flow —
 not the menu bar.
 
 - **Welcome** — first-run dispatcher (Open / Import / Empty).
+- **Config load error** — at startup, when the config cannot be loaded (Quit /
+  Back up and start fresh).
 - **Adopt session** — right-click a Discovered session to claim it as a CPSM
   connection (pre-fills from the discovery data).
 - **Launch conflict** — when launching a connection that already has a live

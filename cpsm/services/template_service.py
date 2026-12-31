@@ -146,15 +146,17 @@ def _safe_render(template: str, context: dict[str, Any]) -> str:
     ~~~~~~~~~~~~~~~~~~~~~
     shlex.quote() produces output that is safe for **one** shell-parsing layer.
     Templates that pass values across multiple layers — unquoted heredoc bodies,
-    SSH command strings, ``sudo -c`` strings, ``bash -ic`` strings — MUST use
-    positional argv passthrough (``bash -s --``, ``bash -ilc '...' -- "$1"``) or
-    ``printf '%q'`` re-quoting per additional layer, rather than relying on this
-    function alone.
+    SSH command strings, ``sudo -c`` strings, ``bash -ic`` strings — MUST add
+    their own quoting for each further layer, or pass the values as positional
+    argv to a shell that nothing re-parses, rather than relying on this function
+    alone.  ssh is such a layer: it joins its command words into one string for
+    the remote login shell, so argv does not survive it.  Send one string with
+    every value quoted again (the ``_sq`` helper in the ssh templates).
 
     ``sudo -i`` adds a layer of its own: it escapes the command for the target's
     login shell but leaves ``$`` alone, so a plain ``$1`` is expanded there.
 
-    See ``claude-remote.sh`` (quoted heredoc + positional argv) and
+    See ``claude-remote.sh`` (quoted heredoc + ``_sq``) and
     ``claude-local.sh`` (``sudo -i`` with ``${1}`` and base64 values) for the
     canonical multi-layer patterns used in this project.
     """
@@ -213,6 +215,17 @@ def _ssh_option_values(raw: str) -> list[str]:
         else:
             i += 1
     return values
+
+
+def _rc_session_name(name: object, fallback: str) -> str:
+    """*name* as one word for ``--remote-control``.
+
+    The launchers split the claude options on spaces without removing quotes, so
+    quoting cannot keep a connection name such as ``My Server`` together.  Each
+    run of characters outside the schema's remote-control alphabet becomes "-".
+    """
+    word = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(name or "")).strip("-")[:64]
+    return word or fallback
 
 
 class TemplateService:
@@ -448,10 +461,10 @@ class TemplateService:
         # ``_RC_NAME_RE`` (no whitespace) at the schema level.
         claude_options = _get("claude_options")
         if getattr(connection, "remote_control_enabled", False):
-            rc_name = (
+            rc_name = _rc_session_name(
                 getattr(connection, "remote_control_name", None)
-                or getattr(connection, "name", None)
-                or _get("id")
+                or getattr(connection, "name", None),
+                _get("id"),
             )
             rc_flag = f"--remote-control {shlex.quote(str(rc_name))}"
             claude_options = f"{rc_flag} {claude_options}".strip() if claude_options else rc_flag

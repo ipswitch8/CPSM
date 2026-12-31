@@ -13,8 +13,9 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
+from cpsm.data.load_errors import ReimportError, field_problems, safe_label
 from cpsm.data.schema import Connection, CpsmDocument, Group
 
 __all__ = [
@@ -53,28 +54,35 @@ def _updated_connection(existing: Any, source: Any) -> Any:
     connection's data (so ``folder`` and every other CPSM-only field survives
     wherever the new profile still has that field), drops keys the new
     profile does not define, then overlays the owned fields and the new
-    ``launch_profile``.  If the combination is not valid, ``ValueError`` is
-    raised and nothing is merged.
+    ``launch_profile``.  Fields the existing connection leaves unset take the
+    new profile's defaults.  If the combination is not valid,
+    ``ReimportError`` is raised and nothing is merged.
     """
     owned = {f: getattr(source, f) for f in LEGACY_OWNED_FIELDS if hasattr(source, f)}
-    if existing.launch_profile == source.launch_profile:
-        # Re-validate so the validators run on the new values.
-        data = existing.model_dump()
-        data.update(owned)
-        return _CONNECTION_ADAPTER.validate_python(data)
-
-    target_cls = type(source)
-    allowed = set(target_cls.model_fields)
-    data = {k: v for k, v in existing.model_dump().items() if k in allowed}
+    same_profile = existing.launch_profile == source.launch_profile
+    data = existing.model_dump(warnings=False)
+    if not same_profile:
+        # A field left unset takes the new profile's default: a custom
+        # connection's ``port`` is None, which claude-remote does not accept.
+        allowed = set(type(source).model_fields)
+        data = {k: v for k, v in data.items() if k in allowed and v is not None}
     data.update(owned)
     data["launch_profile"] = source.launch_profile
+
+    # Re-validate so the validators run on the new values.
+    problems = ""
     try:
         return _CONNECTION_ADAPTER.validate_python(data)
-    except ValueError as exc:
-        raise ValueError(
-            f"Cannot change connection '{existing.id}' from "
-            f"{existing.launch_profile} to {source.launch_profile}: {exc}"
-        ) from exc
+    except ValidationError as exc:
+        problems = field_problems(exc)
+    # Raised outside the except block, so that no traceback carries the values.
+    name = safe_label(existing.id)
+    what = (
+        f"update connection '{name}'"
+        if same_profile
+        else f"change connection '{name}' from {existing.launch_profile} to {source.launch_profile}"
+    )
+    raise ReimportError(f"Cannot {what}: {problems}")
 
 
 def apply_reimport(

@@ -7,9 +7,11 @@ Spec sections: §2.1, §4.1, §9.2, §9.3
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import sys
+from datetime import datetime
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,7 @@ from typing import Any
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap
 
+from cpsm.data.load_errors import ignore_yaml_warnings
 from cpsm.data.schema import SESSION_CAP_KEYS, CpsmDocument
 
 logger = logging.getLogger(__name__)
@@ -62,6 +65,45 @@ def resolve_config_path(explicit: Path | None = None) -> Path:
 
     # 4. ~/.cpsm.yaml fallback (when neither env var nor explicit override is set)
     return Path.home() / _CONFIG_FILENAME
+
+
+# ---------------------------------------------------------------------------
+# Backup
+# ---------------------------------------------------------------------------
+
+
+def back_up_file(path: Path) -> Path:
+    """Copy *path* to a new timestamped ``.bak`` beside it and verify the copy.
+
+    Never replaces an existing file.  Raises ``OSError`` when the file cannot be
+    read, the copy cannot be written, or the copy differs from the original.
+    """
+    path = path.expanduser().resolve()
+    data = path.read_bytes()
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    for attempt in itertools.count(1):
+        suffix = "" if attempt == 1 else f"-{attempt}"
+        backup = path.with_name(f"{path.name}.{stamp}{suffix}.bak")
+        # Owner-only from the moment it exists; O_EXCL never replaces a file.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            with os.fdopen(os.open(backup, flags, 0o600), "wb") as fh:
+                if sys.platform == "win32":
+                    # The mode above means nothing there.  Before the content.
+                    try:
+                        _restrict_to_owner_windows(backup)
+                    except Exception as exc:
+                        raise OSError(f"Could not restrict access to {backup}: {exc}") from exc
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except FileExistsError:
+            continue
+        break
+    if backup.read_bytes() != data:
+        raise OSError(f"The backup {backup} does not match {path}")
+    return backup
 
 
 # ---------------------------------------------------------------------------
@@ -112,16 +154,19 @@ class CpsmRepository:
             pydantic.ValidationError: if the document fails schema validation.
         """
         path = path.expanduser().resolve()
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh, ignore_yaml_warnings():
             raw = self._yaml.load(fh)
 
         if raw is None:
             raw = CommentedMap()
 
+        # Cached only once it has validated: a rejected file must leave no tree
+        # for a later save to merge into, and no path for it to write to.
+        document = CpsmDocument.model_validate(_commented_map_to_plain(raw))
         self._raw = raw
         self._path = path
-        self._document = CpsmDocument.model_validate(_commented_map_to_plain(raw))
-        return self._document
+        self._document = document
+        return document
 
     def save(self, document: CpsmDocument, path: Path | None = None) -> None:
         """Save *document* to *path* (or the path last loaded from).
@@ -171,16 +216,7 @@ class CpsmRepository:
         if sys.platform != "win32":
             os.chmod(target, 0o600)
         else:
-            try:
-                import win32security  # type: ignore[import-untyped]
-
-                _set_owner_only_acl_windows(target, win32security)
-            except ImportError:
-                logger.warning(
-                    "pywin32 not available — cannot set owner-only ACL on %s. "
-                    "Full ACL handling lands in Phase 7 KeyService.",
-                    target,
-                )
+            _restrict_to_owner_windows(target)
 
         self._path = target
         self._document = document
@@ -326,6 +362,20 @@ def _plain_to_commented(value: Any) -> Any:
             cs.append(_plain_to_commented(v))
         return cs
     return value
+
+
+def _restrict_to_owner_windows(path: Path) -> None:
+    """Give *path* an owner-only ACL, or warn when pywin32 is missing."""
+    try:
+        import win32security  # type: ignore[import-untyped]
+
+        _set_owner_only_acl_windows(path, win32security)
+    except ImportError:
+        logger.warning(
+            "pywin32 not available — cannot set owner-only ACL on %s. "
+            "Full ACL handling lands in Phase 7 KeyService.",
+            path,
+        )
 
 
 def _set_owner_only_acl_windows(path: Path, win32security: Any) -> None:

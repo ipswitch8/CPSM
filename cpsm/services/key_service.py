@@ -279,6 +279,15 @@ class KeyService:
                 errors=["Connection must have host and user for key deployment."],
             )
 
+        # ssh-copy-id takes the "--" below for itself and runs its own ssh
+        # without one, so a value that looks like an option must stop here.
+        if str(host).startswith("-") or str(user).startswith("-"):
+            return DeployResult(
+                success=False,
+                method="none",
+                errors=["Host and user must not start with '-'."],
+            )
+
         pub_key_path = Path(key.public_path).expanduser()
         if not pub_key_path.exists():
             # Auto-recover: derive the .pub from the private key if the
@@ -395,6 +404,7 @@ class KeyService:
             "-o",
             "StrictHostKeyChecking=accept-new",
             *password_auth_opts,
+            "--",
             f"{user}@{host}",
         ]
 
@@ -458,6 +468,7 @@ class KeyService:
             "-o",
             "StrictHostKeyChecking=accept-new",
             *password_auth_opts,
+            "--",
             f"{user}@{host}",
             remote_cmd,
         ]
@@ -527,6 +538,7 @@ class KeyService:
             "-o",
             "StrictHostKeyChecking=accept-new",
             *password_auth_opts,
+            "--",
             f"{user}@{host}",
             "cat ~/.ssh/authorized_keys 2>/dev/null || true",
         ]

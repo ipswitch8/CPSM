@@ -46,22 +46,55 @@ _PROJECT_FOLDER={{project_folder|}}
 # every command line below, so pinning unconditionally would silently override
 # a user who deliberately set IdentitiesOnly=no.
 _PIN_IDENTITY={{pin_identity|}}
-_ID_ARG=""
+#
+# An array, so that an identity path with spaces stays one argument.  Every
+# command line also ends the options with "--" before the destination, so that
+# a user or host starting with "-" cannot be read as an option.
+_ID_ARG=()
 if [ -n "${_IDENTITY_FILE}" ]; then
-    _ID_ARG="-i ${_IDENTITY_FILE}"
+    _ID_ARG=(-i "${_IDENTITY_FILE}")
     if [ -n "${_PIN_IDENTITY}" ]; then
-        _ID_ARG="-o IdentitiesOnly=yes ${_ID_ARG}"
+        _ID_ARG=(-o IdentitiesOnly=yes "${_ID_ARG[@]}")
     fi
 fi
 
-# Pass project_folder as a positional argument via `bash -ilc '...' -- "$1"` so
-# the value is never interpolated into a double-quoted string that a remote shell
-# would re-parse — no injection possible regardless of what project_folder contains.
+# Print $1 as one single-quoted POSIX shell word, readable by any sh.
+_sq() {
+    local _quote="'\\''"
+    printf "'%s'" "${1//\'/${_quote}}"
+}
+
+# ssh joins its command words into one string that the remote login shell
+# parses again.  So the command is sent as ONE string in which each part is
+# quoted for that shell: the script for "bash -c", and the project folder,
+# which reaches the script as $1 and is never parsed as code.
+#
+# The folder arrives as written, so the script expands a leading "~" itself.
 if [ -n "${_PROJECT_FOLDER}" ]; then
+    # Not $(cat << ...): bash 3.2 (macOS) misparses "case" inside that.
+    # read returns non-zero at the end of the input.
+    IFS= read -r -d '' _ENTER << 'REMOTE_ENTER_EOF' || true
+_dir=$1
+case "${_dir}" in
+    "~" | "~/"*) _dir="${HOME}${_dir#"~"}" ;;
+    "~"*)
+        _name=${_dir%%/*}
+        _home=$(getent passwd "${_name#"~"}" | cut -d: -f6)
+        [ -n "${_home}" ] && _dir="${_home}${_dir#"${_name}"}"
+        ;;
+esac
+# "cd -" means the previous directory, even after "--".
+case "${_dir}" in -*) _dir="./${_dir}" ;; esac
+cd -- "${_dir}" || {
+    echo "ERROR: Cannot cd to $1"
+    exit 1
+}
+exec bash -il
+REMOTE_ENTER_EOF
     # shellcheck disable=SC2086
-    exec ssh -tt ${_ID_ARG} ${_SSH_OPTIONS} "${_USER}@${_HOST}" \
-        bash -ilc 'cd "$1" && exec bash -il' -- "${_PROJECT_FOLDER}"
+    exec ssh -tt "${_ID_ARG[@]}" ${_SSH_OPTIONS} -- "${_USER}@${_HOST}" \
+        "bash -ilc $(_sq "${_ENTER}") bash $(_sq "${_PROJECT_FOLDER}")"
 else
     # shellcheck disable=SC2086
-    exec ssh -tt ${_ID_ARG} ${_SSH_OPTIONS} "${_USER}@${_HOST}" -- exec bash -il
+    exec ssh -tt "${_ID_ARG[@]}" ${_SSH_OPTIONS} -- "${_USER}@${_HOST}" exec bash -il
 fi

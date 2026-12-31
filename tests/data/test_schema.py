@@ -1349,3 +1349,52 @@ class TestFkIssuesBlankPrivatePath:
             )
         ]
         assert collect_fk_issues(doc) == []
+
+
+# ---------------------------------------------------------------------------
+# Values that reach an ssh or sudo command line must not look like options
+# ---------------------------------------------------------------------------
+
+_DASH_BASE: dict[str, dict[str, object]] = {
+    "claude-remote": {"host": "example.com", "user": "alice", "project_folder": "~/p"},
+    "claude-local": {"project_folder": "~/p"},
+    "ssh-shell": {"host": "example.com", "user": "alice"},
+    "local-shell": {"project_folder": "~/p"},
+    "custom": {"custom_template_id": "my-template", "host": "example.com", "user": "alice"},
+}
+_DASH_FIELDS = [
+    (profile, field)
+    for profile, base in _DASH_BASE.items()
+    for field in ("host", "user", "sudo_user")
+    if field == "sudo_user" or field in base
+]
+
+
+def _dash_document(profile: str, **fields: object) -> dict[str, object]:
+    connection = {"id": "c1", "launch_profile": profile, **_DASH_BASE[profile], **fields}
+    return {"connections": [connection]}
+
+
+@pytest.mark.parametrize(("profile", "field"), _DASH_FIELDS)
+def test_a_leading_dash_is_rejected(profile: str, field: str) -> None:
+    with pytest.raises(ValidationError) as raised:
+        CpsmDocument.model_validate(_dash_document(profile, **{field: "-oProxyCommand=x"}))
+
+    assert f"{field} '-oProxyCommand=x' must not start with '-'" in str(raised.value)
+
+
+@pytest.mark.parametrize("profile", list(_DASH_BASE))
+def test_dashes_elsewhere_in_those_values_load(profile: str) -> None:
+    values = {"host": "web-1.example.com", "user": "deploy-bot", "sudo_user": "www-data"}
+    fields = {f: v for f, v in values.items() if (profile, f) in _DASH_FIELDS}
+
+    (connection,) = CpsmDocument.model_validate(_dash_document(profile, **fields)).connections
+
+    assert {f: getattr(connection, f) for f in fields} == fields
+
+
+@pytest.mark.parametrize("port", [-1, "-1", "-oProxyCommand=x"])
+@pytest.mark.parametrize("profile", ["claude-remote", "ssh-shell", "custom"])
+def test_a_port_cannot_be_an_option(profile: str, port: object) -> None:
+    with pytest.raises(ValidationError):
+        CpsmDocument.model_validate(_dash_document(profile, port=port))

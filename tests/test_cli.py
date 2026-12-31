@@ -1289,3 +1289,221 @@ class TestDefaultSubcommand:
         assert dispatch([]) == EXIT_OK
         assert mock_run.called
         assert mock_run.call_args.kwargs.get("config_path") is None
+
+
+_BROKEN_TARGET = (
+    "connections:\n  - {id: broken, launch_profile: ssh-shell, host: example.com, user: -x}\n"
+)
+
+
+def test_import_force_backs_up_a_config_that_cannot_load(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "cpsm.yaml"
+    target.write_text(_BROKEN_TARGET, encoding="utf-8")
+    original = target.read_bytes()
+
+    result = dispatch(["import", str(LEGACY_YAML), "-o", str(target), "--force"])
+
+    assert result == 0
+    (backup,) = tmp_path.glob("cpsm.yaml.*.bak")
+    assert backup.read_bytes() == original
+    captured = capsys.readouterr()
+    assert "connection 'broken', field 'user'" in captured.err and str(backup) in captured.err
+    assert json.loads(captured.out)["wrote"] is True
+
+
+def test_import_force_keeps_the_config_when_the_backup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "cpsm.yaml"
+    target.write_text(_BROKEN_TARGET, encoding="utf-8")
+    original = target.read_bytes()
+
+    def fail(path: Path) -> Path:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("cpsm.data.repository.back_up_file", fail)
+
+    result = dispatch(["import", str(LEGACY_YAML), "-o", str(target), "--force"])
+
+    assert result == 1
+    assert target.read_bytes() == original
+    assert "not overwritten" in capsys.readouterr().err
+
+
+_UNLOADABLE_CONFIGS = {
+    "bad-value": (_BROKEN_TARGET, "connection 'broken', field 'user'"),
+    "bad-yaml": ("connections: [\n", "ParserError"),
+}
+_LOADING_COMMANDS = [["launch", "x"], ["launch-group", "x"], ["launch-scene", "x"], ["validate"]]
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("which", list(_UNLOADABLE_CONFIGS))
+@pytest.mark.parametrize("command", _LOADING_COMMANDS, ids=lambda c: c[0])
+def test_an_unloadable_config_is_reported_not_raised(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+    which: str,
+    as_json: bool,
+) -> None:
+    from cpsm.data.repository import CpsmRepository
+    from cpsm.services.config_service import ConfigService
+
+    content, problem = _UNLOADABLE_CONFIGS[which]
+    if command == ["validate"] and which == "bad-value":
+        problem = "user"  # its own listing, which predates the shared one
+    config = tmp_path / "cpsm.yaml"
+    config.write_text(content, encoding="utf-8")
+    original = config.read_bytes()
+    services = MagicMock()
+    services.config = ConfigService(CpsmRepository())
+    monkeypatch.setattr("cpsm.cli._make_services", lambda: services)
+    monkeypatch.setattr("cpsm.cli._activate_isolation", lambda: None)
+
+    code, out, err = _dispatch_capture(
+        [*command, "--config", str(config), *(["--json"] if as_json else [])], capsys
+    )
+
+    assert code == 3
+    assert config.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [config]
+    assert services.session.mock_calls == []
+    assert "Traceback" not in out + err
+    if as_json:
+        payload = json.loads(out)
+        assert payload.get("success", payload.get("valid")) is False
+        assert problem in json.dumps(payload)
+    else:
+        assert problem in out + err
+
+
+@pytest.mark.parametrize("command", [["validate"], ["launch", "box"]], ids=lambda c: c[0])
+def test_cli_load_problems_are_escaped_and_value_free(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: list[str]
+) -> None:
+    config = tmp_path / "cpsm.yaml"
+    config.write_text(
+        'schema_version: 1\nconnections:\n  - id: box\n    name: "' + "n" * 100_000 + '\\e"\n'
+        "    launch_profile: ssh-shell\n    host: example.com\n    user: alice\n"
+        '    password: Hunter2-SECRET-value\n    "bad\\e]0;t\\akey": 1\n',
+        encoding="utf-8",
+    )
+
+    code, out, err = _dispatch_capture([*command, "--config", str(config)], capsys)
+
+    shown = out + err
+    assert code == 3
+    assert "password" in shown and r"bad\x1b]0;t\x07key" in shown
+    assert "SECRET" not in shown and "\x1b" not in shown and "\x07" not in shown
+    assert len(shown) < 2500
+
+
+_HUGE = "0x" + "f" * 5000
+_UNPRINTABLE_NUMBERS = {
+    "id": f"  - id: {_HUGE}\n    name: box\n",
+    "name": f"  - id: box\n    name: {_HUGE}\n",
+}
+_COMMANDS = {
+    "validate": ["validate"],
+    "validate-json": ["validate", "--json"],
+    "launch": ["launch", "box"],
+    "launch-json": ["launch", "box", "--json"],
+    "launch-group": ["launch-group", "g"],
+    "launch-scene": ["launch-scene", "s"],
+}
+
+
+def _unloadable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str) -> Path:
+    from cpsm.data.repository import CpsmRepository
+    from cpsm.services.config_service import ConfigService
+
+    config = tmp_path / "cpsm.yaml"
+    config.write_text(content, encoding="utf-8")
+    services = MagicMock()
+    services.config = ConfigService(CpsmRepository())
+    monkeypatch.setattr("cpsm.cli._make_services", lambda: services)
+    monkeypatch.setattr("cpsm.cli._activate_isolation", lambda: None)
+    return config
+
+
+@pytest.mark.parametrize("command", _COMMANDS.values(), ids=_COMMANDS.keys())
+@pytest.mark.parametrize("entry", _UNPRINTABLE_NUMBERS.values(), ids=_UNPRINTABLE_NUMBERS.keys())
+def test_cli_reports_a_label_that_cannot_be_printed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+    entry: str,
+) -> None:
+    config = _unloadable(
+        tmp_path,
+        monkeypatch,
+        f"schema_version: 1\nconnections:\n{entry}    launch_profile: ssh-shell\n"
+        "    host: example.com\n    user: alice\n    password: Hunter2SECRET\n",
+    )
+
+    code = dispatch([*command, "--config", str(config)])
+
+    out, err = capsys.readouterr()
+    assert code == 3
+    assert "password" in out + err and "SECRET" not in out + err
+
+
+@pytest.mark.parametrize("command", _COMMANDS.values(), ids=_COMMANDS.keys())
+def test_cli_never_chains_the_load_error_onto_a_formatting_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    config = _unloadable(tmp_path, monkeypatch, "schema_version: 1\npassword: Hunter2SECRET\n")
+
+    def explode(*args: object) -> str:
+        raise RuntimeError("formatting broke")
+
+    monkeypatch.setattr("cpsm.data.load_errors.describe_load_error", explode)
+    monkeypatch.setattr("cpsm.data.load_errors.load_problems", explode)
+
+    with pytest.raises(RuntimeError) as raised:
+        dispatch([*command, "--config", str(config)])
+
+    # A traceback prints __context__, and with it the values from the file.
+    assert raised.value.__context__ is None
+
+
+def test_import_logs_a_reused_anchor_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    source = tmp_path / "legacy.yaml"
+    source.write_text("x: [&Hunter2SECRET a, &Hunter2SECRET b]\n", encoding="utf-8")
+
+    assert dispatch(["import", str(source), "-o", str(tmp_path / "out.yaml")]) == 0
+
+    logged = [r.getMessage() for r in caplog.records if "anchor" in r.getMessage()]
+    assert logged == ["the file uses a reused YAML anchor"]
+    out, err = capsys.readouterr()
+    assert "SECRET" not in out + err + caplog.text
+
+
+@pytest.mark.parametrize("stage", ["unparseable", "write"])
+def test_a_failed_import_prints_no_value(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stage: str,
+) -> None:
+    source = tmp_path / "legacy.yaml"
+    content = "projects: !!int Hunter2SECRET\n" if stage == "unparseable" else "projects: []\n"
+    source.write_text(content, encoding="utf-8")
+    if stage == "write":
+        monkeypatch.setattr(
+            "cpsm.services.import_service.ImportService.import_legacy_to",
+            MagicMock(side_effect=RuntimeError("Hunter2SECRET")),
+        )
+
+    code = dispatch(["import", str(source), "-o", str(tmp_path / "out.yaml")])
+
+    out, err = capsys.readouterr()
+    assert code != 0 and "Import failed" in err
+    assert "secret" not in (out + err).lower()

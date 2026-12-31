@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from pydantic import ValidationError
 
 from cpsm.data.repository import CpsmRepository
 from cpsm.data.schema import (
@@ -510,3 +511,31 @@ class TestPinnedKeyRoundTripsThroughRealSaveLoad:
         service = self._service()
         service.save(CpsmDocument(), tmp_path / "explicit.cpsm.yaml")
         assert not real_home_config.exists()
+
+
+def test_a_rejected_load_sets_no_path_for_a_later_save(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("not_a_key: 1\n", encoding="utf-8")
+    service = ConfigService(CpsmRepository())
+    with pytest.raises(ValidationError):
+        service.load(bad)
+
+    with pytest.raises(RuntimeError, match="No path supplied"):
+        service.save(CpsmDocument())
+
+    assert bad.read_text(encoding="utf-8") == "not_a_key: 1\n"
+
+
+def test_a_rejected_load_keeps_the_earlier_save_path(tmp_path: Path) -> None:
+    good, bad = tmp_path / "good.yaml", tmp_path / "bad.yaml"
+    service = ConfigService(CpsmRepository())
+    service.save(CpsmDocument(), good)
+    service.load(good)
+    bad.write_text("not_a_key: 1\n", encoding="utf-8")
+    with pytest.raises(ValidationError):
+        service.load(bad)
+
+    service.save(CpsmDocument(connection_folders=["Kept"]))
+
+    assert bad.read_text(encoding="utf-8") == "not_a_key: 1\n"
+    assert "Kept" in good.read_text(encoding="utf-8")

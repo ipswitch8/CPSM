@@ -47,7 +47,9 @@ class ImportService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def import_legacy(source: Path, *, dry_run: bool = True) -> ImportPreview:
+    def import_legacy(
+        source: Path, *, dry_run: bool = True, log_warnings: bool = True
+    ) -> ImportPreview:
         """Convert *source* (a ``.claude-projects.yaml``) and return a preview.
 
         The source file is **never** opened for write.  When *dry_run* is
@@ -74,7 +76,7 @@ class ImportService:
             If the converted document fails schema validation (should not
             happen with well-formed legacy data, but surfaced here for safety).
         """
-        return import_legacy(source, dry_run=dry_run)
+        return import_legacy(source, dry_run=dry_run, log_warnings=log_warnings)
 
     @staticmethod
     def import_legacy_to(source: Path, target: Path) -> ImportPreview:
@@ -105,7 +107,9 @@ class ImportService:
 # ---------------------------------------------------------------------------
 
 
-def import_legacy(source: Path, *, dry_run: bool = True) -> ImportPreview:
+def import_legacy(
+    source: Path, *, dry_run: bool = True, log_warnings: bool = True
+) -> ImportPreview:
     """Convert a legacy ``.claude-projects.yaml`` file.
 
     The *source* file is opened **read-only**.  When *dry_run* is ``True``
@@ -126,7 +130,7 @@ def import_legacy(source: Path, *, dry_run: bool = True) -> ImportPreview:
     source = source.expanduser().resolve()
     if not source.exists():
         raise FileNotFoundError(f"Legacy file not found: {source}")
-    preview = load_and_convert(source)
+    preview = load_and_convert(source, log_warnings=log_warnings)
     # dry_run=True: nothing to do — document lives in the preview
     # dry_run=False is just a signal; actual writing needs a target path,
     # so callers that want to persist should use import_legacy_to instead.

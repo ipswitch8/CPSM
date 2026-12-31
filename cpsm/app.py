@@ -16,6 +16,12 @@ import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+from cpsm.data.load_errors import describe_failure, describe_load_error, safe_text
+
+if TYPE_CHECKING:
+    from PySide6.QtWidgets import QMessageBox
 
 __all__ = ["run_gui"]
 
@@ -162,6 +168,7 @@ def _run_first_run_flow(services: SimpleNamespace, explicit_config: Path | None)
     from PySide6.QtWidgets import QMessageBox
 
     from cpsm.services.import_service import ImportService
+    from cpsm.ui.dialogs.import_skipped import show_skipped_entries
     from cpsm.ui.dialogs.welcome import WelcomeDialog
 
     target = _resolve_initial_config(services, explicit_config)
@@ -178,17 +185,29 @@ def _run_first_run_flow(services: SimpleNamespace, explicit_config: Path | None)
     if choice is WelcomeDialog.Choice.IMPORT:
         if source is None:
             return None
+        failure: Exception | None = None
+        reading = True
         try:
+            ImportService().import_legacy(source, log_warnings=False)  # the next read logs
+            reading = False
             target.parent.mkdir(parents=True, exist_ok=True)
-            ImportService().import_legacy_to(source, target)
-        except Exception as exc:  # pragma: no cover - error dialog path
-            logger.exception("Import failed")
-            QMessageBox.critical(
-                None,
+            preview = ImportService().import_legacy_to(source, target)
+        except Exception as exc:
+            failure = exc
+        if failure is not None:
+            # No traceback: it would carry values from the file into the log.
+            problems = (
+                describe_load_error(source, failure) if reading else describe_failure(failure)
+            )
+            logger.error("Could not import %s:\n%s", safe_text(source, 300), problems)
+            _show_message(
+                QMessageBox.Icon.Critical,
+                "msg_import_failed",
                 "Import failed",
-                f"Could not import {source}:\n\n{exc}",
+                f"Could not import {safe_text(source, 300)}:\n\n{problems}",
             )
             return None
+        show_skipped_entries(None, preview.transforms)
         return target
 
     if choice is WelcomeDialog.Choice.EMPTY:
@@ -221,6 +240,65 @@ def _run_first_run_flow(services: SimpleNamespace, explicit_config: Path | None)
         return source
 
     return None
+
+
+def _show_message(icon: QMessageBox.Icon, object_name: str, title: str, text: str) -> None:
+    """Show a modal message box that UI automation can find by name."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMessageBox
+
+    box = QMessageBox()
+    box.setObjectName(object_name)
+    box.setAccessibleName(title)
+    box.setIcon(icon)
+    box.setWindowTitle(title)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(text)
+    ok = box.addButton(QMessageBox.StandardButton.Ok)
+    ok.setObjectName(f"{object_name}_ok")
+    ok.setAccessibleName(f"Close {title} message")
+    box.exec()
+
+
+def _log_load_failure(path: Path, error: BaseException) -> None:
+    """Log why *path* did not load, without the values the file holds."""
+    logger.error("Failed to load %s:\n%s", safe_text(path, 300), describe_load_error(path, error))
+
+
+def _set_aside_unloadable_config(target: Path, error: BaseException) -> bool:
+    """Explain why *target* did not load and ask what to do.
+
+    Returns True once a verified backup of the file exists and the user wants to
+    start fresh; False to quit.  Nothing here changes *target*.
+    """
+    from PySide6.QtWidgets import QDialog, QMessageBox
+
+    from cpsm.data.repository import back_up_file
+    from cpsm.ui.dialogs.config_load_error import ConfigLoadErrorDialog
+
+    dialog = ConfigLoadErrorDialog(target, describe_load_error(target, error))
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        return False
+    try:
+        backup = back_up_file(target)
+    except OSError as exc:
+        logger.exception("Could not back up %s", target)
+        _show_message(
+            QMessageBox.Icon.Critical,
+            "msg_config_backup_failed",
+            "Backup failed",
+            f"{safe_text(target, 300)} has not been changed, but it could not be "
+            f"backed up:\n\n{safe_text(exc, 300)}",
+        )
+        return False
+    logger.warning("Backed up the unloadable config %s to %s", target, backup)
+    _show_message(
+        QMessageBox.Icon.Information,
+        "msg_config_backed_up",
+        "Config backed up",
+        f"Your config was copied to:\n{safe_text(backup, 300)}",
+    )
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -296,31 +374,45 @@ def run_gui(argv: list[str] | None = None, *, config_path: Path | None = None) -
     target = _resolve_initial_config(services, config_path)
     document = None
 
-    if target.exists():
-        # Existing config — just load and go
+    # Only a missing file is a first run.  One that is there but cannot be
+    # loaded (or even looked at) must never be written over without a backup.
+    try:
+        present = target.exists()
+    except OSError:
+        present = True
+    if present:
+        failure: Exception | None = None
         try:
             document = services.config.load(target)
             services.config_path = target  # Fix #8
-        except Exception:
-            logger.exception("Failed to load %s; falling through to welcome", target)
-            target = None  # type: ignore[assignment]
+        except Exception as exc:
+            failure = exc
+        # Outside the except block: see load_errors.describe_load_error.
+        if failure is not None:
+            _log_load_failure(target, failure)
+            if not _set_aside_unloadable_config(target, failure):
+                return 1
 
     if document is None:
-        # First-run / unreadable / cancelled path: welcome dialog
+        # First run, or the unloadable file has been backed up: welcome dialog
         chosen = _run_first_run_flow(services, config_path)
         if chosen is None:
             return 0  # User cancelled — don't open the main window
         services.config_path = chosen  # Fix #8
+        load_failure: Exception | None = None
         try:
             document = services.config.load(chosen)
         except Exception as exc:
-            logger.exception("Failed to load %s after welcome flow", chosen)
+            load_failure = exc
+        if load_failure is not None:
+            _log_load_failure(chosen, load_failure)
             from PySide6.QtWidgets import QMessageBox
 
-            QMessageBox.critical(
-                None,
+            _show_message(
+                QMessageBox.Icon.Critical,
+                "msg_config_load_failed",
                 "Could not load config",
-                f"{chosen}\n\n{exc}",
+                f"{safe_text(chosen, 300)}\n\n{describe_load_error(chosen, load_failure)}",
             )
             return 1
 

@@ -250,11 +250,17 @@ class SshBinary:
         for opt in ssh_options or []:
             argv += ["-o", opt]
 
-        # User@host
-        argv.append(f"{user}@{host}")
-
-        # Optional remote command
-        if remote_command:
-            argv += ["--", *list(remote_command)]
+        # User@host.  "--" first, so it can never be read as an option.  OpenSSH
+        # then reads no options after it, so the command follows directly: a
+        # second "--" would be sent to the remote shell as part of the command.
+        if self.flavor == "openssh":
+            argv += ["--", f"{user}@{host}", *(remote_command or [])]
+        else:
+            # plink's handling of a leading "--" is unverified; refuse instead.
+            if user.startswith("-") or host.startswith("-"):
+                raise ValueError("user and host must not start with '-'")
+            argv.append(f"{user}@{host}")
+            if remote_command:
+                argv += ["--", *remote_command]
 
         return argv
