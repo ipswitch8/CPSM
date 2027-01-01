@@ -160,6 +160,7 @@ def test_running_connection_is_not_started_again(
     backend.list_sessions.return_value = [SimpleNamespace(name="cpsm-dbl-conn", attached=attached)]
     backend.list_panes.return_value = [
         SimpleNamespace(
+            id="%0",
             session="cpsm-dbl-conn",
             dead=False,
             start_command="bash /tmp/cpsm-launcher-dbl-conn-abc123.sh",

@@ -10,8 +10,10 @@ from __future__ import annotations
 import shlex
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import IO
 
 from cpsm.platform.child_env import child_env
 from cpsm.platform.cygwin_cmdline import command_line, is_cygwin_program
@@ -27,7 +29,8 @@ class ProcessRunner:
     On Windows, ``subprocess.CREATE_NO_WINDOW`` is applied to background
     subprocess.run calls so no console window flashes on the screen.
     There a tmux or itmux command line is also quoted for the Cygwin runtime
-    that reads it (:mod:`cpsm.platform.cygwin_cmdline`).
+    that reads it (:mod:`cpsm.platform.cygwin_cmdline`), and its output goes
+    to temporary files, not pipes (see :func:`_run_through_files`).
     Foreground terminal-emulator launches go through ``TerminalLauncher``,
     not this class.
     """
@@ -82,13 +85,13 @@ class ProcessRunner:
             no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             arguments = list(argv)
             cygwin = is_cygwin_program(arguments[0])
+            run = _run_through_files if cygwin else _run_through_pipes
             try:
-                result = subprocess.run(  # type: ignore[call-overload]
+                result = run(
                     command_line(arguments) if cygwin else arguments,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    capture_output=True,
                     timeout=timeout,
                     check=check,
                     env=run_env,
@@ -100,7 +103,7 @@ class ProcessRunner:
                 exc.cmd = arguments  # callers report the command as a list
                 raise
             result.args = arguments
-            return result  # type: ignore[no-any-return]
+            return result
         return subprocess.run(
             list(argv),
             text=True,
@@ -124,3 +127,38 @@ class ProcessRunner:
         if sys.platform == "win32":
             return subprocess.list2cmdline(list(argv))
         return " ".join(shlex.quote(arg) for arg in argv)
+
+
+def _run_through_pipes(
+    command: str | list[str], **kwargs: object
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(command, capture_output=True, **kwargs)  # type: ignore[call-overload, no-any-return]
+
+
+def _run_through_files(
+    command: str | list[str], **kwargs: object
+) -> subprocess.CompletedProcess[str]:
+    """``subprocess.run``, capturing output without waiting for its holders.
+
+    A pipe is read until every process holding it has closed it.  On Windows
+    the server that a tmux client starts can keep the client's pipes open after
+    the client has exited, which turns a command that worked into a timeout.
+    Through files, only the client itself is waited for.
+    """
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        try:
+            result: subprocess.CompletedProcess[str] = subprocess.run(  # type: ignore[call-overload]
+                command, stdout=out, stderr=err, **kwargs
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            exc.output, exc.stderr = _read_text(out), _read_text(err)
+            raise
+        result.stdout, result.stderr = _read_text(out), _read_text(err)
+        return result
+
+
+def _read_text(stream: IO[bytes]) -> str:
+    """Return *stream* from its start, as ``subprocess`` text mode reads a pipe."""
+    stream.seek(0)
+    text = stream.read().decode("utf-8", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")

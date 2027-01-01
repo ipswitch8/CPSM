@@ -104,7 +104,15 @@ def test_a_line_break_in_a_name_or_option_makes_no_extra_row(
     # A second window whose name, and a pane whose note, would read as rows.
     name = "new\r\n@99|9|forged|layout"
     note = f"1:launching\n{_SESSION}|0|0|%999|1|0|bash|80|24"
-    window_id = _new_window(backend, "sleep 600", "-n", name)
+    try:
+        window_id = _new_window(backend, "sleep 600", "-n", name)
+    except subprocess.CalledProcessError as error:
+        # Newer tmux (seen with 3.8) refuses a control character in a name, so
+        # there is no such name to list; the note below is still hostile.
+        assert "invalid window name" in error.stderr, error.stderr
+        assert len(backend.list_windows(_SESSION)) == 1
+        name = "plain"
+        window_id = _new_window(backend, "sleep 600", "-n", name)
     _tmux_on(backend, "set-option", "-p", "-t", pane_id, "@cpsm_run_as", note)
     time.sleep(0.2)
 

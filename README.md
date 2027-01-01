@@ -634,7 +634,7 @@ screen map.
 │ Menu bar:   File │ Edit │ View │ Sessions │ Tools │ Help         │
 │ Toolbar                                                          │
 ├──────────────────┬───────────────────────────┬───────────────────┤
-│ Sidebar          │ Screens canvas            │ Inspector         │
+│ Sidebar          │ [Screens] Active Sessions │ Inspector         │
 │ (dock left)      │ (visual screen map)       │ (dock right)      │
 │                  │                           │                   │
 │  ▼ Connections   │  ┌────────┬────────┐      │  Properties of    │
@@ -655,8 +655,11 @@ screen map.
   Connection nests under its Group, and matched discovered sessions nest
   under their owning Connection. Double-clicking a connection opens it (the
   same as Launch); right-click → **Edit…** edits it.
-- **Screens canvas** (centre) — live render of your physical monitors with
-  the active group's layout overlaid. Drag/drop, splits, status colors, etc.
+- **Screens tab** (centre, shown at startup) — live render of your physical
+  monitors with the active group's layout overlaid. Drag/drop, splits, status
+  colors, etc.
+- **Active Sessions tab** (centre) — one row per running pane; see
+  [Active Sessions](#active-sessions). Ctrl+1 and Ctrl+2 switch tabs.
 - **Inspector** (dock, right) — properties of the currently-selected
   sidebar item. Toggle with **View → Toggle Inspector** (F4).
 - **Status bar** (bottom) — current `.cpsm.yaml` path, multiplexer health,
@@ -675,6 +678,32 @@ screen map.
 
 Saves and validation happen automatically — there is no explicit Save or
 Validate command.
+
+### Active Sessions
+
+Lists every pane CPSM's status poll sees, including ones it did not start;
+empty-slot placeholders are left out. Columns: **Status** (coloured dot),
+**Profile** (glyph), **Connection** (its name; the connection's id if it has since
+been deleted; the tmux pane id for a pane CPSM did not start), **tmux Target** (`session:pane`) and **Started** (when
+the tab first saw the pane). **Launched From** and **Latency** are present but
+not filled in yet.
+
+Each row shows the actions that apply to it:
+
+| Button | Shown for | What it does |
+|---|---|---|
+| **Attach** | every pane | Opens a terminal on the pane's tmux session, unless one is already attached |
+| **Reconnect** | panes of a known connection | Restarts that pane, as Reconnect does elsewhere |
+| **Kill** | panes CPSM started, not on a legacy server | Asks first, then ends that pane only |
+
+### When no terminal can be opened
+
+A launch or Reconnect whose session is running but has no usable terminal
+to show it still succeeds, with the warning `Session '…' is running, but no
+terminal could be opened.` `cpsm launch`, `launch-group` and `launch-scene`
+print it as `[WARN]` and exit 0. The GUI shows it in a dialog the first time
+for each session, then in the status bar. **Attach** on the Active Sessions
+tab reports it as a failure, since a terminal is all it is for.
 
 ### Connection editor
 

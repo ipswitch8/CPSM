@@ -14,6 +14,8 @@ and keeps its internal model in sync without blocking the GUI thread.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -35,9 +37,25 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from cpsm.services.session_service import _is_placeholder
 from cpsm.workers.status_poller import PaneState, PaneStatus
 
-__all__ = ["ActiveSessionsWidget"]
+__all__ = ["ActiveSessionsWidget", "SessionRow"]
+
+
+@dataclass(frozen=True)
+class SessionRow:
+    """What the owner of the panel knows about one pane.
+
+    A button is shown only when its ``can_*`` flag says it would do something.
+    """
+
+    connection_name: str = ""
+    profile_glyph: str = "?"
+    can_attach: bool = True
+    can_reconnect: bool = True
+    can_kill: bool = True
+
 
 # ---------------------------------------------------------------------------
 # Column indices
@@ -262,7 +280,10 @@ class _SessionTableModel(QAbstractTableModel):
                 profile_glyph=old.profile_glyph,
                 connection_name=old.connection_name,
                 launched_from=old.launched_from,
-                tmux_target=old.tmux_target,
+                # A pane can be moved to another session between polls.
+                tmux_target=(
+                    f"{status.session}:{status.pane_id}" if status.session else old.tmux_target
+                ),
                 started=old.started,
                 latency_ms=old.latency_ms,
                 state=status.state,
@@ -391,18 +412,27 @@ class _ActionBar(QWidget):
         layout.addWidget(btn_reconnect)
         layout.addWidget(btn_kill)
         layout.addStretch()
+        self._buttons = (btn_attach, btn_reconnect, btn_kill)
+
+    def offer(self, row: SessionRow) -> None:
+        """Show only the buttons that apply to *row*."""
+        offered = (row.can_attach, row.can_reconnect, row.can_kill)
+        for button, wanted in zip(self._buttons, offered, strict=True):
+            button.setVisible(wanted)
 
 
 # ---------------------------------------------------------------------------
 # Public widget
 # ---------------------------------------------------------------------------
 
-_PLACEHOLDER_MARKERS = ("_placeholder.sh", "_placeholder")
-
 
 def _is_placeholder_state(status: PaneStatus) -> bool:
-    """Return True if *status* represents an empty-slot placeholder pane."""
-    return status.state == PaneState.EMPTY_SLOT
+    """Return True if *status* represents an empty-slot placeholder pane.
+
+    tmux reports the placeholder's foreground command as ``bash``, so its
+    launcher name is what identifies it there.
+    """
+    return status.state == PaneState.EMPTY_SLOT or _is_placeholder(status.start_command)
 
 
 class ActiveSessionsWidget(QWidget):
@@ -429,12 +459,17 @@ class ActiveSessionsWidget(QWidget):
         self,
         poller: Any,  # StatusPoller — typed as Any to allow MagicMock in tests
         parent: QWidget | None = None,
+        *,
+        describe: Callable[[PaneStatus], SessionRow] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("widget_active_sessions")
         self.setAccessibleName("Active Sessions Panel")
 
         self._poller = poller
+        self._describe = describe
+        # pane_id -> the status its row was last drawn from
+        self._statuses: dict[str, PaneStatus] = {}
         self._model = _SessionTableModel(self)
         # pane_id -> _ActionBar (kept alive so signals stay connected)
         self._action_bars: dict[str, _ActionBar] = {}
@@ -500,13 +535,11 @@ class ActiveSessionsWidget(QWidget):
 
         # Remove gone panes
         for gone_id in old_ids - new_ids:
-            self._model.remove_row(gone_id)
-            self._action_bars.pop(gone_id, None)
+            self._forget(gone_id)
 
         # Upsert visible panes
         for status in visible:
-            self._model.upsert_status(status)
-            self._ensure_action_bar(status.pane_id)
+            self._show_status(status)
 
         # Re-install action bar widgets after any model reset
         self._install_action_bars()
@@ -514,17 +547,37 @@ class ActiveSessionsWidget(QWidget):
     def _on_state_changed(self, status: PaneStatus) -> None:
         """Partial update: update or insert a single pane's state."""
         if _is_placeholder_state(status):
-            self._model.remove_row(status.pane_id)
-            self._action_bars.pop(status.pane_id, None)
+            self._forget(status.pane_id)
             return
 
-        self._model.upsert_status(status)
-        self._ensure_action_bar(status.pane_id)
+        self._show_status(status)
         self._install_action_bars()
 
     # ------------------------------------------------------------------
     # Action bar management
     # ------------------------------------------------------------------
+
+    def _show_status(self, status: PaneStatus) -> None:
+        """Insert or refresh the row and buttons for *status*."""
+        self._statuses[status.pane_id] = status
+        self._model.upsert_status(status)
+        bar = self._ensure_action_bar(status.pane_id)
+        if self._describe is None:
+            return
+        row = self._describe(status)
+        # "" clears what an earlier pane with this id left behind.
+        self._model.enrich_row(
+            status.pane_id,
+            connection_name=row.connection_name,
+            profile_glyph=row.profile_glyph,
+        )
+        bar.offer(row)
+
+    def _forget(self, pane_id: str) -> None:
+        """Drop the row of *pane_id*; the view deletes its buttons."""
+        self._statuses.pop(pane_id, None)
+        self._model.remove_row(pane_id)
+        self._action_bars.pop(pane_id, None)
 
     def _ensure_action_bar(self, pane_id: str) -> _ActionBar:
         """Create an _ActionBar for *pane_id* if one doesn't already exist."""
@@ -559,6 +612,10 @@ class ActiveSessionsWidget(QWidget):
     def table(self) -> QTableView:
         """The underlying QTableView."""
         return self._table
+
+    def status_for(self, pane_id: str) -> PaneStatus | None:
+        """Return the status the row of *pane_id* shows, or None."""
+        return self._statuses.get(pane_id)
 
     def action_bar_for(self, pane_id: str) -> _ActionBar | None:
         """Return the _ActionBar for *pane_id*, or None."""

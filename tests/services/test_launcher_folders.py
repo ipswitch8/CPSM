@@ -55,7 +55,11 @@ class _Box:
         write_fake_net(self.bin, self.log)
         write_executable(self.bin / "getent", _GETENT)
         write_executable(self.bin / "claude", f"#!/bin/bash\n: > {_MARK}\n")
-        write_executable(self.bin / "fake-shell", f"#!/bin/bash\n: > {_MARK}\n")
+        # $SHELL is an absolute path, and may hold spaces (C:/Program Files/...).
+        shells = tmp / "my shells"
+        shells.mkdir()
+        self.shell = shells / "fake-shell"
+        write_executable(self.shell, f"#!/bin/bash\n: > {_MARK}\n")
         # A login shell rebuilds PATH, then reads this.
         (self.home / ".profile").write_text(path_preamble(self.bin), encoding="utf-8", newline="\n")
 
@@ -90,7 +94,8 @@ class _Box:
         env = dict(
             os.environ,
             HOME=self.home.as_posix(),
-            SHELL="fake-shell",
+            # Git Bash rewrites a relative SHELL against its starting directory.
+            SHELL=self.shell.as_posix(),
             HISTFILE="/dev/null",
             # Keeps a Git for Windows login shell in the directory it starts in.
             CHERE_INVOKING="1",

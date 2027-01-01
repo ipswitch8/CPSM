@@ -163,6 +163,10 @@ def _discards_replaced_launchers(action: _Action) -> _Action:
     return cast(_Action, _action)
 
 
+# How the warning ends when a session is running but nothing shows it.
+NO_TERMINAL = "but no terminal could be opened."
+
+
 def _reports_unanswering_servers(launch: Callable[..., Any]) -> Callable[..., Any]:
     """Refuse *launch* while CPSM's own server is erroring; warn about others."""
 
@@ -341,16 +345,33 @@ class SessionService:
                 )
             if running is not None:
                 # Respawning would kill the running session and start another.
-                if not running.attached:
-                    self._spawn_terminal_for_session(running.name, conn.name or connection_id)
+                session, pane = running
+                notes = [f"'{connection_id}' is already running."]
+                try:
+                    # The listing's session of this name may be another server's.
+                    attached = (
+                        self._is_attached(pane) if self._is_legacy(pane.id) else session.attached
+                    )
+                    if not attached:
+                        self._open_terminal(
+                            notes, session.name, conn.name or connection_id, pane_id=pane.id
+                        )
+                except Exception as exc:
+                    return LaunchResult(
+                        success=False,
+                        session_name=session.name,
+                        connection_id=connection_id,
+                        errors=[str(exc)],
+                    )
                 return LaunchResult(
                     success=True,
-                    session_name=running.name,
+                    session_name=session.name,
                     connection_id=connection_id,
-                    warnings=[f"'{connection_id}' is already running."],
+                    warnings=notes,
                     already_running=True,
                 )
 
+        warnings: list[str] = []
         try:
             pane_command = self._connection_command(doc, conn, connection_id)
 
@@ -372,7 +393,7 @@ class SessionService:
             # we created a fresh session — for explicit existing_pane
             # respawns, the caller has its own attached terminal.
             if existing_pane is None:
-                self._spawn_terminal_for_session(sname, conn.name or connection_id)
+                self._open_terminal(warnings, sname, conn.name or connection_id)
 
         except LocalProfileLeakError:
             raise
@@ -388,6 +409,7 @@ class SessionService:
             success=True,
             session_name=sname,
             connection_id=connection_id,
+            warnings=warnings,
         )
 
     def _connection_command(self, doc: CpsmDocument, conn: Any, connection_id: str) -> str:
@@ -407,10 +429,11 @@ class SessionService:
         )
 
     def _running_session(self, sname: str, connection_id: str, others: set[str]) -> Any | None:
-        """Return the cpsm-* session *connection_id* is running in, else None.
+        """Return the cpsm-* session and pane *connection_id* runs in, else None.
 
         Any live pane on any server counts, except in a session belonging to
-        one of the per-group groups in *others*.  *sname* is preferred.
+        one of the per-group groups in *others*.  A pane in session *sname* is
+        preferred.
 
         Raises when a server cannot be asked and the connection was not found
         on the ones that answer.
@@ -448,7 +471,7 @@ class SessionService:
         if not found:
             return None
         running = [
-            pane.session
+            pane
             for pane in panes()
             if pane.session in found
             and not pane.dead
@@ -457,7 +480,8 @@ class SessionService:
         ]
         if not running:
             return None
-        return found[sname if sname in running else running[0]]
+        pane = next((p for p in running if p.session == sname), running[0])
+        return found[pane.session], pane
 
     def _owning_group(self, session: str, connection_id: str, group_ids: set[str]) -> str | None:
         """Return which of *group_ids* session *session* is named after, if any."""
@@ -471,6 +495,16 @@ class SessionService:
     def _is_legacy(self, target: str) -> bool:
         """True when *target* is on a server CPSM must not kill anything on."""
         return self._backend.is_legacy(target) is True
+
+    def _is_attached(self, pane: Any) -> bool:
+        """True when a client is attached to *pane*'s session, on its server."""
+        # Only a legacy pane's session can be hidden by another of the same name.
+        sessions = (
+            self._backend.sessions_beside(pane.id)
+            if self._is_legacy(pane.id)
+            else self._backend.list_sessions()
+        )
+        return any(s.name == pane.session and s.attached for s in sessions)
 
     def _is_cpsm_pane(self, pane: Any, own_shells: set[str]) -> bool:
         """True when *pane* runs, or ran, a CPSM launcher, or is a shell the
@@ -720,7 +754,7 @@ class SessionService:
             if conn is None:
                 raise ValueError(f"Connection '{connection_id}' not found in document.")
             command = self._connection_command(doc, conn, connection_id)
-            attached = {s.name for s in self._backend.list_sessions() if s.attached}
+            attached = {target.id: self._is_attached(target) for target, *_ in plan}
             for target, *extras in plan:
                 sname = target.session
                 self._backend.respawn_pane(target.id, command)
@@ -741,8 +775,10 @@ class SessionService:
                             f"'{extra.session}'. A group launch starts it again if its "
                             "layout lists it more than once."
                         )
-                if sname not in attached:
-                    self._spawn_terminal_for_session(sname, conn.name or connection_id)
+                if not attached[target.id]:
+                    self._open_terminal(
+                        warnings, sname, conn.name or connection_id, pane_id=target.id
+                    )
         except LocalProfileLeakError:
             raise
         except Exception as exc:
@@ -771,6 +807,73 @@ class SessionService:
         """Return the panes found outside their session scope since launch."""
         return self._backend.displaced_panes(wait=wait)
 
+    def attach_pane(self, pane_id: str, start_command: str, title: str) -> tuple[str, bool] | None:
+        """Open a terminal on the session holding pane *pane_id*.
+
+        As for a launch of something already running, a session that has a
+        client attached gets no second terminal.  *start_command* is what the
+        caller saw the pane running, since pane ids are reused by a new server.
+
+        Returns None when that pane is gone, else the session's name and
+        whether a terminal was opened.  Raises when none could be opened.
+        """
+        pane = self._pane_running(pane_id, start_command)
+        if pane is None:
+            return None
+        if self._is_attached(pane):
+            return pane.session, False
+        if not self._spawn_terminal_for_session(pane.session, title, pane_id=pane.id):
+            raise RuntimeError(f"No terminal could be opened for session '{pane.session}'.")
+        return pane.session, True
+
+    @_discards_replaced_launchers
+    def kill_pane(self, pane_id: str, start_command: str) -> bool:
+        """Kill pane *pane_id* alone, if it still runs *start_command*.
+
+        Returns False when that pane is gone.  Raises for a pane on a legacy
+        server, where CPSM kills no pane.
+        """
+        if self._is_legacy(pane_id):
+            raise RuntimeError(f"Pane {pane_id} is on a server CPSM does not kill panes on.")
+        if self._pane_running(pane_id, start_command) is None:
+            return False
+        self._backend.kill_pane(pane_id)
+        logger.info("Killed pane %s", pane_id)
+        return True
+
+    def _pane_running(self, pane_id: str, start_command: str) -> Any | None:
+        """Return pane *pane_id* if it still runs *start_command*, else None."""
+        return next(
+            (
+                p
+                for p in self._backend.list_panes(None)
+                if p.id == pane_id and (p.start_command or "") == start_command
+            ),
+            None,
+        )
+
+    def _open_terminal(
+        self,
+        warnings: list[str],
+        session_name: str,
+        title: str,
+        *,
+        geometry: tuple[int, int, int, int] | None = None,
+        monitor_index: int | None = None,
+        pane_id: str | None = None,
+    ) -> None:
+        """Open a terminal on a running session; add to *warnings* if none opens."""
+        if not self._spawn_terminal_for_session(
+            session_name,
+            title,
+            geometry=geometry,
+            monitor_index=monitor_index,
+            pane_id=pane_id,
+        ):
+            warning = f"Session '{session_name}' is running, {NO_TERMINAL}"
+            if warning not in warnings:
+                warnings.append(warning)
+
     def _spawn_terminal_for_session(
         self,
         session_name: str,
@@ -778,7 +881,8 @@ class SessionService:
         *,
         geometry: tuple[int, int, int, int] | None = None,
         monitor_index: int | None = None,
-    ) -> None:
+        pane_id: str | None = None,
+    ) -> bool:
         """Open a visible terminal window attached to *session_name*.
 
         When *geometry* is provided, launchers that support placement
@@ -794,10 +898,16 @@ class SessionService:
             discover_launchers,
         )
 
-        argv = list(self._backend.attach_argv(session_name))
+        # A legacy session is named by its pane: CPSM's own server may hold
+        # another session of the same name.
+        argv = list(
+            self._backend.attach_argv_for(pane_id, session_name)
+            if pane_id is not None and self._is_legacy(pane_id)
+            else self._backend.attach_argv(session_name)
+        )
         if not argv:
             logger.warning("No command attaches to session %s; no terminal opened", session_name)
-            return
+            return False
         last_err: Exception | None = None
         for launcher in discover_launchers():
             if isinstance(launcher, LocalShellLauncher):
@@ -809,7 +919,7 @@ class SessionService:
                     geometry=geometry,
                     monitor_index=monitor_index,
                 )
-                return
+                return True
             except NotImplementedError as exc:
                 last_err = exc
                 continue
@@ -822,6 +932,7 @@ class SessionService:
             session_name,
             last_err,
         )
+        return False
 
     # ------------------------------------------------------------------
     # Group launch (§5.5)
@@ -945,6 +1056,12 @@ class SessionService:
                 logger.debug("Null-id placeholder tmpfile at %s for viewport %s", ph_tmp, _vp_id)
             except Exception as exc:
                 warnings.append(f"Placeholder setup for viewport '{_vp_id}' failed: {exc}")
+
+        # The group says it too, as a layout launch does.
+        for result in member_results:
+            warnings.extend(
+                w for w in result.warnings if w.endswith(NO_TERMINAL) and w not in warnings
+            )
 
         overall_success = all(r.success for r in member_results)
         return GroupLaunchResult(
@@ -1429,7 +1546,8 @@ class SessionService:
                 # actually visible.
                 sess_meta = existing_sessions_meta.get(mon_session)
                 if sess_meta is None or not getattr(sess_meta, "attached", False):
-                    self._spawn_terminal_for_session(
+                    self._open_terminal(
+                        warnings,
                         mon_session,
                         f"{grp.name or group_id} — monitor {mon_idx}",
                         geometry=mon_geom,
@@ -1552,7 +1670,8 @@ class SessionService:
             # passing geometry so geometry-aware launchers (xterm,
             # alacritty, kitty, konsole, wezterm) place the window on
             # the right monitor at the right size.
-            self._spawn_terminal_for_session(
+            self._open_terminal(
+                warnings,
                 mon_session,
                 f"{grp.name or group_id} — monitor {mon_idx}",
                 geometry=mon_geom,

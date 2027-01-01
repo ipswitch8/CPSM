@@ -287,6 +287,12 @@ class RoutingTmuxBackend(MultiplexerBackend):
     def attach_argv(self, session: str) -> list[str]:
         return self._owner(session).attach_argv(session)
 
+    def sessions_beside(self, pane_id: str) -> list[Session]:
+        return self._route(pane_id)[0].list_sessions()
+
+    def attach_argv_for(self, pane_id: str, session: str) -> list[str]:
+        return self._route(pane_id)[0].attach_argv(session)
+
     def kill_session(self, name: str) -> None:
         self._owner(name).kill_session(name)
 

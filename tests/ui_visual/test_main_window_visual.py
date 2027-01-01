@@ -98,8 +98,8 @@ class TestMainWindowVisual:
         if tab_widget is None:
             tab_widget = main_window.findChild(QTabWidget)
         assert tab_widget is not None
-        # Round B reduced the tab widget to a single Screens tab.
-        assert tab_widget.count() == 1, f"expected 1 tab, got {tab_widget.count()}"
+        titles = [tab_widget.tabText(i) for i in range(tab_widget.count())]
+        assert titles == ["Screens", "Active Sessions"], titles
 
         for i in range(tab_widget.count()):
             tab_widget.setCurrentIndex(i)

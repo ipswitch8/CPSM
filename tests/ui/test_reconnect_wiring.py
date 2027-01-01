@@ -11,7 +11,13 @@ from unittest.mock import MagicMock
 import pytest
 from PySide6.QtCore import QObject, QPoint, Qt, Signal
 from PySide6.QtGui import QContextMenuEvent
-from PySide6.QtWidgets import QApplication, QMenu, QPushButton, QTreeWidgetItemIterator
+from PySide6.QtWidgets import (
+    QApplication,
+    QMenu,
+    QPushButton,
+    QTabWidget,
+    QTreeWidgetItemIterator,
+)
 
 from cpsm.data.schema import (
     CpsmDocument,
@@ -98,10 +104,16 @@ def test_active_sessions_reconnect_button_reaches_the_window(qtbot: Any) -> None
     )
     poller.last_snapshot = [status]
     poller.poll_complete.emit([status])
+    window.show()
+    qtbot.waitExposed(window)
+    tabs = window.findChild(QTabWidget, "tabwidget_main")
+    assert tabs is not None
+    tabs.setCurrentWidget(window._active_sessions_tab)
     button = window._active_sessions_widget.findChild(QPushButton, "btn_reconnect_%7")
     assert button is not None
+    assert button.isVisible()
 
-    button.click()
+    qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
 
     reconnect.assert_called_once_with(_WEB, pane_id="%7")
 

@@ -9,10 +9,10 @@ Layout
 ┌─ Menu Bar: File / Edit / View / Sessions / Tools / Help ─────────┐
 ├─ Toolbar: New Conn │ New Group │ Launch │ Stop │ Validate │ Save  │
 ├─ Sidebar (QTreeView, dock left)  ── Main Content (QTabWidget) ───┤
-│  ▼ Connections                       Tab: Connections             │
-│    🔗 web01                          Tab: Groups                  │
-│    💻 dotfiles                       Tab: Screens                 │
-│    ⌨ bastion                         Tab: Active Sessions         │
+│  ▼ Connections                       Tab: Screens                 │
+│    🔗 web01                          Tab: Active Sessions         │
+│    💻 dotfiles                                                     │
+│    ⌨ bastion                                                       │
 │    $ scratch                                                       │
 │  ▼ Groups                                                        │
 │  ▼ Layouts                                                        │
@@ -35,7 +35,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
 
-from PySide6.QtCore import QByteArray, QMimeData, QPoint, Qt, Slot
+from PySide6.QtCore import QByteArray, QMimeData, QPoint, Qt, QTimer, Slot
 from PySide6.QtGui import (
     QAction,
     QBrush,
@@ -112,13 +112,11 @@ _PROFILE_GLYPHS: dict[str, str] = {
 }
 
 # ---------------------------------------------------------------------------
-# Tab indices (Layouts tab removed — now 4 tabs)
+# Tab indices of the main tab widget
 # ---------------------------------------------------------------------------
 
-TAB_CONNECTIONS = 0
-TAB_GROUPS = 1
-TAB_SCREENS = 2
-TAB_ACTIVE_SESSIONS = 3
+TAB_SCREENS = 0
+TAB_ACTIVE_SESSIONS = 1
 
 
 def _glyph_for(conn: Connection) -> str:
@@ -418,6 +416,8 @@ class MainWindow(QMainWindow):
         # a temp group removes its id from this set.
         self._temp_group_ids: set[str] = set()
         self._temp_layout_ids: set[str] = set()
+        # Missing-terminal warnings already shown in a dialog.
+        self._no_terminal_told: set[str] = set()
         # Discovered (outside-CPSM) sessions the user has hidden via the
         # Discovered category context menu — survives in-session refreshes
         # but resets on app restart so a relaunch surfaces them again.
@@ -864,6 +864,7 @@ class MainWindow(QMainWindow):
         for group in groups:
             results += list(getattr(group, "member_results", None) or [])
         self._report_unanswering_server(results)
+        self._report_missing_terminals(results)
         errors: list[str] = []
         for item in results:
             if getattr(item, "success", True) is not False:
@@ -879,14 +880,51 @@ class MainWindow(QMainWindow):
         """Say what a reconnect or resume of one connection did to its other
         copies: which were stopped, or could not be.
         """
-        from cpsm.services.session_service import UNANSWERED_SERVER
+        from cpsm.services.session_service import NO_TERMINAL, UNANSWERED_SERVER
 
         warnings = getattr(result, "warnings", None)
         if not isinstance(warnings, list):
             return
-        notes = [str(w) for w in warnings if not str(w).startswith(UNANSWERED_SERVER)]
+        # The others have a message of their own.
+        notes = [
+            str(w)
+            for w in warnings
+            if not str(w).startswith(UNANSWERED_SERVER) and not str(w).endswith(NO_TERMINAL)
+        ]
         if notes:
             QMessageBox.warning(self, "Other copies", _literal("\n".join(notes)))
+
+    def _report_missing_terminals(self, results: list[Any]) -> None:
+        """Say which sessions are running that no terminal could be opened on.
+
+        A session gets a dialog once; after that, the status bar says it.
+        """
+        from cpsm.services.session_service import NO_TERMINAL
+
+        found = dict.fromkeys(
+            str(warning)
+            for item in results
+            if isinstance(getattr(item, "warnings", None), list)
+            for warning in item.warnings
+            if str(warning).endswith(NO_TERMINAL)
+        )
+        repeats = [w for w in found if w in self._no_terminal_told]
+        new = [w for w in found if w not in self._no_terminal_told]
+        if repeats:
+            # Deferred, so the caller's "Launched ..." does not replace it.
+            QTimer.singleShot(
+                0, self, lambda: self.statusBar().showMessage(" ".join(repeats), 8000)
+            )
+        if new:
+            self._no_terminal_told.update(new)
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("No Terminal")
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText("\n".join(new))
+            box.setObjectName("message_no_terminal")
+            box.setAccessibleName("No Terminal Warning")
+            box.exec()
 
     def _report_unanswering_server(self, results: list[Any]) -> None:
         """Show the warnings saying a launch may have duplicated a session."""
@@ -1021,20 +1059,23 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _create_tab_widget(self) -> None:
-        """Build the central QTabWidget — Round B reduced this to a single
-        Screens tab. The Connections, Groups and Active Sessions widgets are
-        still constructed (they back models referenced elsewhere and by tests)
-        but they are no longer presented as tabs.
+        """Build the central QTabWidget: Screens and Active Sessions.
+
+        The Connections and Groups widgets are still constructed (they back
+        models referenced elsewhere and by tests) but they are not presented
+        as tabs.
         """
         tabs = QTabWidget(self)
         tabs.setObjectName("tabwidget_main")
         tabs.setAccessibleName("Main Tab Widget")
-        tabs.setAccessibleDescription("Main content area — Screens canvas")
+        tabs.setAccessibleDescription("Main content area — Screens canvas and Active Sessions")
+        tabs.tabBar().setObjectName("tabbar_main")
+        tabs.tabBar().setAccessibleName("Main Tab Bar")
 
-        # Build the Connections / Groups / Active Sessions widgets as
-        # standalone backing widgets so that ``self._connections_tab`` etc.
-        # are still valid references for other code, but DO NOT add them to
-        # the tab widget. They are hidden so they don't render at (0, 0).
+        # Build the Connections / Groups widgets as standalone backing widgets
+        # so that ``self._connections_tab`` etc. are still valid references for
+        # other code, but DO NOT add them to the tab widget. They are hidden so
+        # they don't render at (0, 0).
         self._connections_tab = self._build_connections_tab()
         self._connections_tab.setObjectName("tab_connections")
         self._connections_tab.setParent(self)
@@ -1046,20 +1087,19 @@ class MainWindow(QMainWindow):
         groups_tab.hide()
         self._groups_tab = groups_tab
 
-        active_tab = self._build_active_sessions_tab()
-        active_tab.setObjectName("tab_active_sessions")
-        active_tab.setParent(self)
-        active_tab.hide()
-        self._active_sessions_tab = active_tab
-
-        # The only tab actually shown:
+        # The first tab added is the one selected at startup.
         screen_map_tab = self._build_screen_map_tab()
         screen_map_tab.setObjectName("tab_screen_map")
         screen_map_tab.setAccessibleName("Screens Tab")
         screen_map_tab.setAccessibleDescription("Visual screen mapping for connections")
-        # Empty tab text + hide the tab bar (only one tab now)
-        tabs.addTab(screen_map_tab, "")
-        tabs.tabBar().hide()
+        tabs.addTab(screen_map_tab, "Screens")
+
+        active_tab = self._build_active_sessions_tab()
+        active_tab.setObjectName("tab_active_sessions")
+        active_tab.setAccessibleName("Active Sessions Tab")
+        active_tab.setAccessibleDescription("Running panes, with actions for each")
+        tabs.addTab(active_tab, "Active Sessions")
+        self._active_sessions_tab = active_tab
 
         # Build the layouts list model and view (not shown as a tab, but kept
         # for backward-compat with code that accesses _layouts_model / _layouts_list)
@@ -1251,11 +1291,28 @@ class MainWindow(QMainWindow):
 
             poller = _StubPoller()
 
-        widget = ActiveSessionsWidget(poller=poller)
-        widget.setObjectName("widget_active_sessions")
+        widget = ActiveSessionsWidget(poller=poller, describe=self._describe_active_session)
+        widget.attach_requested.connect(self._on_active_session_attach)
         widget.reconnect_requested.connect(self._on_active_session_reconnect)
+        widget.kill_requested.connect(self._on_active_session_kill)
         self._active_sessions_widget = widget
         return widget
+
+    def _describe_active_session(self, status: Any) -> Any:
+        """Return what an Active Sessions row shows for the pane of *status*."""
+        from cpsm.services.session_service import _extract_cpsm_conn_id
+        from cpsm.ui.widgets.active_sessions import SessionRow
+
+        cid = _extract_cpsm_conn_id(status.start_command)
+        conn = self._lookup_connection_by_id(cid) if cid else None
+        return SessionRow(
+            connection_name=(conn.name or conn.id) if conn else (cid or ""),
+            profile_glyph=_glyph_for(conn) if conn else "?",
+            can_reconnect=conn is not None,
+            # Only a pane CPSM started, and never one on a legacy server
+            # (its ids carry a ``~<n>`` suffix).
+            can_kill=cid is not None and "~" not in status.pane_id,
+        )
 
     def _lookup_connection_by_id(self, connection_id: str) -> Connection | None:
         """Connection lookup by id — used by ScreenMapWidget to render pane labels."""
@@ -1732,7 +1789,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _wire_shortcuts(self) -> None:
-        """Wire Ctrl+1..4 tab-switching shortcuts (4 tabs after Layouts removal)."""
+        """Wire Ctrl+1..4 tab-switching shortcuts; Ctrl+3 and Ctrl+4 have no tab."""
         self._tab_shortcuts: list[QShortcut] = []
         for idx in range(4):
             key = QKeySequence(f"Ctrl+{idx + 1}")
@@ -6085,6 +6142,64 @@ class MainWindow(QMainWindow):
             ),
             pane_id,
         )
+
+    def _active_session_target(self, pane_id: str) -> tuple[Any, Any, str] | None:
+        """Return the session service, status and display name for a row."""
+        session_svc = getattr(self._services, "session", None)
+        status = self._active_sessions_widget.status_for(pane_id)
+        if session_svc is None or status is None:
+            self.statusBar().showMessage("Session service unavailable", 3000)
+            return None
+        row = self._describe_active_session(status)
+        return session_svc, status, row.connection_name or pane_id
+
+    def _on_active_session_attach(self, pane_id: str) -> None:
+        """Slot: "Attach" on a row of Active Sessions (a tmux pane id)."""
+        target = self._active_session_target(pane_id)
+        if target is None:
+            return
+        session_svc, status, name = target
+        try:
+            attached = session_svc.attach_pane(pane_id, status.start_command, name)
+        except Exception as exc:
+            QMessageBox.warning(self, "Attach failed", _literal(str(exc)))
+            return
+        if attached is None:
+            self.statusBar().showMessage(f"The pane of {name} is no longer running", 3000)
+            return
+        session_name, opened = attached
+        message = (
+            f"Opened a terminal on {session_name}"
+            if opened
+            else f"{session_name} is already open in a terminal"
+        )
+        self.statusBar().showMessage(message, 3000)
+
+    def _on_active_session_kill(self, pane_id: str) -> None:
+        """Slot: "Kill" on a row of Active Sessions (a tmux pane id)."""
+        target = self._active_session_target(pane_id)
+        if target is None:
+            return
+        session_svc, status, name = target
+        reply = QMessageBox.question(
+            self,
+            "Kill Pane",
+            _literal(
+                f"Kill the pane of '{name}' in session '{status.session}'? "
+                "What runs in it is ended; other panes are left running."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            killed = session_svc.kill_pane(pane_id, status.start_command)
+        except Exception as exc:
+            QMessageBox.warning(self, "Kill failed", _literal(str(exc)))
+            return
+        message = f"Killed the pane of {name}" if killed else f"The pane of {name} is already gone"
+        self.statusBar().showMessage(message, 3000)
 
     # ------------------------------------------------------------------
     # Fix #4 — ScreenMapWidget drop handlers

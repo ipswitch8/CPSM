@@ -224,6 +224,8 @@ _ARGUMENTS: dict[str, list[tuple[Any, ...]]] = {
 # Methods that ask the multiplexer nothing, or only through one listed above.
 _SENDS_NOTHING = {
     "attach_argv",
+    "attach_argv_for",
+    "sessions_beside",
     "check_server_memory",
     "displaced_panes",
     "is_legacy",
@@ -259,10 +261,12 @@ def _on_windows(
     """Call every method; return what was meant and the command lines sent."""
     lines: list[str] = []
 
-    def _create_process(command: str | list[str], **_kwargs: object) -> Any:
+    def _create_process(command: str | list[str], **kwargs: Any) -> Any:
         line = command if isinstance(command, str) else subprocess.list2cmdline(command)
         lines.append(line)
         version = "tmux 3.4" if line.endswith(" -V") else ""
+        if "stdout" in kwargs:  # tmux and itmux answer into a file
+            kwargs["stdout"].write(version.encode("utf-8"))
         return subprocess.CompletedProcess(command, 0, version, "")
 
     monkeypatch.setattr(subprocess, "run", _create_process)

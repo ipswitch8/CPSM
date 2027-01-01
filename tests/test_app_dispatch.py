@@ -414,6 +414,77 @@ def test_every_cli_launch_prints_its_warnings(monkeypatch, capsys, command) -> N
     assert "[WARN] twice" in capsys.readouterr().out
 
 
+def test_a_scene_warning_names_the_connections_of_every_group(
+    monkeypatch, capsys, tmp_path
+) -> None:
+    """The real SessionService, over a backend whose legacy server is silent."""
+    from datetime import UTC, datetime
+
+    from cpsm import cli
+    from cpsm.data.schema import Group, LocalShellConnection, Scene
+    from cpsm.platform.base import Pane, Session
+    from cpsm.services.session_service import UNANSWERED_SERVER, SessionService
+
+    ids = ("web", "db")
+    doc = CpsmDocument(
+        connections=[
+            LocalShellConnection(id=i, launch_profile="local-shell", project_folder="work")
+            for i in ids
+        ],
+        groups=[Group(id=f"g-{i}", name=i, members=[i]) for i in ids],
+        scenes=[Scene(id="day", groups=[f"g-{i}" for i in ids])],
+    )
+    backend = MagicMock()
+    backend.is_legacy.return_value = False
+    backend.own_server_problem.return_value = None
+    backend.server_problems.return_value = ["socket old: no answer"]
+    backend.list_sessions.return_value = [
+        Session(id=f"${n}", name=f"cpsm-{i}", attached=True, created_at=datetime.now(tz=UTC))
+        for n, i in enumerate(ids)
+    ]
+    backend.list_panes.return_value = [
+        Pane(
+            id=f"%{n}",
+            session=f"cpsm-{i}",
+            window_index=0,
+            pane_index=0,
+            pid=None,
+            dead=False,
+            current_command="bash",
+            width=80,
+            height=24,
+            start_command=f"bash launchers/cpsm-launcher-{i}-abcdef12.sh",
+        )
+        for n, i in enumerate(ids)
+    ]
+    config = MagicMock()
+    config.load.return_value = doc
+    for kind, items in (
+        ("connection", doc.connections),
+        ("group", doc.groups),
+        ("scene", doc.scenes),
+    ):
+        lookup = {item.id: item for item in items}
+        getattr(config, f"find_{kind}").side_effect = lambda d, key, found=lookup: found.get(key)
+    service = SessionService(config, backend, MagicMock(), MagicMock(), launcher_tmp_dir=tmp_path)
+    of_scene = (
+        f"{UNANSWERED_SERVER} (socket old: no answer); sessions on it can't be checked, "
+        "so web, db may now be running twice."
+    )
+
+    assert service.launch_scene(doc, "day").warnings == [of_scene]
+
+    monkeypatch.setattr(
+        cli, "_make_services", lambda: SimpleNamespace(session=service, config=config)
+    )
+    monkeypatch.setattr(cli, "_activate_isolation", lambda: None)
+    monkeypatch.setattr(cli, "_report_placement", lambda svc: None)
+    assert cli.dispatch(["launch-scene", "day"]) == 0
+
+    warned = [line for line in capsys.readouterr().out.splitlines() if "[WARN]" in line]
+    assert warned == [f"  [WARN] {of_scene}"]
+
+
 def _rendered(text: str) -> str:
     """What a message box shows for *text*: markup only if Qt takes it for markup."""
     from PySide6.QtGui import Qt, QTextDocument

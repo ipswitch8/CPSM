@@ -29,4 +29,4 @@ cd -- "${_dir}" || {
     echo "ERROR: Cannot cd to ${_PROJECT_FOLDER}"
     exit 1
 }
-exec ${SHELL:-/bin/bash} -il
+exec "${SHELL:-/bin/bash}" -il

@@ -117,21 +117,25 @@ def test_sidebar_tree_present(window: MainWindow) -> None:
     assert tree is not None
 
 
-def test_main_tabwidget_has_one_tab(window: MainWindow) -> None:
-    """Round B reduced the tab widget to a single Screens tab; Connections,
-    Groups, and Active Sessions tabs were removed in favour of the left
-    sidebar driving everything."""
+def test_main_tabwidget_has_screens_and_active_sessions(window: MainWindow) -> None:
+    """The tab widget holds Screens (selected at startup) and Active Sessions;
+    the Connections and Groups widgets are not tabs."""
     tabs = window.findChild(QTabWidget, "tabwidget_main")
     assert tabs is not None
-    assert tabs.count() == 1
+    assert [tabs.widget(i).objectName() for i in range(tabs.count())] == [
+        "tab_screen_map",
+        "tab_active_sessions",
+    ]
+    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Screens", "Active Sessions"]
+    assert tabs.currentIndex() == 0
 
 
-def test_tab_bar_hidden_for_single_tab(window: MainWindow) -> None:
-    """With only one tab, the tab bar must be hidden so it doesn't take up
-    a row of unused chrome above the canvas."""
+def test_tab_bar_shown(window: MainWindow) -> None:
+    """With two tabs the tab bar is the only way to reach the second one."""
     tabs = window.findChild(QTabWidget, "tabwidget_main")
     assert tabs is not None
-    assert tabs.tabBar().isHidden()
+    window.show()
+    assert tabs.tabBar().isVisible()
 
 
 def test_status_bar_present(window: MainWindow) -> None:
@@ -176,17 +180,14 @@ def test_inspector_dock_toggle_f4(qtbot, window: MainWindow) -> None:
 
 
 def test_tab_switch_shortcuts(qtbot, window: MainWindow) -> None:
-    """Ctrl+1..4 shortcuts still exist for backward compatibility but only
-    Ctrl+1 has a real target now (the sole Screens tab). The others are
-    no-ops that don't error."""
+    """Ctrl+1 and Ctrl+2 select the two tabs; Ctrl+3 and Ctrl+4 still exist
+    for backward compatibility and are no-ops that don't error."""
     tabs = window.findChild(QTabWidget, "tabwidget_main")
     assert tabs is not None
 
-    for idx in range(4):
-        sc = window._tab_shortcuts[idx]
-        sc.activated.emit()
-    # The currentIndex never moves past 0 because there's only one tab
-    assert tabs.currentIndex() == 0
+    for key, expected in ((1, 1), (0, 0), (1, 1), (2, 1), (3, 1)):
+        window._tab_shortcuts[key].activated.emit()
+        assert tabs.currentIndex() == expected
 
 
 # ---------------------------------------------------------------------------

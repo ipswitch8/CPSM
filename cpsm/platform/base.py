@@ -256,6 +256,18 @@ class MultiplexerBackend(ABC):
         """Return the argv that attaches a terminal to *session*."""
         return ["tmux", "attach", "-t", f"={session}:"]
 
+    def sessions_beside(self, pane_id: str) -> list[Session]:
+        """Return the sessions of the server that holds *pane_id*."""
+        return self.list_sessions()
+
+    def attach_argv_for(self, pane_id: str, session: str) -> list[str]:
+        """Return the argv that attaches to *session* on *pane_id*'s server.
+
+        Two servers can hold sessions of one name, which :meth:`attach_argv`
+        cannot tell apart.
+        """
+        return self.attach_argv(session)
+
     def same_server(self, first: str, second: str) -> bool:
         """True if the two targets live on one server, so panes can move between them."""
         return True

@@ -72,13 +72,13 @@ def _open_win(qtbot, doc: CpsmDocument) -> MainWindow:
 # ---------------------------------------------------------------------------
 
 
-def test_screens_tab_has_no_title(qtbot) -> None:
-    """Round B removed the tab title (only one tab — no need for a label)."""
+def test_screens_tab_has_a_title(qtbot) -> None:
+    """The Screens tab is labelled, now that Active Sessions sits beside it."""
     win = _open_win(qtbot, CpsmDocument())
     tabs = win.findChild(QTabWidget, "tabwidget_main")
     assert tabs is not None
-    assert tabs.count() == 1
-    assert tabs.tabText(0) == ""
+    assert tabs.count() == 2
+    assert tabs.tabText(0) == "Screens"
 
 
 def test_live_radio_present(qtbot) -> None:

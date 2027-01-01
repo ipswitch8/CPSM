@@ -8,6 +8,7 @@ or actual multiplexer backend.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -653,7 +654,8 @@ class TestStatusPollerRunDirect:
         We use a 3-call sequence: first call returns pane, second call returns
         empty (triggering UNKNOWN), third call stops the loop.
         """
-        pane = _make_pane("%1")
+        command = "bash launchers/cpsm-launcher-web-abcdef12.sh"
+        pane = replace(_make_pane("%1"), start_command=command)
         backend = MagicMock()
         call_count = [0]
         poller_holder: list[StatusPoller] = []
@@ -679,7 +681,7 @@ class TestStatusPollerRunDirect:
         )
         poller.run()
 
-        assert any(u.pane_id == "%1" for u in unknown)
+        assert [(u.pane_id, u.start_command) for u in unknown] == [("%1", command)]
 
     def test_run_handles_backend_exception(self) -> None:
         """list_panes raising does not crash run(); it sleeps and retries."""

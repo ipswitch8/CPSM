@@ -275,13 +275,13 @@ group_folders: [Archive]
 
 ## 3. GUI
 
-Main window: menu bar / toolbar / sidebar tree (with profile icons 🔗💻⌨$⚙) / tabbed main content (Connections, Groups, Layouts, Screen Map, Active Sessions) / inspector dock / status bar.
+Main window: menu bar / toolbar / sidebar tree (with profile icons 🔗💻⌨$⚙) / tabbed main content (Screens, selected at startup, and Active Sessions; Connections and Groups are reached from the sidebar, not from tabs) / inspector dock / status bar.
 
 Dialogs: dlg_welcome, dlg_import_preview, dlg_reimport_merge, dlg_connection_editor, dlg_group_editor, dlg_layout_editor, dlg_ssh_key_manager, dlg_generate_key, dlg_deploy_key, dlg_settings, dlg_launcher_templates, dlg_drop_disambiguation, dlg_validation_errors, dlg_about, dlg_confirm_destroy, dlg_launch_progress, dlg_config_load_error.
 
 Selenium: every interactive widget gets stable `setObjectName()` from domain id (never positional indexes); `setAccessibleName()`, `setAccessibleDescription()`. CI lint enforces.
 
-Shortcuts: Ctrl+N new conn, Ctrl+Shift+N new group, Ctrl+S save, Ctrl+O open, Ctrl+I import, Ctrl+L validate, F5 launch, Ctrl+Shift+L scene, Shift+F5 stop, Ctrl+R reconnect, F4 inspector, Ctrl+F find, Ctrl+1-5 tabs, Ctrl+M Live↔Preview, Ctrl+T templates. Drag modifiers: Shift forces horizontal split, Ctrl forces vertical, Alt disables snap, Shift+drag-out forces Kill Pane.
+Shortcuts: Ctrl+N new conn, Ctrl+Shift+N new group, Ctrl+S save, Ctrl+O open, Ctrl+I import, Ctrl+L validate, F5 launch, Ctrl+Shift+L scene, Shift+F5 stop, Ctrl+R reconnect, F4 inspector, Ctrl+F find, Ctrl+1 Screens tab, Ctrl+2 Active Sessions tab, Ctrl+M Live↔Preview, Ctrl+T templates. Drag modifiers: Shift forces horizontal split, Ctrl forces vertical, Alt disables snap, Shift+drag-out forces Kill Pane.
 
 ## 4. YAML Editor
 
@@ -342,6 +342,8 @@ A layout launch reconciles sessions that already exist; on tmux and itmux, windo
 
 Scene: launches groups in order applying `on_conflict` (error/first-wins/last-wins).
 
+No terminal: on every launch path (single, already running, group, scene, Reconnect) a session that is running but that no terminal could be opened for is a warning, not a failure. The result succeeds and carries `Session '<name>' is running, but no terminal could be opened.`; `cpsm launch`, `launch-group` and `launch-scene` print it as `[WARN]` (and include it in `--json`) and exit 0. The GUI shows it in a dialog once per session name per app run, and in the status bar after that. Attach from Active Sessions (5.8), which only opens a terminal, reports it as a failure.
+
 ### 5.7 Disconnect / Reconnect
 
 Detection: status poller watches `#{pane_dead}`. `remain-on-exit on` keeps dead panes visible. `capture-pane -p -S -200` for last 2KB.
@@ -360,7 +362,24 @@ Auto-reconnect: walks `reconnect_backoff_ms`; gates on non-zero exit by default;
 
 ### 5.8 Active Sessions Panel
 
-QTableView columns: Status icon | Profile glyph | Connection | Launched From | tmux Target | Started | Latency (remote) | Actions (Attach/Reconnect/Kill). Empty-slot panes excluded.
+The Active Sessions tab, beside the Screens tab. It is a QTableView with one row per pane the status poller reports, including panes CPSM did not start. Empty-slot placeholder panes are excluded. A pane that disappears stays for one more poll.
+
+| Column | Content |
+|---|---|
+| Status | Dot coloured by pane state |
+| Profile | The connection's profile glyph; `?` when the pane belongs to no known connection |
+| Connection | The connection's name. For a CPSM pane whose connection has been deleted, its id; for any other pane, the tmux pane id |
+| Launched From | Empty (not populated) |
+| tmux Target | `session:pane_id` |
+| Started | Time the panel first saw the pane, not the time the pane was started |
+| Latency | Empty (not populated) |
+| Actions | Buttons below; one is shown only when it applies |
+
+- **Attach** (every row) opens a terminal on the pane's tmux session, which shows that session's active window. A session that already has a client attached gets no second terminal, and the status bar says so.
+- **Reconnect** (panes of a known connection) is the GUI Reconnect of 5.7 for that row's pane.
+- **Kill** (panes CPSM started, except those on a legacy server) asks for confirmation, then runs `kill-pane` on that pane alone and deletes its launcher file if no other pane uses it. The connection's other panes and the session's other panes are left running.
+
+Attach and Kill do nothing but report it if the pane is gone, or now runs something else.
 
 ## 6. Visual Screen Mapping
 

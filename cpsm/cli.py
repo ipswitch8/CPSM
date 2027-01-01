@@ -706,6 +706,8 @@ def cmd_launch_scene(args: argparse.Namespace) -> int:
         }
         print(json.dumps(payload))
     else:
+        from cpsm.services.session_service import UNANSWERED_SERVER
+
         for err in result.errors:
             print(f"ERROR: {err}", file=sys.stderr)
         for gr in result.group_results:
@@ -713,6 +715,10 @@ def cmd_launch_scene(args: argparse.Namespace) -> int:
             print(f"  [{status}] group '{gr.group_id}'")
             for err in gr.errors:
                 print(f"ERROR: {gr.group_id}: {err}", file=sys.stderr)
+            for w in gr.warnings:
+                # The scene's own warning of this names every connection.
+                if not w.startswith(UNANSWERED_SERVER):
+                    print(f"  [WARN] {w}")
             for mr in gr.member_results:
                 for err in mr.errors:
                     print(f"ERROR: {mr.connection_id}: {err}", file=sys.stderr)
