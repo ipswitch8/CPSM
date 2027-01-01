@@ -603,6 +603,20 @@ class ActiveSessionsWidget(QWidget):
         # Nor does showing another button in one: without this the column
         # would be a poll behind the buttons its rows offer.
         self._table.resizeColumnToContents(_COL_ACTIONS)
+        self._keep_room_for_buttons()
+
+    def _keep_room_for_buttons(self) -> None:
+        """Make the table no narrower than a row's buttons.
+
+        A window shrinks its central area before its docks, which keep the
+        width their text asks for: with a large font that leaves the table
+        narrower than the buttons unless it says how narrow it can be.
+        """
+        widest = max((bar.sizeHint().width() for bar in self._action_bars.values()), default=0)
+        if widest:
+            widest += 2 * self._table.frameWidth()
+            widest += self._table.verticalScrollBar().sizeHint().width()
+        self._table.setMinimumWidth(widest)
 
     # ------------------------------------------------------------------
     # Public accessors (for testing)

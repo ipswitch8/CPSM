@@ -13,7 +13,12 @@ import pytest
 
 from cpsm.platform.process_runner import ProcessRunner
 from cpsm.platform.routing_backend import RoutingTmuxBackend
-from cpsm.platform.tmux_backend import DedicatedServerError, ServerQueryError, TmuxBackend
+from cpsm.platform.tmux_backend import (
+    _MARKER,
+    DedicatedServerError,
+    ServerQueryError,
+    TmuxBackend,
+)
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="tmux sockets")
 
@@ -108,7 +113,7 @@ def test_stop_does_not_claim_success_for_a_session_it_could_not_kill(
     qapp, monkeypatch, tmp_path: Path, action: str, fail: tuple[str, ...]
 ) -> None:
     shown = _warnings(monkeypatch)
-    window = _window_over(_LegacyServer("$1|cpsm-web|0|0|.", fail), tmp_path)
+    window = _window_over(_LegacyServer(f"$1|cpsm-web|0|0|{_MARKER}", fail), tmp_path)
 
     if action == "connection":
         window._stop_connection(MagicMock(id="web"))

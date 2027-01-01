@@ -20,7 +20,7 @@ from cpsm.platform.base import PaneListingError
 from cpsm.platform.itmux_backend import ItmuxBackend
 from cpsm.platform.psmux_backend import PsmuxBackend
 from cpsm.platform.routing_backend import RoutingTmuxBackend
-from cpsm.platform.tmux_backend import TmuxBackend
+from cpsm.platform.tmux_backend import _MARKER, TmuxBackend
 from cpsm.services import pane_command
 from cpsm.services.pane_command import build_pane_command, discard_launchers
 from cpsm.services.session_service import SessionService
@@ -321,7 +321,7 @@ def _tmux_server(**replies: object) -> TmuxBackend:
     return TmuxBackend(socket_name="x", runner=runner, start_server=False)
 
 
-_SESSION_ROW = "$0|cpsm-new|0|0|.\n"
+_SESSION_ROW = f"$0|cpsm-new|0|0|{_MARKER}\n"
 _NO_SERVER = (1, "no server running on /tmp/s")
 
 

@@ -8,7 +8,10 @@ typed dataclass values.
 
 from __future__ import annotations
 
+import logging
+import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -17,6 +20,7 @@ import pytest
 
 from cpsm.platform.base import PaneListingError
 from cpsm.platform.tmux_backend import (
+    _MARKER,
     TmuxBackend,
     _parse_bool,
     _parse_format,
@@ -245,7 +249,7 @@ class TestCapabilityProbing:
 # list_sessions
 # ---------------------------------------------------------------------------
 
-_SESSION_OUTPUT = "$0|mysession|1|1700000000|.\n$1|other|0|1700001000|.\n"
+_SESSION_OUTPUT = f"$0|mysession|1|1700000000|{_MARKER}\n$1|other|0|1700001000|{_MARKER}\n"
 
 
 class TestListSessions:
@@ -283,7 +287,7 @@ class TestListSessions:
 # list_windows
 # ---------------------------------------------------------------------------
 
-_WINDOW_OUTPUT = "@0|0|main|even-horizontal|.\n@1|1|logs|tiled|.\n"
+_WINDOW_OUTPUT = f"@0|0|main|even-horizontal|{_MARKER}\n@1|1|logs|tiled|{_MARKER}\n"
 
 
 class TestListWindows:
@@ -318,7 +322,7 @@ class TestListWindows:
 # list_panes
 # ---------------------------------------------------------------------------
 
-_PANE_OUTPUT = "s1|0|0|%0|1234|0|80|24||||||bash|.\ns1|0|1|%1||1|40|24||||||sleep|.\n"
+_PANE_OUTPUT = f"s1|0|0|%0|1234|0|80|24||||||{_MARKER}|bash|{_MARKER}\ns1|0|1|%1||1|40|24||||||{_MARKER}|sleep|{_MARKER}\n"
 
 
 class TestListPanes:
@@ -353,7 +357,9 @@ class TestListPanes:
 
     def test_dead_pane_no_pid(self) -> None:
         backend, runner = _make_backend()
-        runner.run.return_value = _make_result("s1|0|1|%1||1|40|24||||||sleep|.\n")
+        runner.run.return_value = _make_result(
+            f"s1|0|1|%1||1|40|24||||||{_MARKER}|sleep|{_MARKER}\n"
+        )
         panes = backend.list_panes()
         assert panes[0].pid is None
         assert panes[0].dead is True
@@ -369,7 +375,7 @@ class TestNewSession:
         backend, runner = _make_backend()
         runner.run.side_effect = [
             _make_result(),  # new-session
-            _make_result("$0|newsess|0|1700000000|.\n"),  # list-sessions for re-query
+            _make_result(f"$0|newsess|0|1700000000|{_MARKER}\n"),  # list-sessions for re-query
         ]
         backend.new_session("newsess", 120, 40)
         first_call = runner.run.call_args_list[0]
@@ -380,7 +386,7 @@ class TestNewSession:
         backend, runner = _make_backend()
         runner.run.side_effect = [
             _make_result(),
-            _make_result("$0|newsess|1|1700000000|.\n"),
+            _make_result(f"$0|newsess|1|1700000000|{_MARKER}\n"),
         ]
         backend.new_session("newsess", 80, 24, detached=False)
         first_argv = runner.run.call_args_list[0][0][0]
@@ -390,7 +396,7 @@ class TestNewSession:
         backend, runner = _make_backend()
         runner.run.side_effect = [
             _make_result(),
-            _make_result("$0|newsess|0|1700000000|.\n"),
+            _make_result(f"$0|newsess|0|1700000000|{_MARKER}\n"),
         ]
         sess = backend.new_session("newsess", 80, 24)
         assert sess.name == "newsess"
@@ -425,7 +431,7 @@ class TestAttachKillSession:
 class TestNewWindow:
     def test_argv_no_name(self) -> None:
         backend, runner = _make_backend()
-        runner.run.return_value = _make_result("@2|2|bash|even-horizontal|.\n")
+        runner.run.return_value = _make_result(f"@2|2|bash|even-horizontal|{_MARKER}\n")
         backend.new_window("mysess")
         argv = runner.run.call_args[0][0]
         assert argv == [
@@ -440,7 +446,7 @@ class TestNewWindow:
 
     def test_argv_with_name(self) -> None:
         backend, runner = _make_backend()
-        runner.run.return_value = _make_result("@2|2|editor|even-horizontal|.\n")
+        runner.run.return_value = _make_result(f"@2|2|editor|even-horizontal|{_MARKER}\n")
         backend.new_window("mysess", name="editor")
         argv = runner.run.call_args[0][0]
         assert "-n" in argv
@@ -448,7 +454,7 @@ class TestNewWindow:
 
     def test_returns_window(self) -> None:
         backend, runner = _make_backend()
-        runner.run.return_value = _make_result("@2|2|editor|tiled|.\n")
+        runner.run.return_value = _make_result(f"@2|2|editor|tiled|{_MARKER}\n")
         win = backend.new_window("mysess", name="editor")
         assert win.index == 2
         assert win.name == "editor"
@@ -516,7 +522,7 @@ class TestLayoutMethods:
 # split_pane
 # ---------------------------------------------------------------------------
 
-_SPLIT_PANE_OUTPUT = "%3|s1|0|2|5678|0|40|24||||||bash|.\n"
+_SPLIT_PANE_OUTPUT = f"%3|s1|0|2|5678|0|40|24||||||{_MARKER}|bash|{_MARKER}\n"
 
 
 class TestSplitPane:
@@ -605,7 +611,7 @@ class TestPaneMiscMethods:
 class TestBreakMovePane:
     def test_break_pane_argv_detached(self) -> None:
         backend, runner = _make_backend()
-        runner.run.return_value = _make_result("@3|2|bash|even-horizontal|.\n")
+        runner.run.return_value = _make_result(f"@3|2|bash|even-horizontal|{_MARKER}\n")
         backend.break_pane("%1")
         argv = runner.run.call_args[0][0]
         assert argv == [
@@ -621,14 +627,14 @@ class TestBreakMovePane:
 
     def test_break_pane_argv_attached(self) -> None:
         backend, runner = _make_backend()
-        runner.run.return_value = _make_result("@3|2|bash|even-horizontal|.\n")
+        runner.run.return_value = _make_result(f"@3|2|bash|even-horizontal|{_MARKER}\n")
         backend.break_pane("%1", detached=False)
         argv = runner.run.call_args[0][0]
         assert "-d" not in argv
 
     def test_break_pane_returns_window(self) -> None:
         backend, runner = _make_backend()
-        runner.run.return_value = _make_result("@3|2|bash|even-horizontal|.\n")
+        runner.run.return_value = _make_result(f"@3|2|bash|even-horizontal|{_MARKER}\n")
         win = backend.break_pane("%1")
         assert win.id == "@3"
         assert win.index == 2
@@ -794,7 +800,7 @@ class TestExactSessionTargets:
 
 
 def _dead_row(pane: int, status: str = "", signal: str = "") -> str:
-    return f"s1|0|{pane}|%{pane}|1234|1|80|24|{status}|{signal}||||bash|.\n"
+    return f"s1|0|{pane}|%{pane}|1234|1|80|24|{status}|{signal}||||{_MARKER}|bash|{_MARKER}\n"
 
 
 class TestListPanesNudgesAnUnreapedPane:
@@ -832,7 +838,11 @@ class TestListPanesNudgesAnUnreapedPane:
 
     @pytest.mark.parametrize(
         "row",
-        [_dead_row(0, "0"), _dead_row(0, signal="15"), "s1|0|0|%0|1234|0|80|24||||||bash|.\n"],
+        [
+            _dead_row(0, "0"),
+            _dead_row(0, signal="15"),
+            f"s1|0|0|%0|1234|0|80|24||||||{_MARKER}|bash|{_MARKER}\n",
+        ],
     )
     def test_nothing_extra_runs_otherwise(self, row: str) -> None:
         backend, commands = self._backend(row)
@@ -859,18 +869,25 @@ class TestForgedListingRows:
 
     @pytest.mark.parametrize(
         "row",
-        ["s|0|0|;kill-server|1|0|80|24||||||bash|.\n", "s|0|0|cpsm-web|1|1|80|24||||||bash|.\n"],
+        [
+            f"s|0|0|;kill-server|1|0|80|24||||||{_MARKER}|bash|{_MARKER}\n",
+            f"s|0|0|cpsm-web|1|1|80|24||||||{_MARKER}|bash|{_MARKER}\n",
+        ],
     )
     def test_a_row_without_a_pane_id_is_dropped(self, row: str) -> None:
         backend, runner = _make_backend()
-        runner.run.return_value = _make_result(row + "s|0|1|%3|2|0|80|24||||||bash|.\n")
+        runner.run.return_value = _make_result(
+            row + f"s|0|1|%3|2|0|80|24||||||{_MARKER}|bash|{_MARKER}\n"
+        )
 
         assert [p.id for p in backend.list_panes()] == ["%3"]
 
     @pytest.mark.parametrize("junk", ["win|c25f,80x24,0,0,0", "x|1|y|z", "@x|1|y|z"])
     def test_a_row_without_a_window_id_is_dropped(self, junk: str) -> None:
         backend, runner = _make_backend()
-        runner.run.return_value = _make_result(f"@1|0|new|.\n{junk}|.\n@2|1|w|layout|.\n")
+        runner.run.return_value = _make_result(
+            f"@1|0|new|{_MARKER}\n{junk}|{_MARKER}\n@2|1|w|layout|{_MARKER}\n"
+        )
 
         assert [w.id for w in backend.list_windows("s")] == ["@1", "@2"]
 
@@ -879,7 +896,7 @@ class TestForgedListingRows:
         backend, runner = _make_backend()
         title = f"a{separator}s|0|0|%9|1|0|bash|80|24"
         runner.run.return_value = _make_result(
-            f"s|0|0|%3|2|0|80|24|||{title.replace('|', '%7C')}|||bash|.\n"
+            f"s|0|0|%3|2|0|80|24|||{title.replace('|', '%7C')}|||{_MARKER}|bash|{_MARKER}\n"
         )
 
         (pane,) = backend.list_panes()
@@ -952,15 +969,21 @@ class TestReapNudge:
 # What tmux 3.8 printed on MSYS2 when reading the command took too long: the row
 # as far as that, and nothing after it.
 _CUT_ROW = "s1|0|1|%1|1901|0|80|24|\n"
-_BEFORE_COMMAND = "s1|0|1|%1|1901|0|80|24||||bash x.sh||\n"
-_IN_COMMAND = "s1|0|1|%1|1901|0|80|24||||bash x.sh||ba\n"
-_FULL_ROW = "s1|0|1|%1|1901|0|80|24||||bash x.sh||bash|.\n"
+_NO_MARKER = "s1|0|1|%1|1901|0|80|24||||bash x.sh||\n"
+_BEFORE_COMMAND = f"s1|0|1|%1|1901|0|80|24||||bash x.sh||{_MARKER}|\n"
+_IN_COMMAND = f"s1|0|1|%1|1901|0|80|24||||bash x.sh||{_MARKER}|ba\n"
+# tmux ran out of time while it read the command: all of it, but no last marker.
+_SLOW_COMMAND = f"s1|0|1|%1|1901|0|80|24||||bash x.sh||{_MARKER}|bash|\n"
+_FULL_ROW = f"s1|0|1|%1|1901|0|80|24||||bash x.sh||{_MARKER}|bash|{_MARKER}\n"
 
 
 # Every "|" is there; only the command, the last and slowest field, is not.
-_SPLIT_BEFORE_COMMAND = "%3|s1|0|2|5678|0|40|24||||||\n"
-_SPLIT_IN_COMMAND = "%3|s1|0|2|5678|0|40|24||||||ba\n"
-_NEW_ROW = "%3|s1|0|2|5678|0|40|24||||||bash|.\n"
+_SPLIT_BEFORE_COMMAND = f"%3|s1|0|2|5678|0|40|24||||||{_MARKER}|\n"
+_SPLIT_IN_COMMAND = f"%3|s1|0|2|5678|0|40|24||||||{_MARKER}|ba\n"
+_SPLIT_SLOW_COMMAND = f"%3|s1|0|2|5678|0|40|24||||||{_MARKER}|bash|\n"
+_SECRET_TITLE = "title --password=hunter2"
+_SECRET_COMMAND = "mysql -phunter2"
+_NEW_ROW = f"%3|s1|0|2|5678|0|40|24||||||{_MARKER}|bash|{_MARKER}\n"
 
 
 class TestASplitOrJoinReplyCutShort:
@@ -1025,6 +1048,16 @@ class TestASplitOrJoinReplyCutShort:
         assert len(self._commands(runner)) == 4
         assert self._commands(runner)[1:] == [self._asks_for("%3")] * 3
 
+    @pytest.mark.parametrize("method", ["split_pane", "join_pane"])
+    def test_a_slow_command_is_taken_at_once(self, method: str) -> None:
+        backend, runner = self._backend(_SPLIT_SLOW_COMMAND)
+        arguments = ("%0", "h") if method == "split_pane" else ("%3", "%0", "h")
+
+        pane = getattr(backend, method)(*arguments)
+
+        assert (pane.id, pane.current_command) == ("%3", "bash")
+        assert len(self._commands(runner)) == 1
+
     def test_a_split_with_no_id_is_not_repeated(self) -> None:
         backend, runner = self._backend("\n")
 
@@ -1048,7 +1081,7 @@ class TestAListingRowCutShort:
         backend._sleep = lambda _seconds: None
         return backend, runner
 
-    @pytest.mark.parametrize("cut", [_CUT_ROW, _BEFORE_COMMAND, _IN_COMMAND])
+    @pytest.mark.parametrize("cut", [_CUT_ROW, _NO_MARKER, _BEFORE_COMMAND, _IN_COMMAND])
     def test_the_listing_is_asked_for_again(self, cut: str) -> None:
         backend, runner = self._backend(cut, _FULL_ROW)
 
@@ -1060,7 +1093,18 @@ class TestAListingRowCutShort:
 
     @pytest.mark.parametrize(
         "cut",
-        [_CUT_ROW, "s1|\n", "s1|0|1|%1|1901|0|80|24|\r\n", _BEFORE_COMMAND, _IN_COMMAND],
+        [
+            _CUT_ROW,
+            "s1|\n",
+            "s1|0|1|%1|1901|0|80|24|\r\n",
+            _NO_MARKER,
+            _BEFORE_COMMAND,
+            _IN_COMMAND,
+            # Cut before the first marker, after fields that look like one.
+            "s1|0|1|%1|1901|0|80|24|||.|.|.|\n",
+            # The command read as nothing, and no marker after it.
+            f"s1|0|1|%1|1901|0|80|24||||bash x.sh||{_MARKER}||\n",
+        ],
     )
     def test_one_that_stays_cut_is_a_failure_not_a_pane(self, cut: str) -> None:
         backend, runner = self._backend(cut, cut, cut)
@@ -1099,6 +1143,55 @@ class TestAListingRowCutShort:
         assert len(backend.list_panes_complete()) == panes
         assert runner.run.call_count == 1
 
+    @pytest.mark.parametrize("listing", ["list_panes", "list_panes_complete"])
+    def test_a_slow_command_is_taken_at_once(self, listing: str) -> None:
+        backend, runner = self._backend(_SLOW_COMMAND + _FULL_ROW.replace("%1", "%2"))
+
+        panes = getattr(backend, listing)()
+
+        assert [(p.id, p.current_command, p.start_command) for p in panes] == [
+            ("%1", "bash", "bash x.sh"),
+            ("%2", "bash", "bash x.sh"),
+        ]
+        assert runner.run.call_count == 1
+
+    def test_a_slow_command_is_read_as_the_system_gave_it(self) -> None:
+        # Not escaped either, once the time is up.
+        backend, _runner = self._backend(_SLOW_COMMAND.replace("|bash|", "|a%7C|b.|"))
+
+        (pane,) = backend.list_panes()
+
+        assert pane.current_command == "a%7C|b."
+
+    @pytest.mark.parametrize("listing", ["list_panes", "list_panes_complete"])
+    @pytest.mark.parametrize(
+        "cut, where",
+        [
+            ("\n", "0 of 16 fields printed, stopped at session_name; row of 0 characters"),
+            (_CUT_ROW, "8 of 16 fields printed, stopped at pane_dead_status; row of 23"),
+            (_BEFORE_COMMAND, "14 of 16 fields printed, stopped at pane_current_command;"),
+            (_IN_COMMAND, "14 of 16 fields printed, stopped at pane_current_command;"),
+            (_NO_MARKER, "13 of 16 fields printed, stopped at marker;"),
+        ],
+        ids=["empty", "early", "before-command", "in-command", "first-marker"],
+    )
+    def test_the_error_shows_where_the_row_was_cut(
+        self, listing: str, cut: str, where: str
+    ) -> None:
+        backend, _runner = self._backend(*[cut] * 3)
+
+        with pytest.raises((PaneListingError, subprocess.CalledProcessError)) as caught:
+            getattr(backend, listing)()
+
+        assert where in str(caught.value)
+
+    def test_a_cut_row_is_not_taken_for_a_message_from_tmux(self) -> None:
+        row = "s1|0|1|%1|1901|0|80|24|||no server running on /s|\n"
+        backend, _runner = self._backend(*[row] * 3)
+
+        with pytest.raises(PaneListingError):
+            backend.list_panes_complete()
+
     @pytest.mark.parametrize(
         "listing, cut",
         [
@@ -1119,19 +1212,76 @@ class TestAListingRowCutShort:
         assert "format time limit" in str(caught.value.stderr)
 
     def test_a_value_ending_like_the_marker_does_not_end_a_row(self) -> None:
-        # The title is "x|.", escaped as tmux sends it; the row stops after it.
-        cut = "s1|0|1|%1|1901|0|80|24|||x%7C.|\n"
-        backend, runner = self._backend(cut, _FULL_ROW.replace("80|24|||", "80|24|||x%7C."))
+        # The title ends as a row does, escaped as tmux sends it; the row stops after it.
+        cut = f"s1|0|1|%1|1901|0|80|24|||x%7C{_MARKER}|\n"
+        full = _FULL_ROW.replace("80|24|||", f"80|24|||x%7C{_MARKER}")
+        backend, runner = self._backend(cut, full)
 
         (pane,) = backend.list_panes()
 
-        assert pane.title == "x|."
+        assert pane.title == f"x|{_MARKER}"
         assert runner.run.call_count == 2
 
     def test_the_marker_is_no_part_of_the_last_field(self) -> None:
-        backend, _runner = self._backend("@2|2|bash|even-horizontal|.\n")
+        backend, _runner = self._backend(f"@2|2|bash|even-horizontal|{_MARKER}\n")
 
         assert backend.new_window("s").layout == "even-horizontal"
+
+    def test_the_marker_is_new_in_every_process(self) -> None:
+        # Nothing but letters and digits: no meaning to tmux or to a command line.
+        assert re.fullmatch(r"[a-z0-9]{20}", _MARKER)
+        code = "from cpsm.platform.tmux_backend import _MARKER; print(_MARKER)"
+        other = subprocess.run(
+            [sys.executable, "-c", code], check=True, capture_output=True, text=True, timeout=60
+        ).stdout.strip()
+
+        assert other != _MARKER
+
+    # The time ran out while tmux read the title, which it then printed
+    # unescaped: a remote host chose it to look like the rest of a row.
+    @pytest.mark.parametrize("guess", [".", "cpsm0000000000000000"])
+    def test_a_forged_title_does_not_pass_for_a_row(self, guess: str) -> None:
+        forged = f"s1|0|1|%1|1901|0|80|24|||x|FAKE-START|me|{guess}|ssh||\n"
+        backend, _runner = self._backend(*[forged] * 3)
+
+        with pytest.raises(PaneListingError):
+            backend.list_panes_complete()
+
+    @pytest.mark.parametrize("guess", [".", "cpsm0000000000000000"])
+    def test_a_forged_title_does_not_pass_for_a_split_reply(self, guess: str) -> None:
+        forged = f"%3|s1|0|2|5678|0|40|24|||x|FAKE-START|me|{guess}|ssh||\n"
+        backend, _runner = self._backend(*[forged] * 4)
+        backend._sync_environment = lambda _target: None  # type: ignore[method-assign]
+
+        with pytest.raises(RuntimeError, match="format time limit"):
+            backend.split_pane("%0", "h")
+
+    def test_nothing_a_cut_row_holds_is_shown_or_logged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The listing takes in panes CPSM did not start.
+        row = f"s1|0|1|%1|1901|0|80|24|||{_SECRET_TITLE}|{_SECRET_COMMAND}|\n"
+        split = f"%3|s1|0|2|5678|0|40|24|||{_SECRET_TITLE}|{_SECRET_COMMAND}|\n"
+        shown: list[str] = []
+        with caplog.at_level(logging.DEBUG):
+            for call, replies in (
+                (("list_panes",), [row] * 3),
+                (("list_panes_complete",), [row] * 3),
+                (("list_sessions",), [f"$0|{_SECRET_TITLE}|\n"] * 3),
+                (("split_pane", "%0", "h"), [split] * 4),
+                (("join_pane", "%3", "%0", "h"), [split] * 4),
+                (("split_pane", "%0", "h"), [_SECRET_COMMAND]),
+            ):
+                backend, _runner = self._backend(*replies)
+                backend._sync_environment = lambda _target: None  # type: ignore[method-assign]
+                with pytest.raises((RuntimeError, subprocess.CalledProcessError)) as caught:
+                    getattr(backend, call[0])(*call[1:])
+                error = caught.value
+                kept = [getattr(error, name, None) for name in ("output", "stdout", "stderr")]
+                shown += [str(error), repr(error), *map(str, kept)]
+
+        assert "hunter2" not in "".join(shown) + caplog.text
+        assert "format time limit" in caplog.text
 
     def test_every_row_format_ends_with_the_marker(self) -> None:
         for fmt in (
@@ -1140,7 +1290,7 @@ class TestAListingRowCutShort:
             TmuxBackend._PANE_FMT,
             TmuxBackend._SPLIT_PANE_FMT,
         ):
-            assert fmt.endswith("|#{l:.}")
+            assert fmt.endswith(f"|#{{l:{_MARKER}}}")
 
     def test_the_command_is_the_last_field_asked_for(self) -> None:
         for fields, fmt in (
@@ -1148,4 +1298,5 @@ class TestAListingRowCutShort:
             (TmuxBackend._SPLIT_PANE_FIELDS, TmuxBackend._SPLIT_PANE_FMT),
         ):
             assert fields[-1] == "pane_current_command"
-            assert fmt.endswith(":pane_current_command}|#{l:.}")
+            assert fmt.endswith(f":pane_current_command}}|#{{l:{_MARKER}}}")
+            assert f":@cpsm_run_as}}|#{{l:{_MARKER}}}|#{{s/" in fmt

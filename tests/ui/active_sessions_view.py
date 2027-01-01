@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QCoreApplication, QPoint, QRect
-from PySide6.QtWidgets import QMainWindow, QPushButton, QTableView
+from PySide6.QtGui import QFontDatabase, QFontInfo
+from PySide6.QtWidgets import QDockWidget, QMainWindow, QPushButton, QTableView
 
 
 def usable_button(window: QMainWindow, name: str) -> QPushButton:
@@ -23,7 +24,11 @@ def usable_button(window: QMainWindow, name: str) -> QPushButton:
     place = QRect(button.mapTo(view, QPoint(0, 0)), button.size())
     detail = (
         f"{name} at {place.getRect()}, view {view.size().toTuple()}, "
-        f"columns {[table.columnWidth(i) for i in range(table.model().columnCount())]}"
+        f"columns {[table.columnWidth(i) for i in range(table.model().columnCount())]}, "
+        f"window {window.size().toTuple()}, "
+        f"docks {[(d.objectName(), d.width()) for d in window.findChildren(QDockWidget)]}, "
+        f"font {QFontInfo(button.font()).family()!r} {button.font().pointSizeF()}pt "
+        f"of {len(QFontDatabase.families())} families"
     )
     assert button.isVisible(), detail
     assert button.width() >= button.sizeHint().width(), detail

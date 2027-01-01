@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,11 +13,19 @@ from unittest.mock import MagicMock
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, Signal
-from PySide6.QtWidgets import QMessageBox, QPushButton, QTableView, QTabWidget
+from PySide6.QtWidgets import (
+    QDockWidget,
+    QMessageBox,
+    QPushButton,
+    QTableView,
+    QTabWidget,
+)
 
 from cpsm.data.schema import CpsmDocument, LocalShellConnection
 from cpsm.platform import terminal_launcher
 from cpsm.platform.base import Pane, Session
+from cpsm.platform.process_runner import ProcessRunner
+from cpsm.platform.tmux_backend import TmuxBackend
 from cpsm.services.session_service import SessionService
 from cpsm.ui.main_window import MainWindow
 from cpsm.workers.status_poller import PaneState, PaneStatus
@@ -405,6 +414,112 @@ def test_every_button_can_be_clicked(
     assert window.size().toTuple() == size  # nothing made the window bigger
 
 
+@pytest.mark.parametrize("selected_first", [True, False], ids=["then-poll", "after-poll"])
+@pytest.mark.parametrize("font_pt", [None, 16.0], ids=["default-font", "16pt"])
+def test_a_long_inspector_value_leaves_the_buttons_room(
+    shown: Any, font_pt: float | None, selected_first: bool
+) -> None:
+    window, poller, _ = shown
+    window.resize(1000, 600)
+    long_value = _WEB.model_copy(update={"notes": "a note that goes on and on " * 20})
+    steps = [lambda: window._show_inspector_for(long_value), lambda: poller.poll(_status())]
+    for step in steps if selected_first else reversed(steps):
+        step()
+
+    for name in ("attach", "reconnect", "kill"):
+        usable_button(window, f"btn_{name}_%7")
+    assert window.size().toTuple() == (1000, 600)
+
+
+def test_the_inspector_still_widens_for_a_long_value(shown: Any) -> None:
+    window = shown[0]
+    dock = window.findChild(QDockWidget, "dock_inspector")
+    assert dock is not None
+    QCoreApplication.processEvents()
+    before = dock.width()
+
+    window._show_inspector_for(_WEB.model_copy(update={"notes": "long " * 200}))
+    QCoreApplication.processEvents()
+
+    assert dock.width() > before
+    assert dock.width() >= 500
+
+
+class _CutListing(ProcessRunner):
+    """tmux cutting short the row of a pane CPSM did not start."""
+
+    def run(self, argv: list[str], **kwargs: Any) -> Any:  # type: ignore[override]
+        out = "tmux 3.4"
+        if "list-panes" in argv:
+            out = "s1|0|1|%1|1901|0|80|24|||--password=hunter2|mysql -phunter2|\n"
+        return subprocess.CompletedProcess(list(argv), 0, out, "")
+
+
+@pytest.mark.parametrize("button", ["attach", "kill"])
+def test_a_cut_listing_shows_nothing_of_the_row_in_the_dialog(
+    qtbot: Any,
+    shown: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    button: str,
+) -> None:
+    window, poller, _ = shown
+    backend = TmuxBackend(runner=_CutListing())
+    backend._sleep = lambda _seconds: None
+    window._services.session = SessionService(MagicMock(), backend, MagicMock(), MagicMock())
+    warnings: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, text: warnings.append(text))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_a: QMessageBox.StandardButton.Yes)
+    poller.poll(_status())
+
+    qtbot.mouseClick(usable_button(window, f"btn_{button}_%7"), Qt.MouseButton.LeftButton)
+
+    (text,) = warnings
+    assert "12 of 16 fields printed" in text
+    assert "hunter2" not in text + caplog.text
+
+
+def _drag_inspector(window: MainWindow, width: int) -> QDockWidget:
+    dock = window.findChild(QDockWidget, "dock_inspector")
+    assert dock is not None
+    window.resizeDocks([dock], [width], Qt.Orientation.Horizontal)
+    QCoreApplication.processEvents()
+    assert dock.width() == width
+    return dock
+
+
+def _show(window: MainWindow, notes: str) -> None:
+    window._show_inspector_for(_WEB.model_copy(update={"notes": notes}))
+    QCoreApplication.processEvents()
+
+
+def test_the_inspector_keeps_a_wider_width_the_user_dragged(shown: Any) -> None:
+    window = shown[0]
+    _show(window, "short")
+    dock = _drag_inspector(window, 500)
+
+    _show(window, "short")
+
+    assert dock.width() == 500
+
+    # Other values need another width, but less than the user gave.
+    for notes in ("a note " * 8, "short"):
+        _show(window, notes)
+        assert dock.width() == 500
+
+
+def test_the_inspector_keeps_a_narrower_width_until_more_is_needed(shown: Any) -> None:
+    window = shown[0]
+    _show(window, "a note " * 8)
+    dock = _drag_inspector(window, 250)
+
+    _show(window, "a note " * 8)
+    assert dock.width() == 250
+
+    _show(window, "a note " * 40)  # a longer value: the width needed changed
+    assert dock.width() > 250
+
+
 def test_a_button_a_row_gains_can_be_clicked(shown: Any) -> None:
     window, poller, _ = shown
     window.load_document(CpsmDocument(connections=[]))
@@ -421,8 +536,14 @@ def test_a_button_a_row_gains_can_be_clicked(shown: Any) -> None:
 
 def test_a_button_out_of_sight_does_not_pass_for_usable(shown: Any) -> None:
     window, poller, _ = shown
-    window.resize(640, 400)  # too narrow for the buttons whatever is done
+    window.resize(640, 400)
     poller.poll(_status())
+    usable_button(window, "btn_kill_%7")
+    table = window.findChild(QTableView, "table_active_sessions")
+    assert table is not None
+    scroll = table.horizontalScrollBar()
+    assert scroll.maximum() > 0
+    scroll.setValue(scroll.maximum())  # the buttons' column is the first
 
     assert _button(window, "btn_kill_%7").isVisible()
     with pytest.raises(AssertionError):

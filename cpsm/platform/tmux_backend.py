@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -110,20 +111,54 @@ def _free(name: str) -> str:
     return f"#{{s/%/%25/;s/[|]/%7C/;s/\n/%0A/;s/\r/%0D/:{name}}}"
 
 
-# The four row formats below end with this.  tmux from 3.7 gives up on a format
-# after 100 ms (FORMAT_TIME_LIMIT in format.c): it drops everything from the
-# variable it had not started on, literal text included.  So a row has its "."
-# only if tmux was in time for every field before it, and a row cut anywhere
-# ends in "|" or is empty.  A literal "." in the format itself would not be
-# checked against the time: a field read as empty could still be followed by it.
-_END_FMT = "|#{l:.}"
-# What _END_FMT prints.  No field holds a "|": _free escapes them.
-_ROW_END = "|."
+# Markers in the row formats.  tmux from 3.7 gives up on a format after 100 ms
+# (FORMAT_TIME_LIMIT in format.c, counted afresh for each row): it refuses the
+# next variable it comes to and drops the rest, literal text included.  So a
+# marker printed by #{l:...} says that every field before it was read in time.
+# A literal one in the format would not be checked against the time: a field
+# read as empty could still be followed by it.
+#
+# A field read as the time runs out is printed unescaped, and a pane's title can
+# be set by a remote host: the marker is new in every process so that no title
+# can hold it.  Letters and digits only, which mean nothing to a tmux format or
+# to a Windows command line.  It shows in the process list while tmux runs,
+# which a remote host cannot read.
+_MARKER = f"cpsm{secrets.token_hex(8)}"
+_END_FMT = f"|#{{l:{_MARKER}}}"
+# What _END_FMT prints.
+_ROW_END = f"|{_MARKER}"
+# The pane formats end like this.  tmux asks the system what a pane is running,
+# which alone can take over 100 ms (MSYS2), so what precedes the command has a
+# marker of its own.
+_COMMAND_FMT = f"{_END_FMT}|{_free('pane_current_command')}{_END_FMT}"
 
 
-def _unmarked(output: str) -> str:
-    """Return *output* without the end marker of each row."""
-    return "\n".join(line.rstrip("\r").removesuffix(_ROW_END) for line in output.split("\n"))
+def _unmarked_row(fmt: str, row: str) -> str | None:
+    """Return *row*, printed for *fmt*, without its markers; None if cut short."""
+    if not fmt.endswith(_COMMAND_FMT):
+        return row.removesuffix(_ROW_END) if row.endswith(_ROW_END) else None
+    # Not counting the "|" an escaping modifier names.
+    before = fmt.removesuffix(_COMMAND_FMT).replace("[|]", "").count("|") + 1
+    parts = row.split("|", before)
+    if len(parts) <= before or not parts[before].startswith(f"{_MARKER}|"):
+        return None
+    tail = parts[before].removeprefix(f"{_MARKER}|")
+    if tail.endswith(_ROW_END):
+        command = tail.removesuffix(_ROW_END)
+    elif len(tail) > 1 and tail.endswith("|"):
+        # Reading the command took the rest of the time.  tmux still printed all
+        # of it, and the "|" after it, but no longer escaped it.
+        command = tail[:-1].replace("%", "%25").replace("|", "%7C")
+    else:
+        return None
+    return "|".join([*parts[:before], command])
+
+
+def _unmarked(fmt: str, output: str) -> str:
+    """Return *output*, printed for *fmt*, without the markers of its rows."""
+    rows = (line.rstrip("\r") for line in output.split("\n"))
+    # A reply that is not checked for cut rows is read as far as it goes.
+    return "\n".join(_unmarked_row(fmt, row) or row for row in rows)
 
 
 def _unfree(value: str) -> str:
@@ -258,22 +293,49 @@ _LISTING_ATTEMPTS = 3
 _CUT_SHORT = "tmux cut a listing row short (its 100 ms format time limit)"
 
 
-def _row_cut_short(row: str) -> bool:
-    """True when *row* lacks the end marker: tmux did not print all of it."""
-    return not row.endswith(_ROW_END)
-
-
-def _cut_short(args: list[str], output: object) -> bool:
-    """True when *output* of the listing *args* holds a row missing fields."""
+def _cut_row(args: list[str], output: object) -> str | None:
+    """Return the first row of the listing *args* that is cut short, if any."""
     if args[0] not in _LISTINGS or "-F" not in args or not isinstance(output, str):
-        return False
-    if not args[args.index("-F") + 1].endswith(_END_FMT):
-        return False
+        return None
+    fmt = args[args.index("-F") + 1]
+    if not fmt.endswith(_END_FMT):
+        return None
     rows = [line.rstrip("\r") for line in output.split("\n")]
     # What follows the last newline is no row; no output at all is no rows.
     if not rows[-1]:
         rows.pop()
-    return any(map(_row_cut_short, rows))
+    return next((row for row in rows if _unmarked_row(fmt, row) is None), None)
+
+
+def _where_cut(fmt: str, row: str) -> str:
+    """Say how far *row*, printed for *fmt*, got, without a character of it.
+
+    The listing takes in panes CPSM did not start, and a command line can hold
+    a password.
+    """
+    names = [
+        part.rstrip("}").rsplit(":", 1)[-1].removeprefix("#{").replace(_MARKER, "marker")
+        for part in fmt.replace("[|]", "").split("|")
+    ]
+    # Fields followed by their "|".
+    printed = min(row.count("|"), len(names) - 1)
+    return (
+        f"{printed} of {len(names)} fields printed, stopped at {names[printed]}; "
+        f"row of {len(row)} characters"
+    )
+
+
+class RowCutShortError(subprocess.CalledProcessError):
+    """A listing with a row that tmux kept cutting short."""
+
+    def __init__(self, args: list[str], where: str) -> None:
+        # tmux's output is not kept: nothing may show what a pane runs.
+        super().__init__(1, args, "", _CUT_SHORT)
+        # Kept out of stderr, which is searched for tmux's own messages.
+        self.detail = f"{_CUT_SHORT}: {where}"
+
+    def __str__(self) -> str:
+        return f"{super().__str__()} {self.detail}"
 
 
 # The reap nudge is only a courtesy: give up on it quickly, and after it hung
@@ -355,7 +417,7 @@ class TmuxBackend(MultiplexerBackend):
         "|#{pane_pid}|#{pane_dead}"
         "|#{pane_width}|#{pane_height}|#{pane_dead_status}|#{pane_dead_signal}"
         f"|{_free('pane_title')}|{_free('pane_start_command')}|{_free('@cpsm_run_as')}"
-        f"|{_free('pane_current_command')}{_END_FMT}"
+        f"{_COMMAND_FMT}"
     )
 
     # Pane fields returned by split-window / join-pane / break-pane -P
@@ -380,7 +442,7 @@ class TmuxBackend(MultiplexerBackend):
         "|#{pane_pid}|#{pane_dead}"
         "|#{pane_width}|#{pane_height}|#{pane_dead_status}|#{pane_dead_signal}"
         f"|{_free('pane_title')}|{_free('pane_start_command')}|{_free('@cpsm_run_as')}"
-        f"|{_free('pane_current_command')}{_END_FMT}"
+        f"{_COMMAND_FMT}"
     )
 
     def __init__(
@@ -570,11 +632,15 @@ class TmuxBackend(MultiplexerBackend):
                 check=check,
                 input=input,
             )
-            if result.returncode != 0 or not _cut_short(args, result.stdout):
+            row = None if result.returncode != 0 else _cut_row(args, result.stdout)
+            if row is None:
                 return result
+        assert row is not None  # every attempt ended with one
+        error = RowCutShortError(result.args, _where_cut(args[args.index("-F") + 1], row))
         if check:
-            raise subprocess.CalledProcessError(1, result.args, result.stdout, _CUT_SHORT)
-        return subprocess.CompletedProcess(result.args, 1, result.stdout, _CUT_SHORT)
+            raise error
+        logger.warning("%s", error.detail)
+        return subprocess.CompletedProcess(result.args, 1, "", _CUT_SHORT)
 
     def _probe_capabilities(self) -> BackendCapabilities:
         """Probe tmux version and populate :class:`BackendCapabilities`.
@@ -608,7 +674,7 @@ class TmuxBackend(MultiplexerBackend):
 
     def _parse_sessions(self, output: str) -> list[Session]:
         sessions = []
-        for row in _parse_format(_unmarked(output), self._SESSION_FIELDS):
+        for row in _parse_format(_unmarked(self._SESSION_FMT, output), self._SESSION_FIELDS):
             ts_raw = str(row.get("session_created") or "")
             try:
                 created_at = datetime.fromtimestamp(int(ts_raw), tz=UTC)
@@ -626,7 +692,7 @@ class TmuxBackend(MultiplexerBackend):
 
     def _parse_windows(self, session: str, output: str) -> list[Window]:
         windows = []
-        for row in _parse_format(_unmarked(output), self._WINDOW_FIELDS):
+        for row in _parse_format(_unmarked(self._WINDOW_FMT, output), self._WINDOW_FIELDS):
             if not _WINDOW_ID_RE.fullmatch(str(row.get("window_id") or "")):
                 continue
             windows.append(
@@ -642,7 +708,8 @@ class TmuxBackend(MultiplexerBackend):
 
     def _parse_panes_from_fields(self, output: str, fields: list[str]) -> list[Pane]:
         panes = []
-        for row in _parse_format(_unmarked(output), fields):
+        # _SPLIT_PANE_FMT has as many fields, and the same end.
+        for row in _parse_format(_unmarked(self._PANE_FMT, output), fields):
             # A line that is no pane row (tmux noise) must not become a target.
             if not _PANE_ID_RE.fullmatch(str(row.get("pane_id") or "")):
                 continue
@@ -856,6 +923,8 @@ class TmuxBackend(MultiplexerBackend):
         except subprocess.CalledProcessError as exc:
             if is_server_gone(exc.stderr):
                 return []
+            if isinstance(exc, RowCutShortError):
+                raise PaneListingError(exc.detail) from None
             raise PaneListingError(brief_error(exc.stderr)) from None
         except (OSError, subprocess.SubprocessError) as exc:
             raise PaneListingError(str(exc)) from None
@@ -964,7 +1033,7 @@ class TmuxBackend(MultiplexerBackend):
                 output = self._run(
                     ["display-message", "-p", "-t", pane_id, self._SPLIT_PANE_FMT]
                 ).stdout
-            cut = _row_cut_short(output.rstrip("\r\n"))
+            cut = _unmarked_row(self._SPLIT_PANE_FMT, output.rstrip("\r\n")) is None
             panes = self._parse_panes_from_fields(output, self._SPLIT_PANE_FIELDS)
             pane_id = pane_id or (panes[0].id if panes else "")
             # display-message answers about another pane if this one is gone.
@@ -974,8 +1043,12 @@ class TmuxBackend(MultiplexerBackend):
                 return panes[0]
             if not cut or not pane_id:
                 break
-        reason = _CUT_SHORT if cut else "no parseable output"
-        raise RuntimeError(f"{command}: {reason}: {output!r}")
+        reason = (
+            f"{_CUT_SHORT}: {_where_cut(self._SPLIT_PANE_FMT, output.rstrip())}"
+            if cut
+            else f"no parseable output ({len(output)} characters)"
+        )
+        raise RuntimeError(f"{command}: {reason}")
 
     def swap_panes(self, src: str, dst: str) -> None:
         """Swap the positions of *src* and *dst* panes."""

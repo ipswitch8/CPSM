@@ -23,7 +23,7 @@ from cpsm.platform.legacy_scope import ProcessView, move_server_out_of_gui_scope
 from cpsm.platform.process_runner import ProcessRunner
 from cpsm.platform.routing_backend import RoutingTmuxBackend, create_tmux_backend, socket_file
 from cpsm.platform.scope_isolation import ScopeIsolation, SessionCaps
-from cpsm.platform.tmux_backend import ServerQueryError, TmuxBackend
+from cpsm.platform.tmux_backend import _MARKER, ServerQueryError, TmuxBackend
 from cpsm.services.session_service import SessionService
 from cpsm.workers.status_poller import PaneState
 from tests.ui.test_screen_map_gestures import (
@@ -686,7 +686,7 @@ def test_nothing_is_written_to_an_erroring_own_server(
 
 
 def test_legacy_sessions_stay_usable_while_the_own_server_errors() -> None:
-    server, legacy = _Server(), _Server(broken=False, sessions="$1|cpsm-old|0|0|.")
+    server, legacy = _Server(), _Server(broken=False, sessions=f"$1|cpsm-old|0|0|{_MARKER}")
     backend = _own(server, legacy)
 
     assert [s.name for s in backend.list_sessions_available()] == ["cpsm-old"]

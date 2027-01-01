@@ -44,6 +44,12 @@ from tests.visual_skip_control import (  # noqa: F401
     pytest_itemcollected,
 )
 
+# Qt's offscreen platform finds fonts on Windows only where this points; with
+# none it draws boxes as wide as the font size, about twice the width of text.
+_WINDOWS_FONTS = Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts"
+if sys.platform == "win32" and _WINDOWS_FONTS.is_dir():
+    os.environ.setdefault("QT_QPA_FONTDIR", str(_WINDOWS_FONTS))
+
 _TERMINALS = frozenset(
     {"wezterm", "alacritty", "kitty", "konsole", "gnome-terminal", "xterm", "wt", "wt.exe"}
 )

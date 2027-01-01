@@ -1730,6 +1730,7 @@ class MainWindow(QMainWindow):
 
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
         self._dock_inspector = dock
+        self._inspector_width_asked = 0
         self._inspector_form = form  # keep a direct reference to avoid widget-chain lookups
 
     # ------------------------------------------------------------------
@@ -2898,11 +2899,19 @@ class MainWindow(QMainWindow):
         target_w = int(max_value_w + 110 + 40)
         # Bound to a sensible range
         target_w = max(280, min(target_w, 800))
-        # Apply by setting the dock's min width — Qt will adjust accordingly
-        self._dock_inspector.setMinimumWidth(target_w)
-        # Resize when floating; for docked, the user can still drag the splitter
+        # This runs at every refresh and must not undo a width the user dragged:
+        # ask only when the width needed changes, and only to widen.
+        if target_w == self._inspector_width_asked:
+            return
+        self._inspector_width_asked = target_w
+        if target_w <= self._dock_inspector.width():
+            return
+        # Ask for that width, never demand it: a minimum width would take the
+        # room from the central area and could force the window wider.
         if self._dock_inspector.isFloating():
             self._dock_inspector.resize(target_w, self._dock_inspector.height())
+        else:
+            self.resizeDocks([self._dock_inspector], [target_w], Qt.Orientation.Horizontal)
 
     def _on_connection_double_clicked(self, index: Any) -> None:
         """Open (launch) the connection on a plain left double-click."""
