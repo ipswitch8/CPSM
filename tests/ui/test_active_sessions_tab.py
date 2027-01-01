@@ -20,6 +20,7 @@ from cpsm.platform.base import Pane, Session
 from cpsm.services.session_service import SessionService
 from cpsm.ui.main_window import MainWindow
 from cpsm.workers.status_poller import PaneState, PaneStatus
+from tests.ui.active_sessions_view import usable_button
 
 _WEB = LocalShellConnection(
     id="web", name="Web Server", launch_profile="local-shell", project_folder="work"
@@ -55,13 +56,35 @@ def _status(pane_id: str = "%7", command: str = _COMMAND, session: str = "cpsm-w
 
 
 @pytest.fixture()
-def shown(qtbot: Any) -> tuple[MainWindow, _Poller, MagicMock]:
+def font_pt() -> float | None:
+    """The application font size for the test; None leaves the default."""
+    return None
+
+
+@pytest.fixture()
+def app_font(qapp: Any, font_pt: float | None) -> Any:
+    before = qapp.font()
+    if font_pt is not None:
+        font = qapp.font()
+        font.setPointSizeF(font_pt)
+        qapp.setFont(font)
+    yield
+    qapp.setFont(before)
+
+
+@pytest.fixture()
+def web_name() -> str:
+    return _WEB.name
+
+
+@pytest.fixture()
+def shown(qtbot: Any, app_font: None, web_name: str) -> tuple[MainWindow, _Poller, MagicMock]:
     """A shown window on the Active Sessions tab, with mocked services."""
     poller = _Poller()
     session = MagicMock()
     window = MainWindow(
         services=SimpleNamespace(status_poller=poller, session=session),
-        document=CpsmDocument(connections=[_WEB]),
+        document=CpsmDocument(connections=[_WEB.model_copy(update={"name": web_name})]),
     )
     qtbot.addWidget(window)
     window.show()
@@ -93,9 +116,7 @@ def test_selecting_the_tab_shows_the_table_and_buttons(shown: Any) -> None:
     table = window.findChild(QTableView, "table_active_sessions")
     assert table is not None and table.isVisible()
     for name in ("btn_attach_%7", "btn_reconnect_%7", "btn_kill_%7"):
-        button = _button(window, name)
-        assert button.isVisible(), name
-        assert button.accessibleName()
+        assert usable_button(window, name).accessibleName()
 
 
 def test_connections_and_groups_widgets_stay_hidden(shown: Any) -> None:
@@ -119,8 +140,7 @@ def test_buttons_still_work_after_a_second_poll(qtbot: Any, shown: Any) -> None:
     poller.poll(_status())
     poller.poll(_status())
 
-    button = _button(window, "btn_reconnect_%7")
-    assert button.isVisible()
+    button = usable_button(window, "btn_reconnect_%7")
     qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
 
     reconnect.assert_called_once_with(_WEB, pane_id="%7")
@@ -178,8 +198,7 @@ def test_attach_opens_the_rows_session(qtbot: Any, shown: Any, result: Any, mess
     window, poller, session = shown
     session.attach_pane.return_value = result
     poller.poll(_status(), _status("%8", "vim notes", "other"))
-    button = _button(window, "btn_attach_%7")
-    assert button.isVisible()
+    button = usable_button(window, "btn_attach_%7")
 
     qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
 
@@ -196,7 +215,7 @@ def test_attach_failure_is_reported(
     monkeypatch.setattr(QMessageBox, "warning", warning)
     poller.poll(_status())
 
-    qtbot.mouseClick(_button(window, "btn_attach_%7"), Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(usable_button(window, "btn_attach_%7"), Qt.MouseButton.LeftButton)
 
     assert warning.call_args.args[1:] == ("Attach failed", "no terminal")
 
@@ -210,8 +229,7 @@ def test_kill_asks_then_kills_only_that_pane(
     question = MagicMock(return_value=buttons.Yes if confirm else buttons.No)
     monkeypatch.setattr(QMessageBox, "question", question)
     poller.poll(_status(), _status("%8"))
-    button = _button(window, "btn_kill_%7")
-    assert button.isVisible()
+    button = usable_button(window, "btn_kill_%7")
 
     qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
 
@@ -234,7 +252,7 @@ def test_kill_of_a_pane_already_gone_says_so(
     session.kill_pane.return_value = False
     poller.poll(_status())
 
-    qtbot.mouseClick(_button(window, "btn_kill_%7"), Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(usable_button(window, "btn_kill_%7"), Qt.MouseButton.LeftButton)
 
     assert window.statusBar().currentMessage() == "The pane of Web Server is already gone"
 
@@ -248,7 +266,7 @@ def test_kill_failure_is_reported(qtbot: Any, shown: Any, monkeypatch: pytest.Mo
     session.kill_pane.side_effect = RuntimeError("server gone")
     poller.poll(_status())
 
-    qtbot.mouseClick(_button(window, "btn_kill_%7"), Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(usable_button(window, "btn_kill_%7"), Qt.MouseButton.LeftButton)
 
     assert warning.call_args.args[1:] == ("Kill failed", "server gone")
     assert "Killed" not in window.statusBar().currentMessage()
@@ -290,7 +308,7 @@ def test_attach_with_no_usable_terminal_is_reported(
     monkeypatch.setattr(QMessageBox, "warning", warning)
     poller.poll(_status())
 
-    qtbot.mouseClick(_button(window, "btn_attach_%7"), Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(usable_button(window, "btn_attach_%7"), Qt.MouseButton.LeftButton)
 
     assert warning.call_args.args[1:] == (
         "Attach failed",
@@ -360,3 +378,52 @@ def test_ctrl_number_keys_switch_tabs(qtbot: Any, shown: Any) -> None:
     for key, title in ((Qt.Key.Key_1, "Screens"), (Qt.Key.Key_2, "Active Sessions")):
         qtbot.keyClick(window, key, Qt.KeyboardModifier.ControlModifier)
         assert tabs.tabText(tabs.currentIndex()) == title
+
+
+_LONG_NAME = "Web Server for the quarterly reporting and reconciliation jobs " * 3
+
+
+@pytest.mark.parametrize("size", [(1280, 800), (1000, 600)], ids=["default", "narrow"])
+@pytest.mark.parametrize(
+    ("font_pt", "web_name"),
+    [(None, _WEB.name), (None, _LONG_NAME), (16.0, _WEB.name), (16.0, _LONG_NAME)],
+    ids=["short-name", "long-name", "16pt", "16pt-long-name"],
+)
+def test_every_button_can_be_clicked(
+    shown: Any, size: tuple[int, int], font_pt: float | None, web_name: str
+) -> None:
+    window, poller, _ = shown
+    window.resize(*size)
+    poller.poll(_status(), _status("%8"))
+
+    assert _cell(window, "Connection") == web_name
+    for name in ("attach", "reconnect", "kill"):
+        for pane_id in ("%7", "%8"):
+            button = usable_button(window, f"btn_{name}_{pane_id}")
+            if font_pt is not None:
+                assert button.font().pointSizeF() == font_pt
+    assert window.size().toTuple() == size  # nothing made the window bigger
+
+
+def test_a_button_a_row_gains_can_be_clicked(shown: Any) -> None:
+    window, poller, _ = shown
+    window.load_document(CpsmDocument(connections=[]))
+    poller.poll(_status())
+    usable_button(window, "btn_kill_%7")
+    assert not _button(window, "btn_reconnect_%7").isVisible()
+
+    window.load_document(CpsmDocument(connections=[_WEB]))
+    poller.poll(_status())
+
+    for name in ("attach", "reconnect", "kill"):
+        usable_button(window, f"btn_{name}_%7")
+
+
+def test_a_button_out_of_sight_does_not_pass_for_usable(shown: Any) -> None:
+    window, poller, _ = shown
+    window.resize(640, 400)  # too narrow for the buttons whatever is done
+    poller.poll(_status())
+
+    assert _button(window, "btn_kill_%7").isVisible()
+    with pytest.raises(AssertionError):
+        usable_button(window, "btn_kill_%7")

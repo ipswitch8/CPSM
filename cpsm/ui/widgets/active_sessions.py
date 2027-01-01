@@ -393,19 +393,16 @@ class _ActionBar(QWidget):
         btn_attach = QPushButton("Attach", self)
         btn_attach.setObjectName(f"btn_attach_{pane_id}")
         btn_attach.setAccessibleName(f"Attach {pane_id}")
-        btn_attach.setFixedHeight(22)
         btn_attach.clicked.connect(self.attach_clicked)
 
         btn_reconnect = QPushButton("Reconnect", self)
         btn_reconnect.setObjectName(f"btn_reconnect_{pane_id}")
         btn_reconnect.setAccessibleName(f"Reconnect {pane_id}")
-        btn_reconnect.setFixedHeight(22)
         btn_reconnect.clicked.connect(self.reconnect_clicked)
 
         btn_kill = QPushButton("Kill", self)
         btn_kill.setObjectName(f"btn_kill_{pane_id}")
         btn_kill.setAccessibleName(f"Kill {pane_id}")
-        btn_kill.setFixedHeight(22)
         btn_kill.clicked.connect(self.kill_clicked)
 
         layout.addWidget(btn_attach)
@@ -501,10 +498,14 @@ class ActiveSessionsWidget(QWidget):
         header = self._table.horizontalHeader()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        # Actions column stretches
-        header.setSectionResizeMode(_COL_ACTIONS, QHeaderView.ResizeMode.Stretch)
+        # The buttons come first, and their column is as wide as they are: a
+        # narrow window, a large font or a long name scrolls text columns out of
+        # view, never the buttons.
+        header.moveSection(header.visualIndex(_COL_ACTIONS), 0)
 
         self._table.verticalHeader().setVisible(False)
+        # A large font makes the buttons taller than the default row.
+        self._table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
 
         layout.addWidget(self._table)
 
@@ -598,6 +599,10 @@ class ActiveSessionsWidget(QWidget):
                     self._model.index(i, _COL_ACTIONS),
                     bar,
                 )
+        # Setting an index widget does not make the header measure it.
+        # Nor does showing another button in one: without this the column
+        # would be a poll behind the buttons its rows offer.
+        self._table.resizeColumnToContents(_COL_ACTIONS)
 
     # ------------------------------------------------------------------
     # Public accessors (for testing)

@@ -13,6 +13,9 @@ Windows: nothing here runs a Cygwin program.  Where the runtime would do
 something with an unquoted word that depends on the machine (match it against
 files, or read ``@name`` as a file), the model assumes that it does.  The
 runtime's limit on the length of a quoted word (``PATH_MAX``) is not modelled.
+A quoted word beginning with two slashes or backslashes counts as mangled too:
+globbing looks it up on the network, for longer than a command may take.  With
+``noglob`` in ``MSYS`` the runtime only takes the quotes away.
 """
 
 from __future__ import annotations
@@ -25,13 +28,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from cpsm.platform.base import MultiplexerBackend
+from cpsm.platform.cygwin_cmdline import command_line, environment
 from cpsm.platform.itmux_backend import ItmuxBackend
 from cpsm.platform.process_runner import ProcessRunner
 from cpsm.platform.tmux_backend import TmuxBackend
@@ -100,6 +104,8 @@ def _globify(word: str) -> str:
         else:
             unescaped.append((char, protected))
     text = "".join(char for char, _ in unescaped)
+    if re.match(r"""[\\/]{2}""", text):
+        return _MANGLED + text  # looked up as a host on the network
     bare = {char for char, protected in unescaped if not protected}
     if bare & set("?*[") or (unescaped[:1] == [("~", False)]):
         return _MANGLED + text  # matched against whatever files there are
@@ -108,8 +114,9 @@ def _globify(word: str) -> str:
     return text
 
 
-def _cygwin_words(command: str) -> list[str]:
-    """Return the argv that ``build_argv`` makes of *command*."""
+def _cygwin_words(command: str, env: Mapping[str, str] | None = None) -> list[str]:
+    """Return the argv that ``build_argv`` makes of *command* under *env*."""
+    glob = "noglob" not in (env or {}).get("MSYS", "").split()
     line = list(command)
     words: list[str] = []
     i = 0
@@ -124,9 +131,9 @@ def _cygwin_words(command: str) -> list[str]:
                 i += 1
             else:
                 sawquote = i
-                if words and line[start] != "@":
+                if glob and words and line[start] != "@":
                     i = _quoted(line, i)
-                else:  # the program name: the quotes are dropped
+                else:  # the program name, or globbing off: the quotes are dropped
                     close = next(
                         (j for j in range(i + 1, len(line)) if line[j] == line[i]), len(line)
                     )
@@ -140,7 +147,7 @@ def _cygwin_words(command: str) -> list[str]:
         if words and sawquote != start and word.startswith("@"):
             words.append(_MANGLED + word)  # replaced by the file of that name
         elif words:
-            words.append(_globify(word))
+            words.append(_globify(word) if glob else word)
         else:
             words.append(word)
     return words
@@ -257,13 +264,15 @@ class _Recorder(ProcessRunner):
 
 def _on_windows(
     monkeypatch: pytest.MonkeyPatch, backend_type: type, options: dict[str, Any]
-) -> tuple[list[list[str]], list[str]]:
-    """Call every method; return what was meant and the command lines sent."""
-    lines: list[str] = []
+) -> tuple[list[list[str]], list[tuple[str, Mapping[str, str]]]]:
+    """Call every method; return what was meant, and each command line sent
+    with its environment.
+    """
+    lines: list[tuple[str, Mapping[str, str]]] = []
 
     def _create_process(command: str | list[str], **kwargs: Any) -> Any:
         line = command if isinstance(command, str) else subprocess.list2cmdline(command)
-        lines.append(line)
+        lines.append((line, kwargs["env"]))
         version = "tmux 3.4" if line.endswith(" -V") else ""
         if "stdout" in kwargs:  # tmux and itmux answer into a file
             kwargs["stdout"].write(version.encode("utf-8"))
@@ -308,8 +317,8 @@ def test_every_argument_reaches_the_program_unchanged(
 ) -> None:
     meant, lines = _on_windows(monkeypatch, backend_type, options)
     changed: dict[str, str] = {}
-    for argv, line in zip(meant, lines, strict=True):
-        received = _cygwin_words(line)
+    for argv, (line, env) in zip(meant, lines, strict=True):
+        received = _cygwin_words(line, env)
         for sent, got in itertools.zip_longest(argv, received):
             if sent != got:
                 changed.setdefault(str(sent), str(got))
@@ -329,6 +338,60 @@ def test_every_argument_reaches_the_program_unchanged(
     elif "socket_name" in options or not options:
         formats.add("#{pid}")
     assert formats <= sent_arguments
+
+
+_UNC_ARGUMENTS = ["\\\\server\\share {x}", "//server/my share", "\\\\server\\it's"]
+
+
+@pytest.mark.parametrize("unc", _UNC_ARGUMENTS)
+def test_a_unc_argument_turns_globbing_off_and_all_arrive(unc: str) -> None:
+    argv = ["tmux", "set-option", unc, *_HOSTILE, "@name", "#{pid}", "a'\"b", '"', "'"]
+    argv += ['@a "b"', '@a"b', '@a\\"b', '@"', "@it's here"]
+    env = environment(argv, {"MSYS": "winsymlinks:lnk", "PATH": "x"})
+
+    assert env == {"MSYS": "winsymlinks:lnk noglob", "CYGWIN": "noglob", "PATH": "x"}
+    assert _cygwin_words(command_line(argv), env) == argv
+
+
+@pytest.mark.parametrize("unc", _UNC_ARGUMENTS)
+def test_an_at_word_with_both_quotes_keeps_globbing_on(unc: str) -> None:
+    """With globbing off it would be taken for the name of a file to read."""
+    argv = ["tmux", "set-option", "@a'b\"c", "@a 'b' \"c\"", unc]
+    env = {"PATH": "x"}
+
+    assert environment(argv, env) is env
+    # All but the UNC argument, which the model marks as looked up on the network.
+    assert _cygwin_words(command_line(argv), env)[:-1] == argv[:-1]
+
+
+@pytest.mark.parametrize(
+    "argument", ["two words", "C:\\a b", "\\\\server\\share", "a //b c", "x\\\\y {z}"]
+)
+def test_other_arguments_leave_the_environment_alone(argument: str) -> None:
+    env = {"PATH": "x"}
+
+    assert environment(["tmux", argument], env) is env
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_globbing_is_turned_off_on_windows_only(
+    monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    sent: list[Mapping[str, str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda command, **kw: sent.append(kw["env"]) or subprocess.CompletedProcess(command, 0),
+    )
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.delenv("MSYS", raising=False)
+    monkeypatch.delenv("CYGWIN", raising=False)
+
+    ProcessRunner().run(["tmux", "set-option", "@v", _UNC_ARGUMENTS[0]])
+
+    (env,) = sent
+    off = "noglob" if platform == "win32" else None
+    assert (env.get("MSYS"), env.get("CYGWIN")) == (off, off)
 
 
 @pytest.mark.parametrize(
@@ -422,14 +485,16 @@ def test_arguments_are_received_by_a_real_tmux_as_sent(server: Path, backend_typ
     backend = _backend(backend_type, server)
     window = backend.list_windows("s")[0].id
     received = {}
-    for number, value in enumerate(_HOSTILE):
+    # Each value also beside a UNC start, which is sent with globbing off.
+    values = [*_HOSTILE, *(f"//cpsm-no-such-host/x {value}" for value in _HOSTILE)]
+    for number, value in enumerate(values):
         backend.set_window_option(window, f"@v{number}", value)
         # show-options prints a CR as "\\r", so it is escaped on the way out.
         stored = f"#{{s/%/%25/;s/\r/%0D/:@v{number}}}"
         shown = _real_tmux(server, "list-windows", "-t", "=s:", "-F", stored)
         received[value] = shown.removesuffix("\n").replace("%0D", "\r").replace("%25", "%")
 
-    assert received == {value: value for value in _HOSTILE}
+    assert received == {value: value for value in values}
 
 
 @pytest.mark.integration
@@ -437,7 +502,7 @@ def test_arguments_are_received_by_a_real_tmux_as_sent(server: Path, backend_typ
 @pytest.mark.parametrize("backend_type", [TmuxBackend, ItmuxBackend])
 def test_a_start_command_is_read_back_as_tmux_reports_it(server: Path, backend_type: type) -> None:
     """A start command with every escaped character, braces and spaces."""
-    command = "sleep 600 # a  b {c,d} #{e} | %25 %7C\nnext\rlast "
+    command = "sleep 600 # a  b {c,d} #{e} | %25 %7C\nnext\rlast |."
     _real_tmux(server, "-f", os.devnull, "new-session", "-d", command)
     # As tmux itself reports it, less the line display-message ends.
     reported = _real_tmux(server, "display-message", "-p", "#{pane_start_command}")[:-1]

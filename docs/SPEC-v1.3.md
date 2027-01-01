@@ -373,7 +373,7 @@ The Active Sessions tab, beside the Screens tab. It is a QTableView with one row
 | tmux Target | `session:pane_id` |
 | Started | Time the panel first saw the pane, not the time the pane was started |
 | Latency | Empty (not populated) |
-| Actions | Buttons below; one is shown only when it applies |
+| Actions | Buttons below; one is shown only when it applies. On screen it is the first column, and is as wide as its buttons |
 
 - **Attach** (every row) opens a terminal on the pane's tmux session, which shows that session's active window. A session that already has a client attached gets no second terminal, and the status bar says so.
 - **Reconnect** (panes of a known connection) is the GUI Reconnect of 5.7 for that row's pane.

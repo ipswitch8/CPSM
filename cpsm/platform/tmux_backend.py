@@ -110,6 +110,22 @@ def _free(name: str) -> str:
     return f"#{{s/%/%25/;s/[|]/%7C/;s/\n/%0A/;s/\r/%0D/:{name}}}"
 
 
+# The four row formats below end with this.  tmux from 3.7 gives up on a format
+# after 100 ms (FORMAT_TIME_LIMIT in format.c): it drops everything from the
+# variable it had not started on, literal text included.  So a row has its "."
+# only if tmux was in time for every field before it, and a row cut anywhere
+# ends in "|" or is empty.  A literal "." in the format itself would not be
+# checked against the time: a field read as empty could still be followed by it.
+_END_FMT = "|#{l:.}"
+# What _END_FMT prints.  No field holds a "|": _free escapes them.
+_ROW_END = "|."
+
+
+def _unmarked(output: str) -> str:
+    """Return *output* without the end marker of each row."""
+    return "\n".join(line.rstrip("\r").removesuffix(_ROW_END) for line in output.split("\n"))
+
+
 def _unfree(value: str) -> str:
     value = value.replace("%7C", "|").replace("%0A", "\n").replace("%0D", "\r")
     return value.replace("%25", "%")
@@ -236,6 +252,30 @@ class DedicatedServerError(ServerQueryError):
 # Wait before asking again when a listing lost its connection.
 _LOST_RETRY_S = 0.1
 
+# A listing with a row cut short (see _END_FMT) is asked for again.
+_LISTINGS = frozenset({"list-sessions", "list-windows", "list-panes"})
+_LISTING_ATTEMPTS = 3
+_CUT_SHORT = "tmux cut a listing row short (its 100 ms format time limit)"
+
+
+def _row_cut_short(row: str) -> bool:
+    """True when *row* lacks the end marker: tmux did not print all of it."""
+    return not row.endswith(_ROW_END)
+
+
+def _cut_short(args: list[str], output: object) -> bool:
+    """True when *output* of the listing *args* holds a row missing fields."""
+    if args[0] not in _LISTINGS or "-F" not in args or not isinstance(output, str):
+        return False
+    if not args[args.index("-F") + 1].endswith(_END_FMT):
+        return False
+    rows = [line.rstrip("\r") for line in output.split("\n")]
+    # What follows the last newline is no row; no output at all is no rows.
+    if not rows[-1]:
+        rows.pop()
+    return any(map(_row_cut_short, rows))
+
+
 # The reap nudge is only a courtesy: give up on it quickly, and after it hung
 # leave that server alone for a while.
 _NUDGE_TIMEOUT_S = 1.0
@@ -281,7 +321,7 @@ class TmuxBackend(MultiplexerBackend):
         "session_created",
     ]
     _SESSION_FMT: ClassVar[str] = (
-        f"#{{session_id}}|{_free('session_name')}|#{{session_attached}}|#{{session_created}}"
+        f"#{{session_id}}|{_free('session_name')}|#{{session_attached}}|#{{session_created}}{_END_FMT}"
     )
 
     _WINDOW_FIELDS: ClassVar[list[str]] = [
@@ -291,7 +331,7 @@ class TmuxBackend(MultiplexerBackend):
         "window_layout",
     ]
     _WINDOW_FMT: ClassVar[str] = (
-        f"#{{window_id}}|#{{window_index}}|{_free('window_name')}|#{{window_layout}}"
+        f"#{{window_id}}|#{{window_index}}|{_free('window_name')}|#{{window_layout}}{_END_FMT}"
     )
 
     _PANE_FIELDS: ClassVar[list[str]] = [
@@ -301,7 +341,6 @@ class TmuxBackend(MultiplexerBackend):
         "pane_id",
         "pane_pid",
         "pane_dead",
-        "pane_current_command",
         "pane_width",
         "pane_height",
         "pane_dead_status",
@@ -309,12 +348,14 @@ class TmuxBackend(MultiplexerBackend):
         "pane_title",
         "pane_start_command",
         "@cpsm_run_as",
+        "pane_current_command",
     ]
     _PANE_FMT: ClassVar[str] = (
         f"{_free('session_name')}|#{{window_index}}|#{{pane_index}}|#{{pane_id}}"
-        f"|#{{pane_pid}}|#{{pane_dead}}|{_free('pane_current_command')}"
+        "|#{pane_pid}|#{pane_dead}"
         "|#{pane_width}|#{pane_height}|#{pane_dead_status}|#{pane_dead_signal}"
         f"|{_free('pane_title')}|{_free('pane_start_command')}|{_free('@cpsm_run_as')}"
+        f"|{_free('pane_current_command')}{_END_FMT}"
     )
 
     # Pane fields returned by split-window / join-pane / break-pane -P
@@ -325,7 +366,6 @@ class TmuxBackend(MultiplexerBackend):
         "pane_index",
         "pane_pid",
         "pane_dead",
-        "pane_current_command",
         "pane_width",
         "pane_height",
         "pane_dead_status",
@@ -333,12 +373,14 @@ class TmuxBackend(MultiplexerBackend):
         "pane_title",
         "pane_start_command",
         "@cpsm_run_as",
+        "pane_current_command",
     ]
     _SPLIT_PANE_FMT: ClassVar[str] = (
         f"#{{pane_id}}|{_free('session_name')}|#{{window_index}}|#{{pane_index}}"
-        f"|#{{pane_pid}}|#{{pane_dead}}|{_free('pane_current_command')}"
+        "|#{pane_pid}|#{pane_dead}"
         "|#{pane_width}|#{pane_height}|#{pane_dead_status}|#{pane_dead_signal}"
         f"|{_free('pane_title')}|{_free('pane_start_command')}|{_free('@cpsm_run_as')}"
+        f"|{_free('pane_current_command')}{_END_FMT}"
     )
 
     def __init__(
@@ -513,13 +555,26 @@ class TmuxBackend(MultiplexerBackend):
         check: bool = True,
         input: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        """Build the full argv and delegate to :class:`ProcessRunner`."""
-        return self._runner.run(
-            [*self._prefix(), *args],
-            timeout=timeout,
-            check=check,
-            input=input,
-        )
+        """Build the full argv and delegate to :class:`ProcessRunner`.
+
+        A listing with a row cut short is asked for again.  If it stays so, it
+        fails like any listing tmux could not answer: a row without its later
+        fields would pass for a pane that CPSM did not start.
+        """
+        for attempt in range(_LISTING_ATTEMPTS):
+            if attempt:
+                self._sleep(_LOST_RETRY_S)
+            result = self._runner.run(
+                [*self._prefix(), *args],
+                timeout=timeout,
+                check=check,
+                input=input,
+            )
+            if result.returncode != 0 or not _cut_short(args, result.stdout):
+                return result
+        if check:
+            raise subprocess.CalledProcessError(1, result.args, result.stdout, _CUT_SHORT)
+        return subprocess.CompletedProcess(result.args, 1, result.stdout, _CUT_SHORT)
 
     def _probe_capabilities(self) -> BackendCapabilities:
         """Probe tmux version and populate :class:`BackendCapabilities`.
@@ -553,7 +608,7 @@ class TmuxBackend(MultiplexerBackend):
 
     def _parse_sessions(self, output: str) -> list[Session]:
         sessions = []
-        for row in _parse_format(output, self._SESSION_FIELDS):
+        for row in _parse_format(_unmarked(output), self._SESSION_FIELDS):
             ts_raw = str(row.get("session_created") or "")
             try:
                 created_at = datetime.fromtimestamp(int(ts_raw), tz=UTC)
@@ -571,7 +626,7 @@ class TmuxBackend(MultiplexerBackend):
 
     def _parse_windows(self, session: str, output: str) -> list[Window]:
         windows = []
-        for row in _parse_format(output, self._WINDOW_FIELDS):
+        for row in _parse_format(_unmarked(output), self._WINDOW_FIELDS):
             if not _WINDOW_ID_RE.fullmatch(str(row.get("window_id") or "")):
                 continue
             windows.append(
@@ -587,7 +642,7 @@ class TmuxBackend(MultiplexerBackend):
 
     def _parse_panes_from_fields(self, output: str, fields: list[str]) -> list[Pane]:
         panes = []
-        for row in _parse_format(output, fields):
+        for row in _parse_format(_unmarked(output), fields):
             # A line that is no pane row (tmux noise) must not become a target.
             if not _PANE_ID_RE.fullmatch(str(row.get("pane_id") or "")):
                 continue
@@ -845,10 +900,7 @@ class TmuxBackend(MultiplexerBackend):
             args.append("-b")
         args += ["-t", exact_target(target), "-P", "-F", self._SPLIT_PANE_FMT]
         result = self._run(args)
-        panes = self._parse_panes_from_fields(result.stdout, self._SPLIT_PANE_FIELDS)
-        if panes:
-            return panes[0]
-        raise RuntimeError(f"split-window returned no parseable output: {result.stdout!r}")
+        return self._pane_from_reply("split-window", result.stdout)
 
     def select_pane(self, target: str) -> None:
         """Make *target* the active pane."""
@@ -898,10 +950,32 @@ class TmuxBackend(MultiplexerBackend):
         # join-pane cannot print, but the pane keeps its id: ask in the same call.
         args += [";", "display-message", "-p", "-t", pane_id, self._SPLIT_PANE_FMT]
         result = self._run(args)
-        panes = self._parse_panes_from_fields(result.stdout, self._SPLIT_PANE_FIELDS)
-        if panes:
-            return panes[0]
-        raise RuntimeError(f"join-pane returned no parseable output: {result.stdout!r}")
+        return self._pane_from_reply("join-pane", result.stdout, pane_id)
+
+    def _pane_from_reply(self, command: str, output: str, pane_id: str = "") -> Pane:
+        """Return the pane that *output*, printed by *command*, describes.
+
+        A row cut short is asked for again by the pane's id, which the caller
+        or the row itself gives.  *command* is never run again.
+        """
+        for attempt in range(_LISTING_ATTEMPTS + 1):
+            if attempt:
+                self._sleep(_LOST_RETRY_S)
+                output = self._run(
+                    ["display-message", "-p", "-t", pane_id, self._SPLIT_PANE_FMT]
+                ).stdout
+            cut = _row_cut_short(output.rstrip("\r\n"))
+            panes = self._parse_panes_from_fields(output, self._SPLIT_PANE_FIELDS)
+            pane_id = pane_id or (panes[0].id if panes else "")
+            # display-message answers about another pane if this one is gone.
+            if attempt and panes and panes[0].id != pane_id:
+                break
+            if panes and not cut:
+                return panes[0]
+            if not cut or not pane_id:
+                break
+        reason = _CUT_SHORT if cut else "no parseable output"
+        raise RuntimeError(f"{command}: {reason}: {output!r}")
 
     def swap_panes(self, src: str, dst: str) -> None:
         """Swap the positions of *src* and *dst* panes."""

@@ -654,7 +654,7 @@ def _erroring_window(tmp_path, legacy_sessions: str = ""):
 
 def test_stop_group_still_stops_the_legacy_members(qapp, monkeypatch, tmp_path) -> None:
     shown = _warnings(monkeypatch)
-    window, _services, _server, legacy = _erroring_window(tmp_path, "$1|cpsm-b|0|0")
+    window, _services, _server, legacy = _erroring_window(tmp_path, "$1|cpsm-b|0|0|.")
 
     window._stop_group(MagicMock(id="g", members=["a", "b"]))
 

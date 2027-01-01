@@ -321,7 +321,7 @@ def _tmux_server(**replies: object) -> TmuxBackend:
     return TmuxBackend(socket_name="x", runner=runner, start_server=False)
 
 
-_SESSION_ROW = "$0|cpsm-new|0|0\n"
+_SESSION_ROW = "$0|cpsm-new|0|0|.\n"
 _NO_SERVER = (1, "no server running on /tmp/s")
 
 

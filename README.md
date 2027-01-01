@@ -682,7 +682,8 @@ Validate command.
 ### Active Sessions
 
 Lists every pane CPSM's status poll sees, including ones it did not start;
-empty-slot placeholders are left out. Columns: **Status** (coloured dot),
+empty-slot placeholders are left out. The first column, **Actions**, holds the
+row's buttons. The other columns: **Status** (coloured dot),
 **Profile** (glyph), **Connection** (its name; the connection's id if it has since
 been deleted; the tmux pane id for a pane CPSM did not start), **tmux Target** (`session:pane`) and **Started** (when
 the tab first saw the pane). **Launched From** and **Latency** are present but

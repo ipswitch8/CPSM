@@ -14,7 +14,6 @@ from PySide6.QtGui import QContextMenuEvent
 from PySide6.QtWidgets import (
     QApplication,
     QMenu,
-    QPushButton,
     QTabWidget,
     QTreeWidgetItemIterator,
 )
@@ -32,6 +31,7 @@ from cpsm.services.monitor_service import MonitorInfo
 from cpsm.ui.dialogs.layout_editor import LayoutEditorDialog
 from cpsm.ui.main_window import MainWindow
 from cpsm.workers.status_poller import PaneState, PaneStatus
+from tests.ui.active_sessions_view import usable_button
 
 _WEB = LocalShellConnection(id="web", launch_profile="local-shell", project_folder="work")
 
@@ -109,9 +109,7 @@ def test_active_sessions_reconnect_button_reaches_the_window(qtbot: Any) -> None
     tabs = window.findChild(QTabWidget, "tabwidget_main")
     assert tabs is not None
     tabs.setCurrentWidget(window._active_sessions_tab)
-    button = window._active_sessions_widget.findChild(QPushButton, "btn_reconnect_%7")
-    assert button is not None
-    assert button.isVisible()
+    button = usable_button(window, "btn_reconnect_%7")
 
     qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
 

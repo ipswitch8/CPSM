@@ -13,5 +13,9 @@ from cpsm.platform.cygwin_cmdline import command_line
 
 
 def native(argv: list[str]) -> list[str] | str:
-    """Return *argv* in the form ``subprocess`` should be given here."""
+    """Return *argv* in the form ``subprocess`` should be given here.
+
+    Not for an argument that begins like a UNC path: that needs the environment
+    of :func:`cpsm.platform.cygwin_cmdline.environment` as well.
+    """
     return command_line(argv) if sys.platform == "win32" else argv

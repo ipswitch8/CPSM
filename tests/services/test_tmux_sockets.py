@@ -686,7 +686,7 @@ def test_nothing_is_written_to_an_erroring_own_server(
 
 
 def test_legacy_sessions_stay_usable_while_the_own_server_errors() -> None:
-    server, legacy = _Server(), _Server(broken=False, sessions="$1|cpsm-old|0|0")
+    server, legacy = _Server(), _Server(broken=False, sessions="$1|cpsm-old|0|0|.")
     backend = _own(server, legacy)
 
     assert [s.name for s in backend.list_sessions_available()] == ["cpsm-old"]

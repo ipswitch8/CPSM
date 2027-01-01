@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import IO
 
 from cpsm.platform.child_env import child_env
-from cpsm.platform.cygwin_cmdline import command_line, is_cygwin_program
+from cpsm.platform.cygwin_cmdline import command_line, environment, is_cygwin_program
 
 
 class ProcessRunner:
@@ -94,7 +94,7 @@ class ProcessRunner:
                     errors="replace",
                     timeout=timeout,
                     check=check,
-                    env=run_env,
+                    env=environment(arguments, run_env) if cygwin else run_env,
                     cwd=cwd,
                     input=input,
                     creationflags=no_window,

@@ -17,6 +17,21 @@ two differences that the Cygwin parser needs:
 * A quoted word beginning like a drive path (``"x:``) is read under other
   rules, in which a backslash cannot escape a quote.  The drive letter is
   therefore left outside the quotes.
+
+Globbing looks every quoted word up as a file name.  For one beginning with two
+slashes or backslashes that is a network lookup of a host, which can outlast the
+command's timeout.  A command line with such an argument is written for a
+runtime with globbing off (:func:`environment`), which reads quoted text exactly
+as it stands, in double or single quotes, and knows no escapes.
+
+There a word beginning with ``@`` is replaced by the file of that name unless
+one quoted run, starting the word, is its last.  Such an argument with a double
+quote is therefore put in single quotes.  With both kinds of quote it cannot be
+written that way, and globbing is left on for the whole command line: its
+argument arriving intact comes before the speed of the lookup.
+
+``MSYS2_ARG_CONV_EXCL`` has no part in this: it governs what an MSYS2 program
+passes to a native one, not what it is given.
 """
 
 from __future__ import annotations
@@ -24,7 +39,7 @@ from __future__ import annotations
 import ntpath
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 _CYGWIN_PROGRAMS = frozenset({"tmux", "itmux"})
 # Separators, quotes and the characters that make Cygwin glob a word.
@@ -57,8 +72,38 @@ def _quote(argument: str) -> str:
     return f'{letter}"{_SPECIAL.sub(_escape, argument[len(letter) :])}"'
 
 
+_UNC = re.compile(r"""[\\/]{2}""")
+
+
+def _quote_unglobbed(argument: str) -> str:
+    if not _NEEDS_QUOTES.search(argument):
+        return argument
+    if argument.startswith("@") and '"' in argument:
+        return f"'{argument}'"  # _globbing_off has ruled out a single quote
+    # Each double quote goes in single quotes, the rest in double quotes.
+    return "'\"'".join(f'"{part}"' if part else "" for part in argument.split('"')) or '""'
+
+
+def _globbing_off(arguments: Sequence[str]) -> bool:
+    if any(a.startswith("@") and '"' in a and "'" in a for a in arguments):
+        return False
+    return any(_UNC.match(a) and _NEEDS_QUOTES.search(a) for a in arguments)
+
+
+def environment(argv: Sequence[str], env: Mapping[str, str]) -> Mapping[str, str]:
+    """Return *env* as the program needs it to read :func:`command_line`'s result."""
+    if not _globbing_off(argv[1:]):
+        return env
+    # MSYS2 reads MSYS, Cygwin (itmux) reads CYGWIN; the last setting wins.
+    changed = dict(env)
+    for name in ("MSYS", "CYGWIN"):
+        changed[name] = f"{changed.get(name, '')} noglob".strip()
+    return changed
+
+
 def command_line(argv: Sequence[str]) -> str:
     """Return *argv* as the command line a Cygwin program splits back into it."""
     program, *arguments = argv
     # The program name is read by Windows itself, and is never globbed.
-    return " ".join([subprocess.list2cmdline([program]), *map(_quote, arguments)])
+    quote = _quote_unglobbed if _globbing_off(arguments) else _quote
+    return " ".join([subprocess.list2cmdline([program]), *map(quote, arguments)])
