@@ -1,18 +1,22 @@
 # -*- coding: utf-8 -*-
 """The leak guard: what counts as left behind, what it does about it, its wiring.
 
-The guard's two bodies are driven against a pretend user manager, so nothing
+The guard's unit bodies are driven against a pretend user manager, and the
+integration tests' slice fixture against a pretend ``subprocess``, so nothing
 here creates, lists or stops a real unit.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import inspect
+import itertools
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -21,10 +25,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from cpsm.services.pane_command import write_launcher_tmpfile
 from tests import scope_leaks
+from tests.platform import test_oom_integration as oom
 from tests.scope_leaks import Unit, is_leak
 
 _DEAD, _LIVE = 100, 200
+_OWN_SLICE = scope_leaks.slice_name_for("itest-0a1b2c3d")
+# The same test id under another pytest process's token.
+_OTHER_SLICE = "cpsmitest" + "f" * 8 + "0a1b2c3d.slice"
 
 
 def _spawn(active: str, tasks: str, server: int, name: str = "tmux-spawn-x.scope") -> Unit:
@@ -41,13 +50,50 @@ def _spawn(active: str, tasks: str, server: int, name: str = "tmux-spawn-x.scope
         (Unit("cpsm-session-itest-1-new-a.scope", "active", "1", ""), True),
         (Unit("cpsm-tmux-cpsm-it-0a1b.service", "failed", "[not set]", ""), True),
         (Unit("cpsm-probe-it-0a1b.scope", "failed", "[not set]", ""), True),
+        (Unit("cpsm-session-cpsm-probe-0a1b.scope", "active", "1", ""), True),
         (Unit("cpsm-session-web-0a1b.scope", "active", "3", ""), False),
         (Unit("cpsm-session-web-0a1b.scope", "active", "0", ""), True),
         (Unit("cpsm-tmux-cpsm.service", "active", "1", ""), False),
+        (Unit(_OWN_SLICE, "active", "[not set]", ""), True),
+        (Unit(_OWN_SLICE, "inactive", "[not set]", ""), True),
+        (Unit(_OWN_SLICE, "failed", "[not set]", ""), True),
+        (Unit("cpsm.slice", "active", "0", ""), False),
+        (Unit("cpsm.slice", "failed", "[not set]", ""), False),
+        (Unit("app.slice", "active", "0", ""), False),
+        (Unit("user.slice", "active", "0", ""), False),
+        (Unit("user-1000.slice", "active", "0", ""), False),
+        (Unit("session.slice", "inactive", "[not set]", ""), False),
+        (Unit("cpsm-web.slice", "active", "0", ""), False),
+        (Unit("cpsmitest.slice", "active", "0", ""), False),
+        (Unit("cpsmitestbed.service.slice", "active", "0", ""), False),
     ],
 )
 def test_is_leak(unit: Unit, leak: bool) -> None:
     assert is_leak(unit, alive=lambda pid: pid == _LIVE) is leak
+
+
+def test_two_pytest_processes_name_their_slices_differently() -> None:
+    code = (
+        "from tests.scope_leaks import slice_name_for; "
+        "print(slice_name_for('itest-0a1b2c3d'), slice_name_for('itest-0a1b2c3d'))"
+    )
+    root = Path(__file__).resolve().parent.parent
+
+    def _names() -> list[str]:
+        done = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        return done.stdout.split()
+
+    first, second = _names(), _names()
+
+    assert first[0] == first[1] and second[0] == second[1]
+    assert first[0] != second[0]
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +108,7 @@ class _Manager:
         self.units: dict[str, Unit] = {}
         self.live = {_LIVE}
         self.stopped: list[str] = []
+        self.reset: list[str] = []
         self.envs: list[dict[str, str]] = []
         self.now = 0.0
         self.on_sleep: Callable[[], None] = lambda: None
@@ -83,11 +130,22 @@ class _Manager:
                 and (not patterns or any(fnmatch.fnmatchcase(u.name, p) for p in patterns))
             )
         if verb == "show":
-            return "\n".join(
-                f"Id={u.name}\nActiveState={u.active}\nTasksCurrent={u.tasks}\n"
-                f"Description={u.description}\n"
-                for u in (self.units[name] for name in rest if name in self.units)
-            )
+            # As systemctl does: only the properties asked for with -p.
+            asked = [value for flag, value in itertools.pairwise(rest) if flag == "-p"]
+            blocks = []
+            for u in (self.units[name] for name in rest if name in self.units):
+                known = {
+                    "Id": u.name,
+                    "ActiveState": u.active,
+                    "TasksCurrent": u.tasks,
+                    "Description": u.description,
+                    "Slice": u.slice,
+                }
+                blocks.append("".join(f"{name}={known[name]}\n" for name in asked))
+            return "\n".join(blocks)
+        if verb == "reset-failed":
+            self.reset.extend(rest)
+            return ""
         assert verb == "stop", args
         for name in (arg for arg in rest if arg != "--no-block"):
             self.stopped.append(name)
@@ -242,6 +300,219 @@ def test_a_test_teardown_waits_for_the_server_to_exit(manager: _Manager) -> None
     assert manager.stopped == ["tmux-spawn-exiting.scope"]
 
 
+@pytest.mark.parametrize("active", ["active", "inactive", "failed"])
+def test_a_run_that_leaks_a_test_slice_fails_names_it_and_stops_it(
+    manager: _Manager, active: str
+) -> None:
+    others = [
+        Unit(name, active, "[not set]", "")
+        for name in ("cpsm.slice", "app.slice", "user.slice", "user-1000.slice")
+    ]
+    run = _start(scope_leaks.watch_for_leaks())
+    name = scope_leaks.slice_name_for("itest-0a1b2c3d")
+    manager.add(Unit(name, active, "[not set]", ""), *others)
+
+    with pytest.raises(pytest.fail.Exception) as failed:
+        next(run)
+
+    assert "left 1 systemd unit(s)" in str(failed.value)
+    assert name in str(failed.value)
+    assert manager.stopped == [name]
+    assert manager.reset == ([name] if active == "failed" else [])
+
+
+def test_another_runs_slice_and_the_units_in_it_are_left_alone(manager: _Manager) -> None:
+    """One slice was there before the run, one appears while it is going."""
+    old = Unit("cpsmitest" + "e" * 16 + ".slice", "active", "[not set]", "")
+    manager.add(old)
+    run = _start(scope_leaks.watch_for_leaks())
+    theirs = [
+        Unit(_OTHER_SLICE, "active", "[not set]", ""),
+        Unit("cpsm-session-itest-0a1b-1.scope", "active", "1", "", _OTHER_SLICE),
+        Unit("cpsm-probe-itest-0a1b.scope", "failed", "[not set]", "", _OTHER_SLICE),
+        Unit("cpsm-session-web-1.scope", "active", "0", "", _OTHER_SLICE),
+    ]
+    manager.add(*theirs)
+    _finish(run)
+    assert manager.stopped == []
+
+
+@pytest.mark.parametrize("in_slice", [_OWN_SLICE, "cpsm.slice", ""])
+def test_a_test_unit_of_this_run_is_stopped_wherever_it_is(
+    manager: _Manager, in_slice: str
+) -> None:
+    run = _start(scope_leaks.watch_for_leaks())
+    name = "cpsm-session-itest-0a1b-1.scope"
+    manager.add(Unit(name, "active", "1", "", in_slice))
+
+    with pytest.raises(pytest.fail.Exception):
+        next(run)
+
+    assert manager.stopped == [name]
+
+
+# ---------------------------------------------------------------------------
+# The integration tests' slice is stopped however the test goes
+# ---------------------------------------------------------------------------
+
+_RUN_ID = "itest-0a1b2c3d"
+_SLICE = _OWN_SLICE
+
+
+class _Commands:
+    """Stands in for the integration module's ``subprocess``."""
+
+    CompletedProcess = subprocess.CompletedProcess
+
+    def __init__(self) -> None:
+        self.ran: list[list[str]] = []
+        self.probe_status = 0
+        self.scopes = ""
+        self.errors: dict[str, Exception] = {}
+
+    def run(self, argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        self.ran.append(argv)
+        step = argv[2] if argv[0] == "systemctl" else argv[0]
+        if step in self.errors:
+            raise self.errors[step]
+        status = self.probe_status if step == "systemd-run" else 0
+        return subprocess.CompletedProcess(argv, status, self.scopes, "No space left on device")
+
+    def stops(self) -> list[list[str]]:
+        return [argv for argv in self.ran if argv[:3] == ["systemctl", "--user", "stop"]]
+
+
+@pytest.fixture
+def commands(monkeypatch: pytest.MonkeyPatch) -> _Commands:
+    fake = _Commands()
+    clock = [0.0]
+
+    def _sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(oom, "subprocess", fake)
+    monkeypatch.setattr(oom, "shutil", SimpleNamespace(which=lambda name: name))
+    monkeypatch.setattr(oom, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=_sleep))
+    return fake
+
+
+def _capped() -> Iterator[str]:
+    backend = SimpleNamespace(_socket_path="unused")
+    return inspect.unwrap(oom.capped)(backend, _RUN_ID)
+
+
+def _assert_stopped(commands: _Commands) -> None:
+    assert commands.stops() == [["systemctl", "--user", "stop", _SLICE]]
+    assert commands.ran[-1] == commands.stops()[0]
+
+
+def test_the_slice_the_fixture_makes_is_one_the_guard_knows(commands: _Commands) -> None:
+    fixture = _capped()
+    assert next(fixture) == _SLICE
+    assert f"--slice={_SLICE}" in commands.ran[0]
+    assert is_leak(Unit(_SLICE, "active", "[not set]", ""))
+    assert commands.stops() == []
+    _finish(fixture)
+    _assert_stopped(commands)
+
+
+def test_a_failed_probe_stops_the_slice(commands: _Commands) -> None:
+    commands.probe_status = 1
+    with pytest.raises(pytest.skip.Exception, match="No space left"):
+        next(_capped())
+    _assert_stopped(commands)
+
+
+def test_a_probe_that_times_out_stops_the_slice(commands: _Commands) -> None:
+    commands.errors["systemd-run"] = subprocess.TimeoutExpired("systemd-run", 30)
+    with pytest.raises(subprocess.TimeoutExpired):
+        next(_capped())
+    _assert_stopped(commands)
+
+
+def test_a_failing_test_body_stops_the_slice(commands: _Commands) -> None:
+    fixture = _capped()
+    next(fixture)
+    with pytest.raises(RuntimeError, match="body"):
+        fixture.throw(RuntimeError("body"))
+    _assert_stopped(commands)
+
+
+def test_scopes_that_never_go_still_stop_the_slice(commands: _Commands) -> None:
+    fixture = _capped()
+    next(fixture)
+    commands.scopes = "cpsm-session-itest-0a1b2c3d-a.scope loaded active\n"
+    with pytest.raises(AssertionError, match="timed out"):
+        next(fixture)
+    _assert_stopped(commands)
+
+
+@pytest.mark.parametrize("step", ["list-units", "tmux"])
+def test_an_error_while_tearing_down_stops_the_slice(commands: _Commands, step: str) -> None:
+    fixture = _capped()
+    next(fixture)
+    commands.errors[step] = subprocess.TimeoutExpired(step, 30)
+    with pytest.raises(subprocess.TimeoutExpired):
+        next(fixture)
+    _assert_stopped(commands)
+
+
+# ---------------------------------------------------------------------------
+# Launcher files
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_the_launcher_check_looks_in_the_temp_directory_and_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(scope_leaks, "sys", SimpleNamespace(platform=platform))
+
+    expected = [tmp_path] if platform == "win32" else [tmp_path, Path("/tmp")]
+
+    assert scope_leaks.temp_directories() == expected
+
+
+def test_a_launcher_file_left_behind_fails_the_run(tmp_path: Path) -> None:
+    before = Path(write_launcher_tmpfile("true\n", "old", tmp_path))
+    run = _start(scope_leaks.watch_for_launcher_files([tmp_path]))
+    left = Path(write_launcher_tmpfile("true\n", "left", tmp_path))
+
+    with pytest.raises(pytest.fail.Exception) as failed:
+        next(run)
+
+    assert "left 1 launcher file(s)" in str(failed.value)
+    assert left.name in str(failed.value) and before.name not in str(failed.value)
+    assert left.exists() and before.exists()  # never deleted
+
+
+def test_a_run_that_removes_its_launcher_files_passes(tmp_path: Path) -> None:
+    run = _start(scope_leaks.watch_for_launcher_files([tmp_path]))
+    Path(write_launcher_tmpfile("true\n", "web", tmp_path)).unlink()
+    write_launcher_tmpfile("true\n", "web", tmp_path / "elsewhere")
+    _finish(run)
+
+
+def test_a_launcher_file_someone_else_made_is_not_blamed_on_the_run(tmp_path: Path) -> None:
+    """A CPSM in use beside the run, under a connection name the tests use too."""
+    run = _start(scope_leaks.watch_for_launcher_files([tmp_path]))
+    theirs = tmp_path / "cpsm-launcher-web01-aaaaaaaa.sh"
+    theirs.write_text("", encoding="utf-8")
+    _finish(run)
+    assert theirs.exists()
+
+
+def test_the_suite_writes_launchers_outside_the_system_temp_directory() -> None:
+    path = Path(write_launcher_tmpfile("true\n", "web"))
+    try:
+        assert path.parent == Path(tempfile.gettempdir())
+        assert path.parent.name.startswith("cpsm-r-")
+        assert os.environ["TMPDIR"] == str(path.parent)
+    finally:
+        path.unlink()
+
+
 # ---------------------------------------------------------------------------
 # The suite's fixtures
 # ---------------------------------------------------------------------------
@@ -287,11 +558,13 @@ if verb == "list-units":
         if not patterns or any(fnmatch.fnmatchcase(name, p) for p in patterns):
             print(name, "loaded", active)
 elif verb == "show":
+    asked = [value for flag, value in zip(rest, rest[1:]) if flag == "-p"]
     for name in rest:
         if name in data["units"]:
             active, tasks, description = data["units"][name]
-            print(f"Id={{name}}\\nActiveState={{active}}\\nTasksCurrent={{tasks}}")
-            print(f"Description={{description}}\\n")
+            known = {{"Id": name, "ActiveState": active, "TasksCurrent": tasks,
+                      "Description": description, "Slice": ""}}
+            print("".join(f"{{prop}}={{known[prop]}}\\n" for prop in asked))
 elif verb == "stop":
     for name in rest:
         if data["units"].pop(name, None):
@@ -328,6 +601,45 @@ def _require_the_fake(fake: Path, env: Mapping[str, str]) -> None:
 _COVERAGE_PREFIXES = ("COV_CORE_", "COVERAGE_")
 
 
+def _nested_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe_source: str, **extra: str
+) -> subprocess.CompletedProcess[str]:
+    """Run *probe_source* as a test under the suite's conftest, with a fake systemctl."""
+    state = tmp_path / "units.json"
+    state.write_text(json.dumps({"units": {}, "stopped": []}), encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "systemctl"
+    fake.write_text(
+        f"#!{sys.executable}\n" + _FAKE_SYSTEMCTL.format(state=str(state)), encoding="utf-8"
+    )
+    fake.chmod(0o755)
+    probe = tmp_path / "test_probe.py"
+    probe.write_text(textwrap.dedent(probe_source), encoding="utf-8")
+    root = Path(__file__).resolve().parent.parent
+    # As if this run were being measured, whether or not it is.
+    for name in ("COV_CORE_SOURCE", "COV_CORE_CONFIG", "COV_CORE_DATAFILE", "COVERAGE_FILE"):
+        monkeypatch.setenv(name, str(tmp_path / name))
+    # Nothing else on PATH, so there is no other systemctl to fall through to.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(_COVERAGE_PREFIXES)}
+    env.update(PATH=str(bin_dir), PYTHONPATH=str(root), **extra)
+    env.pop("PYTEST_ADDOPTS", None)
+    _require_the_fake(fake, env)
+
+    return subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-c", os.devnull, "--rootdir", str(tmp_path),
+            "-p", "tests.conftest", "-p", "no:cacheprovider", "-q", str(probe),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )  # fmt: skip
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the guard is Linux only")
 @pytest.mark.parametrize(
     "fixtures, failures", [("", 1), ("user_systemd", 0)], ids=["run-guard", "per-test"]
@@ -341,59 +653,70 @@ def test_the_suites_fixtures_apply_the_guard(
     stopped the scope before the run is checked.
     """
     state = tmp_path / "units.json"
-    state.write_text(json.dumps({"units": {}, "stopped": []}), encoding="utf-8")
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    fake = bin_dir / "systemctl"
-    fake.write_text(
-        f"#!{sys.executable}\n" + _FAKE_SYSTEMCTL.format(state=str(state)), encoding="utf-8"
-    )
-    fake.chmod(0o755)
     gone = subprocess.Popen(["true"])
     gone.wait()
     unit = ["active", "0", f"tmux child pane 5 launched by process {gone.pid}"]
-    probe = tmp_path / "test_probe.py"
-    probe.write_text(
-        textwrap.dedent(f"""\
-            import json
-            import os
-            from pathlib import Path
+    result = _nested_run(
+        tmp_path,
+        monkeypatch,
+        f"""\
+        import json
+        import os
+        from pathlib import Path
 
-            def test_leaves_a_scope({fixtures}):
-                handed_down = [n for n in os.environ if n.startswith({_COVERAGE_PREFIXES!r})]
-                assert handed_down == []
-                state = Path({str(state)!r})
-                data = json.loads(state.read_text(encoding="utf-8"))
-                data["units"]["tmux-spawn-probe.scope"] = {unit!r}
-                state.write_text(json.dumps(data), encoding="utf-8")
-        """),
-        encoding="utf-8",
+        def test_leaves_a_scope({fixtures}):
+            handed_down = [n for n in os.environ if n.startswith({_COVERAGE_PREFIXES!r})]
+            assert handed_down == []
+            state = Path({str(state)!r})
+            data = json.loads(state.read_text(encoding="utf-8"))
+            data["units"]["tmux-spawn-probe.scope"] = {unit!r}
+            state.write_text(json.dumps(data), encoding="utf-8")
+        """,
     )
-    root = Path(__file__).resolve().parent.parent
-    # As if this run were being measured, whether or not it is.
-    for name in ("COV_CORE_SOURCE", "COV_CORE_CONFIG", "COV_CORE_DATAFILE", "COVERAGE_FILE"):
-        monkeypatch.setenv(name, str(tmp_path / name))
-    # Nothing else on PATH, so there is no other systemctl to fall through to.
-    env = {k: v for k, v in os.environ.items() if not k.startswith(_COVERAGE_PREFIXES)}
-    env.update(PATH=str(bin_dir), PYTHONPATH=str(root))
-    env.pop("PYTEST_ADDOPTS", None)
-    _require_the_fake(fake, env)
-
-    result = subprocess.run(
-        [
-            sys.executable, "-m", "pytest", "-c", os.devnull, "--rootdir", str(tmp_path),
-            "-p", "tests.conftest", "-p", "no:cacheprovider", "-q", str(probe),
-        ],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )  # fmt: skip
 
     report = result.stdout + result.stderr
     assert "1 passed" in report, report
     assert result.returncode == failures, report
     assert ("left 1 systemd unit(s) behind" in report) is bool(failures), report
     assert json.loads(state.read_text(encoding="utf-8"))["stopped"] == ["tmux-spawn-probe.scope"]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the guard is Linux only")
+@pytest.mark.parametrize("how", ["product-gets-round-it", "product", "someone-else"])
+def test_the_suites_fixtures_check_for_launcher_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """Only the run's own file in the system temp directory fails the run."""
+    system = tmp_path / "system-temp"
+    system.mkdir()
+    name = "cpsm-launcher-web01-aaaaaaaa.sh"
+    act = {
+        "product-gets-round-it": f"tempfile.tempdir = {str(system)!r}; "
+        "write_launcher_tmpfile('true', 'web')",
+        "product": "write_launcher_tmpfile('true', 'web')",
+        "someone-else": f"Path({str(system / name)!r}).write_text('')",
+    }[how]
+    result = _nested_run(
+        tmp_path,
+        monkeypatch,
+        f"""\
+        import tempfile
+        from pathlib import Path
+
+        from cpsm.services.pane_command import write_launcher_tmpfile
+
+        def test_launches():
+            assert Path(tempfile.gettempdir()).name.startswith("cpsm-r-")
+            {act}
+        """,
+        TMPDIR=str(system),
+    )
+
+    fails = how == "product-gets-round-it"
+    report = result.stdout + result.stderr
+    assert "1 passed" in report, report
+    assert result.returncode == int(fails), report
+    assert ("launcher file(s) in the temp directory" in report) is fails, report
+    assert len(list(system.glob("cpsm-launcher-*"))) == (0 if how == "product" else 1)
+    # The run's private directory went with the run, launcher files and all.
+    assert list(system.glob("cpsm-r-*")) == []

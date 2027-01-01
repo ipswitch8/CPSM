@@ -7,6 +7,9 @@ CLI entry points.  Tests that drive those entry points must not create real
 systemd units or leave wrapping enabled for the next test, so the startup
 probe sees an unsupported platform unless a test sets isolation up itself.
 
+Launcher files go to a temp directory that lasts as long as the run, and a run
+that leaves one in the real temp directory fails.
+
 Nor may the suite's tmux servers reach the user's systemd manager: tmux gives
 every pane a transient scope there, thousands of them over a run.  Tests of the
 systemd integration ask for it back with the ``user_systemd`` fixture.
@@ -28,7 +31,12 @@ from typing import Any
 import pytest
 
 from cpsm.platform import scope_isolation, slice_unit, terminal_launcher, tmux_server
-from tests.scope_leaks import stop_scopes_left_by_a_test, watch_for_leaks
+from tests.scope_leaks import (
+    stop_scopes_left_by_a_test,
+    temp_directories,
+    watch_for_launcher_files,
+    watch_for_leaks,
+)
 
 # Imported for pytest to register: the hooks must live in a conftest to be called.
 from tests.visual_skip_control import (  # noqa: F401
@@ -90,8 +98,32 @@ def scope_leak_guard() -> Iterator[None]:
     yield from watch_for_leaks()
 
 
+@pytest.fixture(scope="session")
+def launcher_file_guard() -> Iterator[None]:
+    yield from watch_for_launcher_files(temp_directories())
+
+
 @pytest.fixture(autouse=True, scope="session")
-def _private_tmux_sockets(scope_leak_guard: None) -> Iterator[None]:
+def _private_temp_dir(
+    launcher_file_guard: None, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[None]:
+    """Send temp files, launchers above all, to a directory removed with the run.
+
+    The product keeps a launcher file while its pane may need it, so tests
+    would otherwise leave thousands in the system temp directory.  ``TMPDIR``
+    covers the processes the tests start.
+    """
+    tmp_path_factory.getbasetemp()  # pytest's own directory stays where it was
+    directory = tempfile.mkdtemp(prefix="cpsm-r-")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tempfile, "tempdir", directory)
+        patch.setenv("TMPDIR", directory)
+        yield
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _private_tmux_sockets(scope_leak_guard: None, _private_temp_dir: None) -> Iterator[None]:
     """Point ``tmux -L`` (the legacy default and the dedicated socket) elsewhere.
 
     ``TMUX_TMPDIR`` moves every named socket into a private directory, ``TMUX``

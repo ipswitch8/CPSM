@@ -23,10 +23,12 @@ from cpsm.platform import scope_isolation
 from cpsm.platform.scope_isolation import ScopeIsolation, SessionCaps
 from cpsm.platform.tmux_backend import TmuxBackend
 from cpsm.services.template_service import TemplateService
+from tests.tmux_cli import native
 
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32" or shutil.which("tmux") is None, reason="needs tmux"
-)
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux"),
+]
 
 _FORGED = "x|bash cpsm-launcher-forged-aaaaaaaa.sh|%999"
 _SESSION = "cpsm-a|b %25 %7C"
@@ -41,7 +43,7 @@ def server() -> Iterator[tuple[TmuxBackend, list[str]]]:
 
         def _tmux(*args: str) -> str:
             return subprocess.run(
-                [*tmux, *args], check=True, capture_output=True, text=True, env=env
+                native([*tmux, *args]), check=True, capture_output=True, text=True, env=env
             ).stdout.strip()
 
         _tmux("-f", os.devnull, "new-session", "-d", "-s", _SESSION, "-n", "w|n", _COMMAND)
@@ -83,36 +85,27 @@ def test_sessions_and_windows_keep_their_names(
     assert window.name == "w|n" and window.layout.count(",") >= 3
 
 
+def _tmux_on(backend: TmuxBackend, *args: str) -> str:
+    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+    argv = ["tmux", "-S", str(backend._socket_path), *args]
+    return subprocess.run(
+        native(argv), check=True, capture_output=True, text=True, env=env
+    ).stdout.strip()
+
+
+def _new_window(backend: TmuxBackend, command: str, *options: str) -> str:
+    return _tmux_on(backend, "new-window", "-d", "-P", "-F", "#{window_id}", *options, command)
+
+
 def test_a_line_break_in_a_name_or_option_makes_no_extra_row(
-    server: tuple[TmuxBackend, list[str]], tmp_path: Path
+    server: tuple[TmuxBackend, list[str]],
 ) -> None:
     backend, (pane_id, _) = server
-    tmux = ["tmux", "-S", str(backend._socket_path)]
-    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
-
-    def _tmux(*args: str) -> str:
-        return subprocess.run(
-            [*tmux, *args], check=True, capture_output=True, text=True, env=env
-        ).stdout.strip()
-
     # A second window whose name, and a pane whose note, would read as rows.
     name = "new\r\n@99|9|forged|layout"
     note = f"1:launching\n{_SESSION}|0|0|%999|1|0|bash|80|24"
-    program = tmp_path / "li\nne\rfeed"
-    # bash, not sleep: where coreutils is one multicall binary (Ubuntu 26.04),
-    # it picks the utility from argv[0] and exits under any other name.
-    program.symlink_to(shutil.which("bash") or "bash")
-    window_id = _tmux(
-        "new-window",
-        "-d",
-        "-P",
-        "-F",
-        "#{window_id}",
-        "-n",
-        name,
-        f"exec '{program}' -c 'read -r -t 600'",
-    )
-    _tmux("set-option", "-p", "-t", pane_id, "@cpsm_run_as", note)
+    window_id = _new_window(backend, "sleep 600", "-n", name)
+    _tmux_on(backend, "set-option", "-p", "-t", pane_id, "@cpsm_run_as", note)
     time.sleep(0.2)
 
     windows = backend.list_windows(_SESSION)
@@ -122,10 +115,29 @@ def test_a_line_break_in_a_name_or_option_makes_no_extra_row(
     assert windows[1].id == window_id and windows[1].layout.count(",") >= 3
     assert len(panes) == 2 and "%999" not in [p.id for p in panes]
     assert panes[0].run_as == note
+    assert panes[1].pid and panes[1].width > 0 and panes[1].start_command
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a line break in a Linux file name")
+def test_a_line_break_in_a_program_name_makes_no_extra_row(
+    server: tuple[TmuxBackend, list[str]], tmp_path: Path
+) -> None:
+    backend, _ = server
+    program = tmp_path / "li\nne\rfeed"
+    # bash, not sleep: where coreutils is one multicall binary (Ubuntu 26.04),
+    # it picks the utility from argv[0] and exits under any other name.
+    program.symlink_to(shutil.which("bash") or "bash")
+    _new_window(backend, f"exec '{program}' -c 'read -r -t 600'")
+    time.sleep(0.2)
+
+    panes = backend.list_panes()
+
+    assert len(panes) == 2
     assert panes[1].current_command == "li\nne\rfeed"
     assert panes[1].pid and panes[1].width > 0 and panes[1].start_command
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="systemd scopes and sudo")
 def test_the_claude_local_launcher_reports_who_is_charged(tmp_path: Path) -> None:
     """The launcher's note carries the pid tmux knows the pane by.
 

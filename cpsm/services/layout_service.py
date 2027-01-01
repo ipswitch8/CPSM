@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal
 
 from cpsm.data.schema import CpsmDocument, ScreenLayout, Viewport
 from cpsm.platform.base import MultiplexerBackend
+from cpsm.services.pane_command import discarding_launchers
 
 if TYPE_CHECKING:
     pass
@@ -144,7 +145,8 @@ class LayoutService:
 
         if preserve:
             # Respawn with placeholder — geometry is preserved
-            self._backend.respawn_pane(pane_target, placeholder_command)
+            with discarding_launchers(self._backend):
+                self._backend.respawn_pane(pane_target, placeholder_command)
             layout_string = self._backend.capture_layout(window_target)
 
             # Set the pane's connection_id to None (empty slot)
@@ -163,7 +165,8 @@ class LayoutService:
             logger.debug("remove_pane: respawned placeholder at %s; layout captured", pane_target)
         else:
             # Kill pane — tmux redistributes
-            self._backend.kill_pane(pane_target)
+            with discarding_launchers(self._backend):
+                self._backend.kill_pane(pane_target)
             layout_string = self._backend.capture_layout(window_target)
 
             # Drop the pane entry from the list

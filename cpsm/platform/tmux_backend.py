@@ -22,6 +22,7 @@ from cpsm.platform.base import (
     BackendCapabilities,
     MultiplexerBackend,
     Pane,
+    PaneListingError,
     Session,
     Window,
 )
@@ -781,6 +782,29 @@ class TmuxBackend(MultiplexerBackend):
                 self._nudged |= wanted
             panes = self._list_again_after_reaping(args) or panes
         return panes
+
+    def list_panes_complete(self) -> list[Pane]:
+        """Every pane on this server; none if there is no server.
+
+        Any other failure raises, no reply included: :meth:`list_panes` answers
+        that with an empty list.
+        """
+        args = ["list-panes", "-a", "-F", self._PANE_FMT]
+        try:
+            try:
+                result = self._run(args)
+            except subprocess.CalledProcessError as exc:
+                if not is_connection_lost(exc.stderr):
+                    raise
+                self._sleep(_LOST_RETRY_S)
+                result = self._run(args)
+        except subprocess.CalledProcessError as exc:
+            if is_server_gone(exc.stderr):
+                return []
+            raise PaneListingError(brief_error(exc.stderr)) from None
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise PaneListingError(str(exc)) from None
+        return self._parse_panes_from_fields(result.stdout, self._PANE_FIELDS)
 
     def _list_again_after_reaping(self, args: list[str]) -> list[Pane]:
         """Nudge tmux to reap its exited children, then run *args* once more.

@@ -997,11 +997,31 @@ pytest tests/lint/test_no_real_infrastructure.py -q --no-cov
 QT_QPA_PLATFORM=offscreen pytest -q     # the full suite must pass
 ```
 
-CI runs these on Python 3.11 and 3.12. Two differences worth knowing before
-you are surprised by a red build you cannot reproduce:
+CI runs these jobs:
 
-- The Windows job runs `pytest -q -m "not integration"` — integration tests
-  need a real tmux and are Linux-only.
+| Job | Runner | Python | Commands |
+|---|---|---|---|
+| `lint-and-type` | `ubuntu-latest` | 3.11, 3.12 | `ruff check cpsm tests`, `ruff format --check cpsm tests`, `mypy cpsm` |
+| `disclosure-lint` | `ubuntu-latest` | 3.11 | `pytest tests/lint/test_no_real_infrastructure.py -q --no-cov` |
+| `test-linux` | `ubuntu-latest` | 3.11, 3.12 | `python -m cpsm --version`, `pytest -q` |
+| `test-windows` | `windows-latest` | 3.11, 3.12 | `python -m cpsm --version`, `pytest -q -m "not integration"` |
+| `test-windows-tmux` | `windows-latest` | 3.12 | `pytest -v -rs --no-cov` on the files below |
+
+`test-windows-tmux` installs MSYS2's tmux and runs:
+
+- `tests/platform/test_windows_command_line.py`
+- `tests/platform/test_tmux_backend_contract.py`
+- `tests/platform/test_tmux_exact_session_integration.py`
+- `tests/platform/test_pane_listing_integration.py`
+- `tests/services/test_launcher_cleanup.py`
+- `tests/services/test_launcher_replacement.py`
+
+Two things worth knowing before you are surprised by a red build you cannot
+reproduce:
+
+- The `test-windows` job leaves out the integration tests. The files above run
+  on Windows in `test-windows-tmux`; the other integration tests run in CI only
+  in `test-linux`.
 - The infrastructure-disclosure lint fails the build if a routable IP address,
   a vendor key name, or a developer's home directory reaches a tracked file.
   It is the check most likely to fail on an otherwise good change, because

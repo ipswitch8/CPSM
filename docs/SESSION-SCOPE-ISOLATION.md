@@ -254,10 +254,60 @@ no scopes (unsetting it is not enough, sd-bus falls back to `$XDG_RUNTIME_DIR/bu
 systemd integration tests opt back in with the `user_systemd` fixture, which also stops the
 empty `tmux-spawn-*` scopes of exited servers that each of those tests leaves.
 
-On Linux, `tests/scope_leaks.py` fails a run that leaves units behind, and stops them. It
-counts units that appeared during the run: empty `tmux-spawn-*` scopes whose server has
-exited, empty `cpsm-*` scopes, and `cpsm-*` units with names only the tests use.
-`tests/test_scope_leaks.py` checks both against a pretend user manager.
+A slice is left behind in another way. systemd makes `cpsmitest<hex>.slice` when it is
+asked to start a unit in it and keeps it until it is stopped, whether or not the unit
+started. The OOM tests stopped it only after a successful probe, so a probe that failed
+(with "No space left on device", above) skipped the test and left the slice. They now stop
+it on every path from the probe on.
+
+On Linux, `tests/scope_leaks.py` fails a run that leaves any of the following among the
+units that appeared during it, and stops them:
+
+| Unit | Caught when |
+|---|---|
+| `tmux-spawn-*.scope` | active with no tasks, and its tmux server has exited |
+| `cpsm-*.scope`, `cpsm-*.service` | named `cpsm-tmux-cpsm-it-*`, `cpsm-tmux-cpsm-test-*`, `cpsm-session-itest-*`, `cpsm-session-cpsm-probe*` or `cpsm-probe-*`, in any state |
+| `cpsm-*.scope` with any other name | active with no tasks |
+| `cpsmitest<token><hex>.slice` | `<token>` is this run's own; in any state |
+
+It stops no other unit: `cpsm.slice`, `app.slice` and user slices are never listed, and
+another run's `cpsmitest` slices, and the units in them, are left alone. Test-named units
+outside those slices are caught whichever run made them. A passing run is therefore not proof that no unit of
+any kind was left. `tests/test_scope_leaks.py` checks this against a pretend user manager.
+
+The same file fails a run if a `cpsm-launcher-*` file that the pytest process made with
+`tempfile.mkstemp`, as the product does, is still in the system temp directory or `/tmp`
+at the end. It deletes none. Files of another process, such as a CPSM in use beside the
+run, are never blamed; a file that a process started by the tests writes there is not seen.
+The suite points its own temp files at a directory that is removed with the run.
+
+CPSM deletes a launcher file after one of these has ended its pane, or given the pane
+another command:
+
+- stopping a session or group;
+- reaping a dead pane. This includes a clean exit in a session's first window, where tmux
+  keeps the dead pane (`remain-on-exit on`), and a failed exit in a later one;
+- launching or reconnecting a connection, group or scene, for every pane it respawns or
+  kills.
+
+The layout controller's own pane operations (dropping a connection over a pane, dragging a
+pane out with Shift, clearing an exited pane after a swap, removing and killing a pane) do
+the same. The screen map does not currently reach them with a tmux pane: it names panes by
+canvas ids (`__pane_N`), and its "Remove from Layout" and "Kill Pane" menu entries are not
+connected.
+
+In each case the file is kept if a pane still names it, as after a move or a respawn with
+the same launcher, or if the panes of every server cannot be listed.
+
+These leave the file in the temp directory:
+
+- a pane that tmux closes by itself, such as a clean exit in a later window or in a window
+  you made;
+- anything done outside CPSM, such as killing a pane or server with tmux;
+- a dead pane on the previously used server, which CPSM does not reap;
+- a launch that fails after its file was written;
+- PSMUX, where nothing is deleted: its backend reads the `Get-PsmuxPane` cmdlet's output,
+  which gives it no start command.
 
 ## Fixed: a `sudo_user` session started in that user's home
 

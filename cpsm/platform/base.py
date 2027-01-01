@@ -88,6 +88,10 @@ class BackendCapabilities:
 # ---------------------------------------------------------------------------
 
 
+class PaneListingError(RuntimeError):
+    """The panes of every server could not be listed."""
+
+
 class MultiplexerBackend(ABC):
     """Abstract multiplexer backend.
 
@@ -285,6 +289,16 @@ class MultiplexerBackend(ABC):
         or cannot be run.
         """
         return self.list_panes(None)
+
+    def list_panes_complete(self) -> list[Pane]:
+        """Every pane of every server, each with its ``start_command``.
+
+        For deciding that nothing uses something: :meth:`list_panes` may leave
+        out a server or a pane it could not ask about, this never does.  Raises
+        :class:`PaneListingError` when it cannot vouch for the whole answer.
+        A backend that cannot report start commands cannot, ever.
+        """
+        raise PaneListingError(f"{type(self).__name__} cannot say what every pane runs")
 
     def set_launch_listener(self, listener: Callable[[str, float], None]) -> None:
         """Call *listener* with the command and start time of each successful respawn.

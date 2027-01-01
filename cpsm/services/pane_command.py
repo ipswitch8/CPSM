@@ -21,22 +21,43 @@ The tmpfile name (``cpsm-launcher-<label>-<random>.sh``) ends up in tmux's
 ``#{pane_start_command}``; ``session_service`` matches it to recognise panes
 that CPSM owns.
 
+The file is kept while a pane may run it again (a dead pane can be respawned
+with the same command).  Once CPSM has ended or replaced the pane and no pane
+names the file, it is removed (:func:`discard_launchers`, and
+:func:`discarding_launchers` around actions that may do so).  Files of panes
+that tmux closes by itself, or that are ended outside CPSM, are left in the temp
+directory, as are all of them on PSMUX, whose backend cannot report what a pane
+runs.
+
 This module imports only the standard library and ``cpsm.platform`` so that
 services and controllers can both use it without import cycles.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
+import re
 import shlex
 import stat
 import sys
 import tempfile
+from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import Any
 
 from cpsm.platform.scope_isolation import active_isolation
 
-__all__ = ["build_pane_command", "build_shell_command", "write_launcher_tmpfile"]
+__all__ = [
+    "build_pane_command",
+    "build_shell_command",
+    "discard_launchers",
+    "discarding_launchers",
+    "write_launcher_tmpfile",
+]
+
+# The name write_launcher_tmpfile() gives a file.
+_LAUNCHER_NAME_RE = re.compile(r"cpsm-launcher-.+-[A-Za-z0-9_]{6,16}\.sh")
 
 
 def write_launcher_tmpfile(script_content: str, label: str, tmp_dir: Path | None = None) -> str:
@@ -105,10 +126,8 @@ def build_pane_command(
         False only for placeholders, which run no workload.
     """
     path = write_launcher_tmpfile(script_content, label, tmp_dir)
-    # Windows backends do not parse the command with POSIX shell rules (and a
-    # backslash path would be needlessly quoted), so the path stays as-is there.
-    if sys.platform == "win32":
-        return f"bash {path}"
+    # tmux runs the command with sh, on Windows too (MSYS2 or Cygwin), where
+    # the quotes keep the backslashes and spaces of a path; bash opens it as is.
     command = f"bash {shlex.quote(path)}"
     isolation = active_isolation() if isolate else None
     return command if isolation is None else isolation.wrap_command(command, label, detail)
@@ -118,3 +137,65 @@ def build_shell_command(label: str) -> str:
     """Return the pane command for a bare interactive ``bash``, isolated."""
     isolation = active_isolation()
     return "bash" if isolation is None else isolation.wrap_command("bash", label)
+
+
+def _launcher_of(start_command: str) -> Path | None:
+    """Return the launcher file a pane's start command runs, else None."""
+    # tmux reports a command that needs it in double quotes, with backslash
+    # escapes: a backslash of the command itself comes doubled.
+    if len(start_command) > 1 and start_command[0] == start_command[-1] == '"':
+        start_command = re.sub(r"\\(.)", r"\1", start_command[1:-1])
+    try:
+        words = shlex.split(start_command)
+    except ValueError:
+        return None
+    if len(words) < 2 or words[-2] != "bash":
+        return None
+    path = Path(words[-1])
+    return path if _LAUNCHER_NAME_RE.fullmatch(path.name) else None
+
+
+def discard_launchers(backend: Any, gone: Iterable[str], tmp_dir: Path | None = None) -> None:
+    """Delete the launcher files of panes that have been ended.
+
+    *gone* holds their start commands.  Only a launcher file in *tmp_dir*
+    (None: the system temp directory) is deleted, and only if no remaining
+    pane names it.  Everything is kept unless *backend* can vouch for the panes
+    of every server (:meth:`~cpsm.platform.base.MultiplexerBackend.list_panes_complete`):
+    one server that does not answer may still be running the file.  Errors are
+    not raised: ending the pane has already succeeded.
+
+    Works on the tmux and itmux backends.  On PSMUX nothing is deleted: its
+    ``Get-PsmuxPane`` output has no start command, so *gone* is empty of
+    launchers and no listing can show that a file is unused.
+    """
+    directory = tmp_dir if tmp_dir is not None else Path(tempfile.gettempdir())
+    paths = {path for path in map(_launcher_of, gone) if path and path.parent == directory}
+    if not paths:
+        return
+    try:
+        used = [pane.start_command or "" for pane in backend.list_panes_complete()]
+    except Exception:
+        return
+    for path in paths:
+        if not any(path.name in command for command in used):
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+
+@contextlib.contextmanager
+def discarding_launchers(backend: Any, tmp_dir: Path | None = None) -> Iterator[None]:
+    """Around an action that may end or replace panes, delete what it orphans.
+
+    The start commands are read before the action; afterwards
+    :func:`discard_launchers` deletes those launcher files that no pane names
+    any more.  So a pane that was moved, or respawned with the same launcher,
+    keeps its file, and so does every pane if the action failed or did nothing.
+    """
+    before: list[str] = []
+    with contextlib.suppress(Exception):
+        before = [pane.start_command or "" for pane in backend.list_panes(None)]
+    try:
+        yield
+    finally:
+        discard_launchers(backend, before, tmp_dir)

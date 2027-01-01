@@ -22,6 +22,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from cpsm.platform.base import PaneListingError
 from cpsm.platform.itmux_backend import ItmuxBackend
 
 # ---------------------------------------------------------------------------
@@ -840,3 +841,63 @@ class TestTimeout:
         backend.kill_pane("%0")
         call_kwargs = runner.run.call_args[1]
         assert call_kwargs.get("timeout", 5.0) == 5.0
+
+
+# ---------------------------------------------------------------------------
+# Start commands, and the listing that clears a launcher file for deletion
+# ---------------------------------------------------------------------------
+
+# As tmux reports it: quoted, Windows backslashes doubled; "|" and "%" escaped.
+_STARTED = '"bash C:\\\\Temp\\\\cpsm-launcher-web-aaaaaaaa.sh %7C %25"'
+_STARTED_RAW = '"bash C:\\\\Temp\\\\cpsm-launcher-web-aaaaaaaa.sh | %"'
+
+
+class TestStartCommand:
+    def test_list_panes_asks_for_it_and_reads_it(self) -> None:
+        backend, runner = _make_backend()
+        runner.run.return_value = _make_result(f"s1|0|0|%0|1234|0|bash|80|24||{_STARTED}\n")
+
+        (pane,) = backend.list_panes()
+
+        assert "pane_start_command" in runner.run.call_args[0][0][-1]
+        assert pane.start_command == _STARTED_RAW
+        assert (pane.id, pane.width, pane.dead_status) == ("%0", 80, None)
+
+    def test_split_pane_reads_it(self) -> None:
+        backend, runner = _make_backend()
+        runner.run.return_value = _make_result(f"%3|s1|0|2|5678|0|bash|40|24||{_STARTED}\n")
+
+        pane = backend.split_pane("%0", "h")
+
+        assert "pane_start_command" in runner.run.call_args[0][0][-1]
+        assert pane.start_command == _STARTED_RAW
+
+
+def _failure(stderr: str) -> subprocess.CalledProcessError:
+    return subprocess.CalledProcessError(1, ["itmux"], "", stderr)
+
+
+class TestListPanesComplete:
+    def test_gives_every_pane(self) -> None:
+        backend, runner = _make_backend()
+        runner.run.return_value = _make_result(f"s1|0|0|%0|1|0|bash|80|24||{_STARTED}\n")
+
+        assert [p.start_command for p in backend.list_panes_complete()] == [_STARTED_RAW]
+
+    def test_no_server_is_no_panes(self) -> None:
+        backend, runner = _make_backend()
+        runner.run.side_effect = _failure("no server running on /tmp/s")
+
+        assert backend.list_panes_complete() == []
+
+    @pytest.mark.parametrize(
+        "error",
+        [_failure("protocol version mismatch"), subprocess.TimeoutExpired("itmux", 5)],
+        ids=["error", "timeout"],
+    )
+    def test_any_other_failure_raises(self, error: Exception) -> None:
+        backend, runner = _make_backend()
+        runner.run.side_effect = error
+
+        with pytest.raises(PaneListingError):
+            backend.list_panes_complete()

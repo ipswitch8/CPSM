@@ -33,7 +33,12 @@ from cpsm.platform.scope_isolation import ScopeLaunchError
 from cpsm.platform.tmux_backend import DedicatedServerError
 from cpsm.services.config_service import ConfigService
 from cpsm.services.layout_service import LayoutService
-from cpsm.services.pane_command import build_pane_command, build_shell_command
+from cpsm.services.pane_command import (
+    build_pane_command,
+    build_shell_command,
+    discard_launchers,
+    discarding_launchers,
+)
 from cpsm.services.session_service import SessionService
 from cpsm.services.template_service import TemplateService
 
@@ -84,6 +89,17 @@ def _zone_for_modifiers(zone: str, modifiers: int) -> str:
 # ---------------------------------------------------------------------------
 # LayoutController
 # ---------------------------------------------------------------------------
+
+
+def _discards_replaced_launchers(slot: Callable[..., None]) -> Callable[..., None]:
+    """Delete the launcher files of panes *slot* ended or gave another command."""
+
+    @functools.wraps(slot)
+    def _slot(self: Any, *args: Any) -> None:
+        with discarding_launchers(self._backend):
+            slot(self, *args)
+
+    return _slot
 
 
 def _reports_refusal(slot: Callable[..., None]) -> Callable[..., bool]:
@@ -187,6 +203,7 @@ class LayoutController(QObject):
 
     @Slot(str, str, str, int)
     @_reports_refusal
+    @_discards_replaced_launchers
     def on_drop_connection(
         self,
         connection_id: str,
@@ -311,6 +328,7 @@ class LayoutController(QObject):
 
     @Slot(str, str, str, int)
     @_reports_refusal
+    @_discards_replaced_launchers
     def on_drop_pane(
         self,
         src_pane_id: str,
@@ -482,11 +500,15 @@ class LayoutController(QObject):
             return
 
         logger.debug("on_kill_pane: killing pane '%s'", pane_id)
+        commands: list[str] = []
+        with contextlib.suppress(Exception):
+            commands = [p.start_command for p in self._backend.list_panes(None) if p.id == pane_id]
         try:
             self._backend.kill_pane(pane_id)
         except Exception as exc:
             logger.error("on_kill_pane: backend.kill_pane failed: %s", exc)
             return
+        discard_launchers(self._backend, commands)
 
         # Capture layout of the owning viewport if possible
         vp = self._find_viewport_for_pane(pane_id)

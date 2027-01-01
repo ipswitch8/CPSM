@@ -40,6 +40,7 @@ from cpsm.platform.base import (
     BackendCapabilities,
     MultiplexerBackend,
     Pane,
+    PaneListingError,
     Session,
     Window,
 )
@@ -48,6 +49,7 @@ from cpsm.platform.process_runner import ProcessRunner
 # Parsing helpers shared with TmuxBackend (imported, not duplicated).
 # Attribution: originally written for TmuxBackend (cpsm/platform/tmux_backend.py).
 from cpsm.platform.tmux_backend import (
+    _free,
     _parse_format,
     _parse_int,
     _version_at_least,
@@ -55,6 +57,7 @@ from cpsm.platform.tmux_backend import (
     pane_list_target,
     session_target,
 )
+from cpsm.platform.tmux_server import is_server_gone
 
 # ---------------------------------------------------------------------------
 # ItmuxBackend
@@ -110,11 +113,15 @@ class ItmuxBackend(MultiplexerBackend):
         "pane_width",
         "pane_height",
         "pane_dead_status",
+        "pane_start_command",
     ]
+    # The start command is escaped (see tmux_backend._free): it may hold "|" or
+    # a line break.
     _PANE_FMT: ClassVar[str] = (
         "#{session_name}|#{window_index}|#{pane_index}|#{pane_id}"
         "|#{pane_pid}|#{pane_dead}|#{pane_current_command}"
         "|#{pane_width}|#{pane_height}|#{pane_dead_status}"
+        f"|{_free('pane_start_command')}"
     )
 
     # Pane fields returned by split-window / break-pane -P
@@ -129,11 +136,13 @@ class ItmuxBackend(MultiplexerBackend):
         "pane_width",
         "pane_height",
         "pane_dead_status",
+        "pane_start_command",
     ]
     _SPLIT_PANE_FMT: ClassVar[str] = (
         "#{pane_id}|#{session_name}|#{window_index}|#{pane_index}"
         "|#{pane_pid}|#{pane_dead}|#{pane_current_command}"
         "|#{pane_width}|#{pane_height}|#{pane_dead_status}"
+        f"|{_free('pane_start_command')}"
     )
 
     # Cell-dimension query format (used in pixel↔cell conversion)
@@ -316,6 +325,7 @@ class ItmuxBackend(MultiplexerBackend):
                     width=int(row.get("pane_width") or 0),
                     height=int(row.get("pane_height") or 0),
                     dead_status=dead_status_raw if isinstance(dead_status_raw, int) else None,
+                    start_command=str(row.get("pane_start_command") or ""),
                 )
             )
         return panes
@@ -454,6 +464,17 @@ class ItmuxBackend(MultiplexerBackend):
             args = ["list-panes", "-t", pane_list_target(target), "-F", self._PANE_FMT]
         result = self._run(args)
         return self._parse_panes_from_fields(result.stdout, self._PANE_FIELDS)
+
+    def list_panes_complete(self) -> list[Pane]:
+        """Every pane; none if there is no server.  Other failures raise."""
+        try:
+            return self.list_panes(None)
+        except subprocess.CalledProcessError as exc:
+            if is_server_gone(exc.stderr):
+                return []
+            raise PaneListingError(str(exc.stderr or exc).strip()) from None
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise PaneListingError(str(exc)) from None
 
     def split_pane(
         self,

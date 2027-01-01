@@ -357,6 +357,17 @@ class RoutingTmuxBackend(MultiplexerBackend):
             raise no_server
         return panes
 
+    def list_panes_complete(self) -> list[Pane]:
+        """Every pane of CPSM's server and of each legacy one not yet gone.
+
+        Unlike :meth:`list_panes`, a legacy server that answers with an error
+        or not at all fails the whole listing.
+        """
+        panes = self.primary.list_panes_complete()
+        for _index, backend in self.live_legacy():
+            panes += [self._tag_pane(backend, p) for p in backend.list_panes_complete()]
+        return panes
+
     def split_pane(self, target: str, direction: Literal["h", "v"], before: bool = False) -> Pane:
         backend, local = self._route(target)
         return self._tag_pane(backend, backend.split_pane(local, direction, before=before))

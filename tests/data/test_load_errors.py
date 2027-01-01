@@ -3,13 +3,15 @@
 
 from __future__ import annotations
 
+import io
+import sys
 import warnings
 from pathlib import Path
 
 import pytest
 import ruamel.yaml.main
-import yaml
 from pydantic import BaseModel, ValidationError, field_validator
+from ruamel.yaml import YAML
 
 from cpsm.data import schema
 from cpsm.data.importer import load_and_convert
@@ -32,6 +34,17 @@ _SECRET = "Hunter2-SECRET-value"
 def _connection(**fields: object) -> dict:
     base = {"id": "box", "launch_profile": "ssh-shell", "host": "example.com", "user": "alice"}
     return {"schema_version": 1, "connections": [{**base, **fields}]}
+
+
+def _dump(document: dict) -> str:
+    """Return *document* as block YAML, sorted, ASCII-escaped and unfolded."""
+    writer = YAML(typ="safe", pure=True)
+    writer.default_flow_style = False
+    writer.allow_unicode = False
+    writer.width = sys.maxsize
+    out = io.StringIO()
+    writer.dump(document, out)
+    return out.getvalue()
 
 
 def _describe(tmp_path: Path, content: str) -> str:
@@ -58,14 +71,14 @@ def _assert_printable(message: str) -> None:
     ids=["name", "id", "field-name", "launch-profile", "top-level-key"],
 )
 def test_escape_sequences_come_out_escaped(tmp_path: Path, document: dict) -> None:
-    message = _describe(tmp_path, yaml.safe_dump(document))
+    message = _describe(tmp_path, _dump(document))
 
     _assert_printable(message)
     assert "\x1b" not in message
 
 
 def test_an_escaped_name_is_still_recognisable(tmp_path: Path) -> None:
-    message = _describe(tmp_path, yaml.safe_dump(_connection(name="a\x1b]0;t\x07b", user="-x")))
+    message = _describe(tmp_path, _dump(_connection(name="a\x1b]0;t\x07b", user="-x")))
 
     assert r"name 'a\x1b]0;t\x07b'" in message
     assert "user must not start with '-'" in message
@@ -75,7 +88,7 @@ def test_an_escaped_name_is_still_recognisable(tmp_path: Path) -> None:
 def test_a_huge_value_is_truncated(tmp_path: Path, field: str) -> None:
     huge = "n" * 100_000
     fields = {huge: 1} if field == "a-field" else {field: huge, "user": "-x"}
-    message = _describe(tmp_path, yaml.safe_dump(_connection(**fields)))
+    message = _describe(tmp_path, _dump(_connection(**fields)))
 
     assert len(message) < 600
     assert "n" * 70 in message and "n" * 81 not in message and "..." in message
@@ -83,7 +96,7 @@ def test_a_huge_value_is_truncated(tmp_path: Path, field: str) -> None:
 
 def test_many_problems_are_capped_in_total(tmp_path: Path) -> None:
     connection = _connection(**{f"{'k' * 200}{i}": 1 for i in range(500)})
-    message = _describe(tmp_path, yaml.safe_dump(connection))
+    message = _describe(tmp_path, _dump(connection))
 
     assert len(message) <= 2000
     assert "more problem(s)" in message
@@ -104,7 +117,7 @@ def test_many_problems_are_capped_in_total(tmp_path: Path) -> None:
     ids=lambda fields: next(iter(fields)),
 )
 def test_a_value_is_never_repeated(tmp_path: Path, fields: dict) -> None:
-    message = _describe(tmp_path, yaml.safe_dump(_connection(**fields)))
+    message = _describe(tmp_path, _dump(_connection(**fields)))
 
     assert "SECRET" not in message, message
     assert next(iter(fields)) in message or "unknown type" in message
@@ -237,10 +250,10 @@ def test_a_reused_anchor_prints_no_warning(tmp_path: Path) -> None:
 
 
 def test_a_key_name_is_shown_as_written_and_capped(tmp_path: Path) -> None:
-    message = _describe(tmp_path, yaml.safe_dump(_connection(**{"password:hunter2": 1})))
+    message = _describe(tmp_path, _dump(_connection(**{"password:hunter2": 1})))
     assert "password:hunter2" in message
 
-    long = _describe(tmp_path, yaml.safe_dump(_connection(**{"k" * 200: 1})))
+    long = _describe(tmp_path, _dump(_connection(**{"k" * 200: 1})))
     assert "k" * 77 + "..." in long and "k" * 78 not in long
 
 

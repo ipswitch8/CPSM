@@ -29,7 +29,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, TypeVar, cast
 
 from cpsm.data.schema import (
     CpsmDocument,
@@ -38,7 +38,12 @@ from cpsm.data.schema import (
 from cpsm.platform.base import MultiplexerBackend
 from cpsm.services.config_service import ConfigService
 from cpsm.services.layout_service import LayoutService
-from cpsm.services.pane_command import build_pane_command, write_launcher_tmpfile
+from cpsm.services.pane_command import (
+    build_pane_command,
+    discard_launchers,
+    discarding_launchers,
+    write_launcher_tmpfile,
+)
 from cpsm.services.template_service import TemplateService
 
 __all__ = [
@@ -142,6 +147,20 @@ def _refusal(kind: str, identifier: str, error: str) -> Any:
             success=False, group_id=identifier, session_name="", errors=[error]
         )
     return LaunchResult(success=False, session_name="", connection_id=identifier, errors=[error])
+
+
+_Action = TypeVar("_Action", bound=Callable[..., Any])
+
+
+def _discards_replaced_launchers(action: _Action) -> _Action:
+    """Delete the launcher files of panes *action* ended or gave another command."""
+
+    @functools.wraps(action)
+    def _action(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with discarding_launchers(self._backend, self._tmp_dir):
+            return action(self, *args, **kwargs)
+
+    return cast(_Action, _action)
 
 
 def _reports_unanswering_servers(launch: Callable[..., Any]) -> Callable[..., Any]:
@@ -262,6 +281,7 @@ class SessionService:
     # ------------------------------------------------------------------
 
     @_reports_unanswering_servers
+    @_discards_replaced_launchers
     def launch(
         self,
         doc: CpsmDocument,
@@ -688,6 +708,7 @@ class SessionService:
             return beside
         return self._restart(doc, connection_id, plan[:1] if only_one else plan)
 
+    @_discards_replaced_launchers
     def _restart(
         self, doc: CpsmDocument, connection_id: str, plan: list[list[Any]]
     ) -> LaunchResult:
@@ -807,6 +828,7 @@ class SessionService:
     # ------------------------------------------------------------------
 
     @_reports_unanswering_servers
+    @_discards_replaced_launchers
     def launch_group(
         self,
         doc: CpsmDocument,
@@ -2083,12 +2105,18 @@ class SessionService:
         Errors are logged, not raised; returns False when the kill failed
         (including when no such session exists), True otherwise.
         """
+        commands: list[str] = []
+        with contextlib.suppress(Exception):
+            commands = [
+                p.start_command for p in self._backend.list_panes(None) if p.session == name
+            ]
         try:
             self._backend.kill_session(name)
             logger.info("Killed session '%s'", name)
         except Exception as exc:
             logger.warning("Failed to kill session '%s': %s", name, exc)
             return False
+        discard_launchers(self._backend, commands, self._tmp_dir)
         return True
 
     def session_exists(self, name: str) -> bool:
@@ -2127,6 +2155,7 @@ class SessionService:
 
         dead_states = (PaneState.DISCONNECTED_CLEAN, PaneState.ERROR)
         killed = 0
+        gone: list[str] = []
         waiting, self._unreaped = self._unreaped, {}
         for st in snapshot or ():
             sess = getattr(st, "session", "") or ""
@@ -2153,6 +2182,7 @@ class SessionService:
             try:
                 self._backend.kill_pane(pane_id)
                 killed += 1
+                gone.append(getattr(st, "start_command", "") or "")
                 logger.info(
                     "Reaped dead pane %s in session '%s' (state=%s)",
                     pane_id,
@@ -2161,6 +2191,7 @@ class SessionService:
                 )
             except Exception as exc:
                 logger.debug("Failed to reap dead pane %s in '%s': %s", pane_id, sess, exc)
+        discard_launchers(self._backend, gone, self._tmp_dir)
         return killed
 
     # ------------------------------------------------------------------

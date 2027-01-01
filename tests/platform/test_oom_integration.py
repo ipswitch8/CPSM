@@ -4,6 +4,10 @@
 Every scope is in a slice and carries a connection id unique to this run.  The
 memory hog reads its own cgroup limits first and allocates nothing unless they
 are the small ones set here, and it has a ceiling of its own.
+
+systemd makes the slice as soon as it is asked to start a unit in it, even if
+that unit then fails to start, and keeps it until it is stopped.  So the slice
+is stopped on every path from the first ``systemd-run`` on.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -34,6 +39,7 @@ from cpsm.services.session_health import SessionHealth
 from cpsm.services.session_service import SessionService
 from cpsm.services.template_service import TemplateService
 from cpsm.workers.status_poller import PaneStatus, _classify, _process_poll
+from tests.scope_leaks import slice_name_for
 
 pytestmark = [
     pytest.mark.integration,
@@ -93,40 +99,49 @@ def backend(
         subprocess.run(["tmux", "-S", str(socket), "kill-server"], check=False, capture_output=True)
 
 
+@contextmanager
+def _stopped_afterwards(slice_name: str) -> Iterator[None]:
+    """Stop *slice_name* however the block ends."""
+    try:
+        yield
+    finally:
+        _systemctl("stop", slice_name)
+
+
 @pytest.fixture
 def capped(backend: TmuxBackend, run_id: str) -> Iterator[str]:
     """Isolate launches in a test slice with a small cap; yield the slice name."""
     if shutil.which("systemd-run") is None:
         pytest.skip("systemd-run not installed")
-    slice_name = f"cpsm{run_id.replace('-', '')}.slice"  # no "-": that would nest it
+    slice_name = slice_name_for(run_id)
     isolation = ScopeIsolation(SessionCaps(_CAP, 0), slice_name=slice_name)
-    probe = subprocess.run(
-        [*isolation.argv(f"cpsm-probe-{run_id}", "probe"), "true"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if probe.returncode != 0:
-        pytest.skip(f"no usable systemd user manager: {probe.stderr.strip()}")
-    scope_isolation.set_active(isolation)
 
     def _units() -> str:
         return _systemctl(
             "list-units", "--all", "--no-legend", "--plain", f"cpsm-session-{run_id}*"
         )
 
-    try:
-        yield slice_name
-    finally:
-        scope_isolation.deactivate()
-        subprocess.run(
-            ["tmux", "-S", str(backend._socket_path), "kill-server"],
-            check=False,
+    with _stopped_afterwards(slice_name):
+        probe = subprocess.run(
+            [*isolation.argv(f"cpsm-probe-{run_id}", "probe"), "true"],
             capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
         )
-        _wait(lambda: not _units().strip())
-        _systemctl("stop", slice_name)
+        if probe.returncode != 0:
+            pytest.skip(f"no usable systemd user manager: {probe.stderr.strip()}")
+        scope_isolation.set_active(isolation)
+        try:
+            yield slice_name
+        finally:
+            scope_isolation.deactivate()
+            subprocess.run(
+                ["tmux", "-S", str(backend._socket_path), "kill-server"],
+                check=False,
+                capture_output=True,
+            )
+            _wait(lambda: not _units().strip())
 
 
 def _poll(backend: TmuxBackend, health: SessionHealth) -> list[PaneStatus]:

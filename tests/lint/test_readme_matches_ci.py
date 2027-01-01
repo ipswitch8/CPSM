@@ -28,6 +28,10 @@ allowed to suggest extra local checks), but never less. It also does not
 compare flags character-by-character, because `pytest -q` locally and
 `pytest -q --no-cov` in CI are the same instruction to a human; it matches on
 the command's distinctive core.
+
+The section also describes every CI job: a table of runner, Python versions and
+commands, and the test files of a job that lists several.  That description is
+compared exactly, in both directions.
 """
 
 from __future__ import annotations
@@ -153,3 +157,61 @@ def test_readme_contributing_mentions_every_ci_lint_step(command: str) -> None:
         "will hit a red build they cannot reproduce locally. Add the step to the "
         "Contributing section (or remove it from CI)."
     )
+
+
+def _ci_jobs() -> dict[str, str]:
+    """The text of each job in ci.yml, by job id."""
+    text = CI_WORKFLOW.read_text(encoding="utf-8")
+    parts = re.split(r"^  ([a-z][a-z0-9-]*):\n", text[text.index("\njobs:") :], flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
+
+
+def _checks_of(job: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The checking commands of *job*, and the test files of a multi-file pytest."""
+    lines = [line.strip().removeprefix("run:").strip() for line in job.splitlines()]
+    joined = "\n".join(lines).replace(" `\n", " ")  # PowerShell continuations
+    commands: list[str] = []
+    files: list[str] = []
+    for line in joined.splitlines():
+        if not line.startswith(("ruff ", "mypy ", "pytest ", "python -m cpsm")):
+            continue
+        words = line.split()
+        paths = [word for word in words if word.startswith("tests/")]
+        if len(paths) > 1:
+            files += paths
+            line = " ".join(word for word in words if word not in paths)
+        commands.append(line)
+    return tuple(commands), tuple(files)
+
+
+def _described_by_ci(job: str) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    runner = re.search(r"runs-on: (\S+)", job)
+    assert runner
+    versions = re.search(r"^\s+python: \[(.*)\]", job, re.M) or re.search(
+        r'python-version: "(.*)"', job
+    )
+    assert versions
+    return runner[1], tuple(re.findall(r"[\d.]+", versions[1])), _checks_of(job)[0]
+
+
+def test_readme_describes_every_ci_job_as_it_is() -> None:
+    rows = {}
+    for line in _contributing_section().splitlines():
+        if line.startswith("| `"):
+            job, runner, versions, commands = (cell.strip() for cell in line.split("|")[1:-1])
+            rows[job.strip("`")] = (
+                runner.strip("`"),
+                tuple(versions.split(", ")),
+                tuple(re.findall(r"`([^`]+)`", commands)),
+            )
+
+    assert rows == {job: _described_by_ci(text) for job, text in _ci_jobs().items()}
+
+
+def test_readme_lists_the_windows_tmux_test_files() -> None:
+    job = _ci_jobs()["test-windows-tmux"]
+    section = _contributing_section()
+    listed = tuple(re.findall(r"^- `(tests/[^`]+)`$", section, re.M))
+
+    assert listed == _checks_of(job)[1] and listed
+    assert ("msys64" in job) == ("MSYS2's tmux" in section)

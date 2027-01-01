@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from cpsm.platform.child_env import child_env
+from cpsm.platform.cygwin_cmdline import command_line, is_cygwin_program
 
 
 class ProcessRunner:
@@ -25,6 +26,8 @@ class ProcessRunner:
 
     On Windows, ``subprocess.CREATE_NO_WINDOW`` is applied to background
     subprocess.run calls so no console window flashes on the screen.
+    There a tmux or itmux command line is also quoted for the Cygwin runtime
+    that reads it (:mod:`cpsm.platform.cygwin_cmdline`).
     Foreground terminal-emulator launches go through ``TerminalLauncher``,
     not this class.
     """
@@ -77,19 +80,27 @@ class ProcessRunner:
             # CREATE_NO_WINDOW is Windows-only; use getattr to avoid AttributeError
             # when this branch is exercised in tests on non-Windows platforms.
             no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            return subprocess.run(  # type: ignore[call-overload]
-                list(argv),
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                capture_output=True,
-                timeout=timeout,
-                check=check,
-                env=run_env,
-                cwd=cwd,
-                input=input,
-                creationflags=no_window,
-            )
+            arguments = list(argv)
+            cygwin = is_cygwin_program(arguments[0])
+            try:
+                result = subprocess.run(  # type: ignore[call-overload]
+                    command_line(arguments) if cygwin else arguments,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    capture_output=True,
+                    timeout=timeout,
+                    check=check,
+                    env=run_env,
+                    cwd=cwd,
+                    input=input,
+                    creationflags=no_window,
+                )
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                exc.cmd = arguments  # callers report the command as a list
+                raise
+            result.args = arguments
+            return result  # type: ignore[no-any-return]
         return subprocess.run(
             list(argv),
             text=True,

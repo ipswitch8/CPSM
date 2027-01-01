@@ -25,6 +25,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from cpsm.platform.base import PaneListingError
 from cpsm.platform.powershell_quoter import PowerShellQuoter
 from cpsm.platform.psmux_backend import (
     BackendCapabilityError,
@@ -1175,3 +1176,21 @@ class TestArgvStructure:
         assert argv[1] == "-NoProfile"
         assert argv[2] == "-Command"
         assert len(argv) == 4  # pwsh -NoProfile -Command <cmd_str>
+
+
+class TestListPanesComplete:
+    """PSMUX panes carry no start command, so no listing of them is complete."""
+
+    @pytest.mark.parametrize(
+        "result",
+        [_make_result("", returncode=1), _json_result([{"Id": "pane-0"}])],
+        ids=["listing-fails", "listing-works"],
+    )
+    def test_always_raises(
+        self, backend_and_runner: tuple, result: subprocess.CompletedProcess[str]
+    ) -> None:
+        backend, runner = backend_and_runner
+        runner.run.return_value = result
+
+        with pytest.raises(PaneListingError):
+            backend.list_panes_complete()

@@ -624,24 +624,23 @@ class TestWriteFailure:
 # ---------------------------------------------------------------------------
 
 
-def test_win32_command_leaves_the_path_unquoted(
+def test_win32_command_quotes_the_path_for_sh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from cpsm.services import pane_command
 
-    directory = tmp_path / "Temp Files"  # POSIX quoting would be visible
+    directory = tmp_path / "Temp Files"
     monkeypatch.setattr(pane_command, "sys", SimpleNamespace(platform="win32"))
 
     command = pane_command.build_pane_command(_SCRIPT, "web01", directory)
 
     (path,) = directory.iterdir()
-    assert command == f"bash {path}"
+    assert command == f"bash '{path}'"
 
 
-def test_split_pane_command_keeps_windows_backslashes(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_split_pane_command_keeps_windows_backslashes() -> None:
     from tests import pane_command_utils
 
-    monkeypatch.setattr(pane_command_utils, "sys", SimpleNamespace(platform="win32"))
     path = r"C:\Users\Jo Bloggs\AppData\Local\Temp\cpsm-launcher-web01-abc123.sh"
 
-    assert pane_command_utils.split_pane_command(f"bash {path}") == ("bash", path)
+    assert pane_command_utils.split_pane_command(f"bash '{path}'") == ("bash", path)

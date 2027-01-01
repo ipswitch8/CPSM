@@ -30,6 +30,8 @@ dependencies = [
   "PySide6>=6.11.2,<6.12",
   "ruamel.yaml>=0.18",
   "pydantic>=2.5",
+  # Imported for its error types. Unpinned: pydantic pins the version it needs.
+  "pydantic-core",
   # [ssh] brings bcrypt, which passphrase-encrypted OpenSSH keys need.
   "cryptography[ssh]>=42.0",
   "keyring>=24.0",
@@ -48,6 +50,9 @@ dev = [
   # never declared, so the suite collected only on machines that happened
   # to have it — CI could not run the visual tests at all.
   "pillow>=10.0",
+  # Tests use it directly to delete and count Qt wrappers. PySide6 pins the
+  # matching version.
+  "shiboken6",
 ]
 linux = [
   "python-xlib>=0.33; sys_platform == 'linux'",
