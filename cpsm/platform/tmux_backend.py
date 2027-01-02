@@ -7,7 +7,9 @@ Spec: §7.1, §7.2, §5.7, §5.3
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import ntpath
 import re
 import secrets
 import subprocess
@@ -259,6 +261,34 @@ def brief_error(stderr: object) -> str:
     return f"{text[:_MAX_ERROR_CHARS]}..."
 
 
+# What a tmux client can send its server, as bytes of the command's words, each
+# with a NUL: one message of MAX_IMSGSIZE (16384) less its header (16) and the
+# argument count (4).  compat/imsg.h and client.c, tmux 3.4 to 3.7b.
+_MAX_TMUX_COMMAND = 16364
+
+
+class TmuxCommandTooLongError(subprocess.CalledProcessError):
+    """tmux refused to send a command this long; nothing was run."""
+
+    def __str__(self) -> str:
+        # The words are not quoted: they can be long, and private.
+        command = self.cmd[-1]
+        return (
+            f"tmux {command} failed: the command is too long for tmux, which takes "
+            f"{_MAX_TMUX_COMMAND} bytes. Nothing was run."
+        )
+
+
+def _too_long(args: list[str], stderr: object) -> bool:
+    """True when *stderr* is tmux refusing *args* for their length."""
+    said = str(stderr or "").strip()
+    if said == "command too long":
+        return True
+    # A little under its own limit, the client fails in sending instead.
+    size = sum(len(word.encode("utf-8", errors="surrogatepass")) + 1 for word in args)
+    return said == "failed to send command" and size > _MAX_TMUX_COMMAND
+
+
 class ServerQueryError(subprocess.CalledProcessError):
     """A tmux server is there but did not say what it holds."""
 
@@ -291,6 +321,34 @@ _LOST_RETRY_S = 0.1
 _LISTINGS = frozenset({"list-sessions", "list-windows", "list-panes"})
 _LISTING_ATTEMPTS = 3
 _CUT_SHORT = "tmux cut a listing row short (its 100 ms format time limit)"
+
+# How long a new pane's shell is given to be the only thing it runs.
+_BARE_ATTEMPTS = 10
+# What a default-command may start and still count as a bare shell.
+_SHELLS = frozenset({"bash", "csh", "dash", "fish", "ksh", "sh", "tcsh", "zsh"})
+
+
+_GIVEN_A_COMMAND = "it has been given a command"
+
+
+def _reply_pane(output: str) -> str:
+    """Return the pane id the reply *output* starts with, "" if it has none."""
+    pane_id = output.split("\n", 1)[0].split("|", 1)[0].strip()
+    return pane_id if _PANE_ID_RE.fullmatch(pane_id) else ""
+
+
+def _program(command: str) -> str:
+    """Return the program name in *command*'s first word."""
+    words = command.split()
+    name = ntpath.basename(words[0]).lower() if words else ""
+    return name.removesuffix(".exe").lstrip("-")
+
+
+def _unquoted(start_command: str) -> str:
+    """Undo the quotes tmux puts around a start command that needs them."""
+    if len(start_command) > 1 and start_command[0] == start_command[-1] == '"':
+        return re.sub(r"\\(.)", r"\1", start_command[1:-1])
+    return start_command
 
 
 def _cut_row(args: list[str], output: object) -> str | None:
@@ -420,7 +478,18 @@ class TmuxBackend(MultiplexerBackend):
         f"{_COMMAND_FMT}"
     )
 
-    # Pane fields returned by split-window / join-pane / break-pane -P
+    # new-window and break-pane -P: the pane's id leads, so a row cut short
+    # still says which pane to ask about.
+    _NEW_WINDOW_FMT: ClassVar[str] = f"#{{pane_id}}|{_WINDOW_FMT}"
+
+    # Whether a new pane still holds only its shell.  Few fields, so that it is
+    # read in time even where the full row is not.
+    _BARE_FMT: ClassVar[str] = (
+        f"#{{pane_id}}|#{{pane_dead}}|{_free('pane_start_command')}"
+        f"|{_free('default-command')}|{_free('default-shell')}{_COMMAND_FMT}"
+    )
+
+    # Pane fields returned by split-window / join-pane -P
     _SPLIT_PANE_FIELDS: ClassVar[list[str]] = [
         "pane_id",
         "session_name",
@@ -475,6 +544,11 @@ class TmuxBackend(MultiplexerBackend):
         # What CPSM's own server last answered, if that was an error.
         self.problem: str | None = None
         self._dedicated = dedicated and socket_name is not None
+        # Panes this object made and has given no command: the only ones
+        # remove_new_pane() may kill.
+        self._new_panes: set[str] = set()
+        # Why others cannot be, "" once nothing more is to be said about one.
+        self._not_new: dict[str, str] = {}
         self._may_start = start_server
         self._memory_checked: float | None = None
         self._alerts: list[str] = []
@@ -626,12 +700,20 @@ class TmuxBackend(MultiplexerBackend):
         for attempt in range(_LISTING_ATTEMPTS):
             if attempt:
                 self._sleep(_LOST_RETRY_S)
-            result = self._runner.run(
-                [*self._prefix(), *args],
-                timeout=timeout,
-                check=check,
-                input=input,
-            )
+            try:
+                result = self._runner.run(
+                    [*self._prefix(), *args],
+                    timeout=timeout,
+                    check=check,
+                    input=input,
+                )
+            except subprocess.CalledProcessError as exc:
+                if not _too_long(args, exc.stderr):
+                    raise
+                # Only the subcommand is kept of the command.
+                raise TmuxCommandTooLongError(
+                    exc.returncode, [self._tmux, args[0]], exc.stdout, exc.stderr
+                ) from None
             row = None if result.returncode != 0 else _cut_row(args, result.stdout)
             if row is None:
                 return result
@@ -765,26 +847,39 @@ class TmuxBackend(MultiplexerBackend):
         args = ["new-session"]
         if detached:
             args.append("-d")
-        args += ["-s", name, "-x", str(width), "-y", str(height)]
+        args += ["-s", name, "-x", str(width), "-y", str(height), "-P", "-F", "#{pane_id}"]
         if self._dedicated:
-            self._new_dedicated_session(args)
+            made = self._new_dedicated_session(args)
         else:
-            self._run(args)
+            made = self._note_new_session(self._run_making(args).stdout)
         # Re-query to obtain full session data.
-        sessions = self.list_sessions()
+        try:
+            sessions = self.list_sessions()
+        except Exception:
+            self._give_up_pane("new-session", made)
+            raise
         for s in sessions:
             if s.name == name:
-                return s
+                return dataclasses.replace(s, pane_id=made)
         # Fallback — construct a minimal Session if re-query misses it.
         return Session(
             id="",
             name=name,
             attached=not detached,
             created_at=datetime.now(tz=UTC),
+            pane_id=made,
         )
 
-    def _new_dedicated_session(self, args: list[str]) -> None:
-        """Run ``new-session``, first starting the server service if needed."""
+    def _note_new_session(self, output: str) -> str:
+        """Remember and return the pane of a session just made, "" if unnamed."""
+        # new-session fails for a name that is taken, so the pane is a new one.
+        return self._note_new_pane(output, set())
+
+    def _new_dedicated_session(self, args: list[str]) -> str:
+        """Run ``new-session``, first starting the server service if needed.
+
+        Returns the new session's pane, as :meth:`_note_new_session` does.
+        """
         for attempt in range(3):
             # A server that answers with an error is there: never start another.
             own = self.own_server_problem()
@@ -797,16 +892,21 @@ class TmuxBackend(MultiplexerBackend):
             # this; from here on the server ends with its last session.
             extra = [";", "set-option", "-s", "exit-empty", "on"] if self._managed() else []
             try:
-                self._run([*args, *extra])
+                made = self._note_new_session(self._run_making([*args, *extra]).stdout)
                 if not self._managed():
                     # A server started this way did not exist a moment ago.
-                    self._sync_environment()
-                return
+                    try:
+                        self._sync_environment()
+                    except Exception:
+                        self._give_up_pane("new-session", made)
+                        raise
+                return made
             except subprocess.CalledProcessError as exc:
                 # The last session ended between the check and new-session.
                 ended = is_server_gone(exc.stderr) or is_connection_lost(exc.stderr)
                 if attempt == 2 or not (self._managed() and ended):
                     raise
+        raise AssertionError("unreachable")  # the last attempt returns or raises
 
     def attach_session(self, name: str) -> None:
         """Attach the current terminal to *name*."""
@@ -833,14 +933,52 @@ class TmuxBackend(MultiplexerBackend):
         """Create a new window in *session*, at *index* if given, and return it."""
         self._sync_environment(session_target(session))
         target = session_target(session, "" if index is None else str(index))
-        args = ["new-window", "-t", target, "-P", "-F", self._WINDOW_FMT]
+        args = ["new-window", "-t", target, "-P", "-F", self._NEW_WINDOW_FMT]
         if name is not None:
             args += ["-n", name]
-        result = self._run(args)
-        windows = self._parse_windows(session, result.stdout)
-        if windows:
-            return windows[0]
-        raise RuntimeError(f"new-window returned no parseable output: {result.stdout!r}")
+        existing = self._existing_pane_ids()
+        result = self._run_making(args)
+        self._note_new_pane(result.stdout, existing)
+        try:
+            return self._window_from_reply("new-window", session, result.stdout)
+        except Exception:
+            self._give_up_pane("new-window", _reply_pane(result.stdout))
+            raise
+
+    def _window_from_reply(
+        self, command: str, session: str, output: str, pane_id: str = ""
+    ) -> Window:
+        """Return the window that *output*, printed by *command*, describes.
+
+        A row cut short is asked for again by the id of the window's pane, which
+        the caller or the row itself gives.  *command* is never run again.
+        """
+        for attempt in range(_LISTING_ATTEMPTS + 1):
+            if attempt:
+                self._sleep(_LOST_RETRY_S)
+                output = self._run(
+                    ["display-message", "-p", "-t", pane_id, self._NEW_WINDOW_FMT]
+                ).stdout
+            row = output.rstrip("\r\n")
+            cut = _unmarked_row(self._NEW_WINDOW_FMT, row) is None
+            head, _, rest = row.partition("|")
+            named = head if _PANE_ID_RE.fullmatch(head) else ""
+            pane_id = pane_id or named
+            # display-message answers about another pane if this one is gone.
+            if (named and named != pane_id) or (attempt and not cut and not named):
+                raise RuntimeError(f"{command}: tmux answered about another pane")
+            windows = self._parse_windows(session, rest if named else row)
+            if windows and not cut:
+                return dataclasses.replace(windows[0], pane_id=pane_id)
+            if not cut or not pane_id:
+                break
+        # Nothing tmux printed is shown: names and titles are the user's.
+        reason = (
+            f"{_CUT_SHORT}: {_where_cut(self._NEW_WINDOW_FMT, row)}"
+            if cut
+            else f"no parseable output ({len(output)} characters)"
+        )
+        raise RuntimeError(f"{command}: {reason}")
 
     def kill_window(self, target: str) -> None:
         """Kill the window identified by *target*."""
@@ -869,6 +1007,35 @@ class TmuxBackend(MultiplexerBackend):
     # Pane management
     # ------------------------------------------------------------------
 
+    def _run_pane_listing(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run a ``list-panes``, asking again where the failure says nothing.
+
+        A dropped connection is asked once more.  So is ``-a`` failing for want
+        of a current target, which tmux looks for before it runs the command:
+        a server without sessions (``exit-empty off``) has none to give, and
+        has no panes.  One that has a session by now is listed again.
+        """
+        try:
+            try:
+                return self._run(args)
+            except subprocess.CalledProcessError as exc:
+                if not is_connection_lost(exc.stderr):
+                    raise
+                self._sleep(_LOST_RETRY_S)
+                return self._run(args)
+        except subprocess.CalledProcessError as exc:
+            if args[1] != "-a" or "no current target" not in (exc.stderr or ""):
+                raise
+            try:
+                listed = self._run(["list-sessions", "-F", "#{session_id}"], check=False)
+            except (OSError, subprocess.SubprocessError):
+                raise exc from None
+            if listed.returncode != 0:
+                raise
+        if not listed.stdout.strip():
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return self._run(args)
+
     def list_panes(self, target: str | None = None) -> list[Pane]:
         """Return panes.  If *target* is None, return panes across all sessions."""
         if target is None:
@@ -876,13 +1043,7 @@ class TmuxBackend(MultiplexerBackend):
         else:
             args = ["list-panes", "-t", pane_list_target(target), "-F", self._PANE_FMT]
         try:
-            try:
-                result = self._run(args)
-            except subprocess.CalledProcessError as exc:
-                if not is_connection_lost(exc.stderr):
-                    raise
-                self._sleep(_LOST_RETRY_S)
-                result = self._run(args)
+            result = self._run_pane_listing(args)
         except subprocess.CalledProcessError as exc:
             # A listing of one target also fails for a target that is not there.
             if target is None and self._dedicated and not is_server_gone(exc.stderr):
@@ -913,13 +1074,7 @@ class TmuxBackend(MultiplexerBackend):
         """
         args = ["list-panes", "-a", "-F", self._PANE_FMT]
         try:
-            try:
-                result = self._run(args)
-            except subprocess.CalledProcessError as exc:
-                if not is_connection_lost(exc.stderr):
-                    raise
-                self._sleep(_LOST_RETRY_S)
-                result = self._run(args)
+            result = self._run_pane_listing(args)
         except subprocess.CalledProcessError as exc:
             if is_server_gone(exc.stderr):
                 return []
@@ -968,8 +1123,146 @@ class TmuxBackend(MultiplexerBackend):
         if before:
             args.append("-b")
         args += ["-t", exact_target(target), "-P", "-F", self._SPLIT_PANE_FMT]
-        result = self._run(args)
-        return self._pane_from_reply("split-window", result.stdout)
+        existing = self._existing_pane_ids()
+        result = self._run_making(args)
+        self._note_new_pane(result.stdout, existing)
+        try:
+            return self._pane_from_reply("split-window", result.stdout)
+        except Exception:
+            self._give_up_pane("split-window", _reply_pane(result.stdout))
+            raise
+
+    # ------------------------------------------------------------------
+    # Panes made by a failed operation
+    # ------------------------------------------------------------------
+
+    def _existing_pane_ids(self) -> set[str] | None:
+        """Return the ids of the server's panes, None if it cannot say.
+
+        Asked before a pane is made: a reply naming one of these is not about
+        the new pane.
+        """
+        result = self._run(["list-panes", "-a", "-F", f"#{{pane_id}}{_END_FMT}"], check=False)
+        if result.returncode != 0:
+            return set() if is_server_gone(result.stderr) else None
+        return {row.split("|", 1)[0].strip() for row in result.stdout.split("\n")}
+
+    def _run_making(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run *args*, which make a pane."""
+        try:
+            return self._run(args)
+        except subprocess.TimeoutExpired:
+            # Without a reply there is no telling which pane is the new one.
+            logger.warning("%s timed out; any pane it made was left", args[0])
+            raise
+        except (OSError, subprocess.CalledProcessError):
+            logger.warning("%s failed; if tmux made a pane, it was left", args[0])
+            raise
+
+    def _note_new_pane(self, output: str, existing: set[str] | None) -> str:
+        """Remember and return the new pane *output* starts with, "" if none.
+
+        The id is the first field, which tmux reads first and prints whole or
+        not at all; nothing else in the row is relied on.
+        """
+        pane_id = _reply_pane(output)
+        if not pane_id:
+            return ""
+        # A server started again numbers its panes from the beginning.
+        self._new_panes.discard(pane_id)
+        self._not_new.pop(pane_id, None)
+        if existing is None:
+            self._not_new[pane_id] = "the panes there before it could not be listed"
+            return ""
+        if pane_id in existing:
+            return ""
+        self._new_panes.add(pane_id)
+        return pane_id
+
+    def _give_up_pane(self, command: str, pane_id: str) -> None:
+        """Remove what *command*, now failing, made.  *pane_id* is the one its
+        reply named, or "" for none."""
+        if pane_id in self._new_panes or self._not_new.get(pane_id):
+            self.remove_new_pane(pane_id)
+        else:
+            logger.warning("%s failed and its new pane is unknown; any it made was left", command)
+
+    def _pane_named(self, target: str) -> str | None:
+        """Return the id of the pane *target* names: "" when it does not matter,
+        no pane here being new, and None when tmux cannot say."""
+        if target.startswith("%"):
+            return target
+        if not self._new_panes:
+            return ""
+        # display-message answers about the active pane for a missing target.
+        if self._run(["show-options", "-p", "-t", target], check=False).returncode != 0:
+            return None
+        return self._display(target, "#{pane_id}") or None
+
+    def _given_a_command(self, pane_id: str | None) -> None:
+        """Note that *pane_id*, or some pane if None, has been given a command."""
+        for one in list(self._new_panes) if pane_id is None else [pane_id]:
+            self._no_longer_new(one, _GIVEN_A_COMMAND)
+
+    def _no_longer_new(self, pane_id: str, why: str) -> None:
+        """Keep :meth:`remove_new_pane` off *pane_id*.  *why* is what it logs if
+        asked to remove it, "" when there is nothing left to say."""
+        if pane_id in self._new_panes or not why:
+            self._new_panes.discard(pane_id)
+            self._not_new[pane_id] = why
+
+    def remove_new_pane(self, pane_id: str) -> bool:
+        """Kill *pane_id* if this object made it and it holds only its shell.
+
+        False when it was left: it is not one of ours, has been given a command,
+        or cannot be shown to hold nothing else.
+        """
+        if pane_id not in self._new_panes:
+            why = self._not_new.get(pane_id, "it was not shown to be a new pane")
+            if why:
+                logger.warning("Left pane %s: %s", pane_id, why)
+                self._not_new[pane_id] = ""  # once is enough
+            return False
+        self._no_longer_new(pane_id, "")
+        try:
+            kept = self._why_not_bare(pane_id)
+            if kept is None:
+                self._run(["kill-pane", "-t", pane_id])
+                logger.info("Removed pane %s, made by an operation that failed", pane_id)
+                return True
+        except (OSError, subprocess.SubprocessError):
+            kept = "tmux could not be asked"
+        logger.warning("Left pane %s: %s", pane_id, kept)
+        return False
+
+    def _why_not_bare(self, pane_id: str) -> str | None:
+        """Return why *pane_id* may hold more than its initial shell, else None."""
+        kept = ""
+        for attempt in range(_BARE_ATTEMPTS):
+            if attempt:
+                self._sleep(_LOST_RETRY_S)
+            result = self._run(
+                ["display-message", "-p", "-t", pane_id, self._BARE_FMT], check=False
+            )
+            if result.returncode != 0:
+                return "its state could not be queried"
+            row = _unmarked_row(self._BARE_FMT, result.stdout.rstrip("\r\n"))
+            if row is None:
+                kept = "its state could not be read whole"
+                continue
+            parts = row.split("|")
+            if len(parts) != 6 or parts[0] != pane_id:
+                return "tmux did not answer about it"
+            _, dead, started, default_command, shell, running = map(_unfree, parts)
+            if dead != "0":
+                return "its process has exited, and what it printed is still there"
+            if _unquoted(started) not in ("", default_command):
+                return _GIVEN_A_COMMAND
+            if _program(running) in {_program(shell)} | ({_program(default_command)} & _SHELLS):
+                return None
+            # The shell may still be starting.
+            kept = "it is running something other than its initial shell"
+        return kept
 
     def select_pane(self, target: str) -> None:
         """Make *target* the active pane."""
@@ -1056,17 +1349,17 @@ class TmuxBackend(MultiplexerBackend):
 
     def break_pane(self, src: str, detached: bool = True) -> Window:
         """Break *src* pane into its own window.  Returns the new window."""
-        args = ["break-pane", "-s", exact_target(src)]
+        source = exact_target(src)
+        args = ["break-pane", "-s", source]
         if detached:
             args.append("-d")
-        args += ["-P", "-F", self._WINDOW_FMT]
+        args += ["-P", "-F", self._NEW_WINDOW_FMT]
         result = self._run(args)
         # break-pane -P returns window info; session field is unknown here so
         # we use an empty string — callers should re-query if they need it.
-        windows = self._parse_windows("", result.stdout)
-        if windows:
-            return windows[0]
-        raise RuntimeError(f"break-pane returned no parseable output: {result.stdout!r}")
+        # The pane keeps its id.
+        pane_id = source if source.startswith("%") else ""
+        return self._window_from_reply("break-pane", "", result.stdout, pane_id)
 
     def move_pane(self, src: str, dst_window: str) -> None:
         """Move *src* pane into *dst_window*."""
@@ -1083,14 +1376,24 @@ class TmuxBackend(MultiplexerBackend):
         interpretation by tmux's argument parser.  When *enter* is True the
         literal string ``"Enter"`` is appended as a separate argument.
         """
+        pane_id = self._pane_named(exact_target(target))
         args = ["send-keys", "-t", exact_target(target), keys]
         if enter:
             args.append("Enter")
-        self._run(args)
+        try:
+            self._run(args)
+        except (OSError, subprocess.SubprocessError):
+            if pane_id:  # it is there, and may have been sent the keys
+                self._given_a_command(pane_id)
+            raise
+        self._given_a_command(pane_id)
 
     def kill_pane(self, target: str) -> None:
         """Kill *target* pane."""
+        pane_id = self._pane_named(exact_target(target))
         self._run(["kill-pane", "-t", exact_target(target)])
+        if pane_id:
+            self._no_longer_new(pane_id, "")
 
     def respawn_pane(
         self,
@@ -1123,7 +1426,9 @@ class TmuxBackend(MultiplexerBackend):
         replaced = self._replaced_process(target) if kill_existing else None
         unit = scope_unit_of(command)
         if unit is None:
+            pane_id = self._pane_named(target)
             self._run([*args, "-t", target, command])
+            self._given_a_command(pane_id)
             self._stop_empty_spawn_scope(replaced)
             return
 
@@ -1138,10 +1443,12 @@ class TmuxBackend(MultiplexerBackend):
             ["show-options", "-p", "-v", "-t", pane_id, "remain-on-exit"], check=False
         ).stdout.strip()
         self._run(["set-option", "-p", "-t", pane_id, "remain-on-exit", "on"], check=False)
-        respawned = False
+        respawned = was_new = failed = False
         try:
             self._run([*args, "-t", pane_id, command])
             respawned = True
+            was_new = pane_id in self._new_panes
+            self._no_longer_new(pane_id, _GIVEN_A_COMMAND)
             pid = verify_launch(
                 unit,
                 pane_state=lambda: self._pane_state(pane_id),
@@ -1153,8 +1460,15 @@ class TmuxBackend(MultiplexerBackend):
                 read_cgroup=self._read_cgroup,
                 unit_started=self._unit_started,
             )
+        except Exception:
+            failed = True
+            raise
         finally:
-            self._restore_remain_on_exit(pane_id, previous, respawned)
+            gone = self._restore_remain_on_exit(pane_id, previous, respawned)
+            if failed and was_new:
+                if not gone:
+                    logger.warning("Left pane %s: its launcher had started", pane_id)
+                self._no_longer_new(pane_id, "")
             if respawned:
                 self._stop_empty_spawn_scope(replaced)
         if pid is not None:
@@ -1185,22 +1499,27 @@ class TmuxBackend(MultiplexerBackend):
         if replaced is not None:
             stop_if_left_empty(*replaced, runner=self._runner, sleep=self._sleep)
 
-    def _restore_remain_on_exit(self, pane_id: str, previous: str, respawned: bool) -> None:
-        """Put the pane option back, and drop a pane only it was keeping."""
+    def _restore_remain_on_exit(self, pane_id: str, previous: str, respawned: bool) -> bool:
+        """Put the pane option back, and drop a pane only it was keeping.
+
+        True when the pane was dropped.
+        """
         if previous:
             restore = ["set-option", "-p", "-t", pane_id, "remain-on-exit", previous]
         else:
             restore = ["set-option", "-p", "-u", "-t", pane_id, "remain-on-exit"]
         self._run(restore, check=False)
         if not respawned:
-            return
+            return False
         # A pane that died while the option was on stays dead after unsetting it.
         state = self._pane_state(pane_id)
         if state is None or not state[1]:
-            return
+            return False
         keep = self._display(pane_id, "#{remain-on-exit}")
         if keep in ("off", "0") or (keep == "failed" and state[2] == 0):
             self._run(["kill-pane", "-t", pane_id], check=False)
+            return True
+        return False
 
     def check_server_memory(self) -> None:
         """Once a minute, ask systemd how much the server unit holds.

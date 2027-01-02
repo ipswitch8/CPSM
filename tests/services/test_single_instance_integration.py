@@ -474,15 +474,65 @@ def test_a_silent_server_does_not_hide_an_instance_in_an_own_group_session(rig: 
     assert _own_panes(rig) == before
 
 
-def test_nothing_is_launched_on_a_guess_while_a_server_is_silent(rig: Rig) -> None:
+def test_a_launch_goes_ahead_and_says_so_when_a_server_never_answers(rig: Rig) -> None:
     _start_legacy(rig)
     rig.legacy_runner.silent = True
 
     result = _service(rig, _document()).launch(_document(), "web")
 
-    assert not result.success and not result.already_running
-    assert "Could not tell" in result.errors[0]
+    assert result.success and not result.already_running, result
+    assert any("web may now be running twice" in w for w in result.warnings), result.warnings
+    assert [p.session for p in rig.backend.primary.list_panes(None)] == ["cpsm-web"]
+
+
+def test_stop_ends_our_copy_first_and_the_legacy_one_when_asked_again(rig: Rig) -> None:
+    _start_legacy(rig)
+    legacy = ["tmux", "-S", str(rig.legacy_socket)]
+    subprocess.run(
+        [*legacy, "new-session", "-d", "-s", "cpsm-web", rig.launcher("web")], check=True
+    )
+
+    def on_legacy() -> list[str]:
+        listed = subprocess.run(
+            [*legacy, "list-sessions", "-F", "#{session_name}"],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        return sorted(listed.stdout.split())
+
+    rig.legacy_runner.silent = True
+    assert _service(rig, _document()).launch(_document(), "web").success
+    rig.legacy_runner.silent = False
+
+    # Both copies are known now, so nothing is started and nothing is guessed.
+    again = _service(rig, _document()).launch(_document(), "web")
+    assert again.already_running, again
+    assert again.warnings == ["'web' is already running."]
+
+    rig.backend.kill_session("cpsm-web")
     assert rig.backend.primary.list_sessions() == []
+    assert on_legacy() == ["cpsm-web", "mine"]
+
+    rig.backend.kill_session("cpsm-web")
+    assert on_legacy() == ["mine"]
+
+
+def test_stop_does_not_end_a_copy_in_a_group_session(rig: Rig) -> None:
+    _start_legacy(rig)
+    legacy = ["tmux", "-S", str(rig.legacy_socket)]
+    subprocess.run(
+        [*legacy, "new-session", "-d", "-s", "cpsm-web", rig.launcher("web")], check=True
+    )
+    rig.session("cpsm-group-grp-mon-0", ["web"])
+    before = _own_panes(rig)
+
+    rig.backend.kill_session("cpsm-web")
+
+    assert _own_panes(rig) == before
+    gone = subprocess.run([*legacy, "has-session", "-t", "=cpsm-web"], capture_output=True)
+    assert gone.returncode != 0
 
 
 @pytest.mark.parametrize("session", ["cpsm-web", "cpsm-group-grp-mon-0"])

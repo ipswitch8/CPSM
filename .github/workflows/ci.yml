@@ -160,7 +160,10 @@ jobs:
   test-windows-tmux:
     name: tmux integration on Windows
     runs-on: windows-latest
-    timeout-minutes: 20
+    # test_relaunch_keeps_panes.py fails each tmux command of seven relaunches
+    # in turn, some 15,000 tmux processes. Starting one costs 40-65 ms here, so
+    # it is expected to take 10-25 minutes; the rest of the job took 3.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -196,5 +199,7 @@ jobs:
             tests/platform/test_tmux_backend_contract.py `
             tests/platform/test_tmux_exact_session_integration.py `
             tests/platform/test_pane_listing_integration.py `
+            tests/services/test_new_pane_removal.py `
+            tests/services/test_relaunch_keeps_panes.py `
             tests/services/test_launcher_cleanup.py `
             tests/services/test_launcher_replacement.py

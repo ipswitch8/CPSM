@@ -380,7 +380,8 @@ class TestNewSession:
         backend.new_session("newsess", 120, 40)
         first_call = runner.run.call_args_list[0]
         argv = first_call[0][0]
-        assert argv == ["tmux", "new-session", "-d", "-s", "newsess", "-x", "120", "-y", "40"]
+        assert argv[:9] == ["tmux", "new-session", "-d", "-s", "newsess", "-x", "120", "-y", "40"]
+        assert argv[9:] == ["-P", "-F", "#{pane_id}"]
 
     def test_argv_attached(self) -> None:
         backend, runner = _make_backend()
@@ -441,7 +442,7 @@ class TestNewWindow:
             "=mysess:",
             "-P",
             "-F",
-            backend._WINDOW_FMT,
+            backend._NEW_WINDOW_FMT,
         ]
 
     def test_argv_with_name(self) -> None:
@@ -622,7 +623,7 @@ class TestBreakMovePane:
             "-d",
             "-P",
             "-F",
-            backend._WINDOW_FMT,
+            backend._NEW_WINDOW_FMT,
         ]
 
     def test_break_pane_argv_attached(self) -> None:
@@ -992,6 +993,8 @@ class TestASplitOrJoinReplyCutShort:
         runner.run.side_effect = [_make_result(reply) for reply in replies]
         backend._sleep = lambda _seconds: None
         backend._sync_environment = lambda _target: None  # type: ignore[method-assign]
+        # The listing made before a pane is; tested in test_new_panes.py.
+        backend._existing_pane_ids = lambda: None  # type: ignore[method-assign]
         return backend, runner
 
     @staticmethod
@@ -1079,6 +1082,7 @@ class TestAListingRowCutShort:
         runner.run.side_effect = [_make_result(reply) for reply in replies]
         runner.run.reset_mock()
         backend._sleep = lambda _seconds: None
+        backend._existing_pane_ids = lambda: None  # type: ignore[method-assign]
         return backend, runner
 
     @pytest.mark.parametrize("cut", [_CUT_ROW, _NO_MARKER, _BEFORE_COMMAND, _IN_COMMAND])
@@ -1300,3 +1304,85 @@ class TestAListingRowCutShort:
             assert fields[-1] == "pane_current_command"
             assert fmt.endswith(f":pane_current_command}}|#{{l:{_MARKER}}}")
             assert f":@cpsm_run_as}}|#{{l:{_MARKER}}}|#{{s/" in fmt
+
+
+class TestAServerWithNoSession:
+    """``list-panes -a`` then fails for want of a current target."""
+
+    @staticmethod
+    def _backend(
+        sessions: subprocess.CompletedProcess[str] | Exception, *, dedicated: bool
+    ) -> TmuxBackend:
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if "list-sessions" in argv:
+                if isinstance(sessions, Exception):
+                    raise sessions
+                return sessions
+            if kwargs.get("check", True):
+                raise subprocess.CalledProcessError(1, argv, "", "no current target")
+            return subprocess.CompletedProcess(argv, 1, "", "no current target")
+
+        runner = MagicMock()
+        runner.run.side_effect = run
+        return TmuxBackend(socket_name="x", dedicated=dedicated, runner=runner)
+
+    @pytest.mark.parametrize("dedicated", [True, False])
+    def test_it_has_no_panes(self, dedicated: bool) -> None:
+        backend = self._backend(_make_result(""), dedicated=dedicated)
+
+        assert backend.list_panes() == []
+        assert backend.list_panes_complete() == []
+
+    @pytest.mark.parametrize("dedicated", [True, False])
+    @pytest.mark.parametrize(
+        "sessions",
+        [
+            _make_result("$0\n"),
+            _make_result("", returncode=1),
+            subprocess.TimeoutExpired("tmux", 5),
+        ],
+        ids=["lists-a-session", "fails", "times-out"],
+    )
+    def test_the_message_alone_is_not_believed(
+        self, sessions: subprocess.CompletedProcess[str] | Exception, dedicated: bool
+    ) -> None:
+        backend = self._backend(sessions, dedicated=dedicated)
+
+        with pytest.raises(subprocess.CalledProcessError):
+            backend.list_panes()
+        with pytest.raises(PaneListingError):
+            backend.list_panes_complete()
+
+    def test_a_listing_of_a_named_target_still_fails(self) -> None:
+        backend = self._backend(_make_result(""), dedicated=True)
+
+        with pytest.raises(subprocess.CalledProcessError):
+            backend.list_panes("cpsm-web:0")
+
+
+@pytest.mark.parametrize(
+    ("keep", "status", "dropped"),
+    [
+        ("on", 0, False),
+        ("on", 1, False),
+        ("off", 0, True),
+        ("off", 1, True),
+        ("failed", 0, True),
+        ("failed", 1, False),
+        ("failed", None, False),  # ended by a signal
+    ],
+)
+def test_a_dead_pane_is_dropped_after_a_respawn_only_if_tmux_would_close_it(
+    keep: str, status: int | None, dropped: bool
+) -> None:
+    runner = MagicMock()
+    runner.run.return_value = _make_result()
+    backend = TmuxBackend(runner=runner)
+    backend._pane_state = lambda _pane: (42, True, status)  # type: ignore[method-assign]
+    backend._display = lambda *_args: keep  # type: ignore[method-assign]
+    runner.run.reset_mock()
+
+    assert backend._restore_remain_on_exit("%1", "", True) is dropped
+
+    killed = [call.args[0] for call in runner.run.call_args_list if "kill-pane" in call.args[0]]
+    assert len(killed) == int(dropped)

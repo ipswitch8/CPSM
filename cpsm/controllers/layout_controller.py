@@ -22,7 +22,7 @@ import contextlib
 import functools
 import logging
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, Literal
 
 from PySide6.QtCore import QObject, Signal, Slot
@@ -153,6 +153,9 @@ class LayoutController(QObject):
     server_refused: Signal = Signal(str)
     """Emitted when CPSM's own tmux server answered a drop with an error."""
 
+    action_failed: Signal = Signal(str)
+    """Emitted with a message when a pane action did not happen, or was not saved."""
+
     def __init__(
         self,
         config: ConfigService,
@@ -258,6 +261,7 @@ class LayoutController(QObject):
         conn = self._config.find_connection(doc, connection_id)
         if conn is None:
             logger.warning("on_drop_connection: connection '%s' not found", connection_id)
+            self.action_failed.emit(f"Connection '{connection_id}' was not found.")
             return
 
         try:
@@ -276,6 +280,7 @@ class LayoutController(QObject):
             )
         except Exception as exc:
             logger.error("on_drop_connection: failed to render launcher: %s", exc)
+            self.action_failed.emit(f"Could not render the launcher of '{connection_id}': {exc}")
             return
 
         vp = self._find_viewport_for_pane(target_pane_id)
@@ -310,12 +315,14 @@ class LayoutController(QObject):
             elif choice == "split-right":
                 command = pane_command()
                 new_pane = self._backend.split_pane(target_pane_id, "h", before=False)
-                self._backend.respawn_pane(new_pane.id, command, kill_existing=True)
+                with self._removed_on_failure(new_pane.id):
+                    self._backend.respawn_pane(new_pane.id, command, kill_existing=True)
                 self._apply_and_lock(vp, window_target, "split")
             elif choice == "split-below":
                 command = pane_command()
                 new_pane = self._backend.split_pane(target_pane_id, "v", before=False)
-                self._backend.respawn_pane(new_pane.id, command, kill_existing=True)
+                with self._removed_on_failure(new_pane.id):
+                    self._backend.respawn_pane(new_pane.id, command, kill_existing=True)
                 self._apply_and_lock(vp, window_target, "split")
 
         else:
@@ -323,8 +330,18 @@ class LayoutController(QObject):
             direction, before = _ZONE_TO_SPLIT.get(effective_zone, ("h", False))
             command = pane_command()
             new_pane = self._backend.split_pane(target_pane_id, direction, before=before)
-            self._backend.respawn_pane(new_pane.id, command, kill_existing=True)
+            with self._removed_on_failure(new_pane.id):
+                self._backend.respawn_pane(new_pane.id, command, kill_existing=True)
             self._apply_and_lock(vp, window_target, "split")
+
+    @contextlib.contextmanager
+    def _removed_on_failure(self, pane_id: str) -> Iterator[None]:
+        """Around the start of a pane just made: leave no empty pane behind."""
+        try:
+            yield
+        except BaseException:
+            self._backend.remove_new_pane(pane_id)
+            raise
 
     @Slot(str, str, str, int)
     @_reports_refusal
@@ -376,7 +393,13 @@ class LayoutController(QObject):
                 self._backend.kill_pane(src_pane_id)
             else:
                 # Normal drag-out → break_pane detached
-                self._backend.break_pane(src_pane_id, detached=True)
+                try:
+                    self._backend.break_pane(src_pane_id, detached=True)
+                except RuntimeError as exc:
+                    # Only the reply was unusable if the pane is out on its own.
+                    if not self._alone_in_window(src_pane_id):
+                        raise
+                    logger.warning("on_drop_pane: %s was moved out, but %s", src_pane_id, exc)
             # No apply_change needed (pane removed from window)
             return
 
@@ -406,24 +429,42 @@ class LayoutController(QObject):
                     )
                 except Exception as exc:
                     logger.warning("on_drop_pane: placeholder respawn failed: %s", exc)
+                    self.action_failed.emit(f"The exited pane {src_pane_id} was not cleared: {exc}")
             self._apply_and_lock(dst_vp, window_target, "swap")
         else:
             # Cross-viewport drag
             src_window = self._window_of(src_vp, src_pane_id)
             if self._backend.same_server(src_pane_id, window_target) is False:
-                logger.warning(
-                    "on_drop_pane: %s and %s are on different tmux servers; not moved",
-                    src_pane_id,
-                    window_target,
+                message = (
+                    f"Pane {src_pane_id} and '{window_target}' are on different tmux servers; "
+                    "not moved."
                 )
+                logger.warning("on_drop_pane: %s", message)
+                self.action_failed.emit(message)
                 return
             # Break source pane → placeholder in source window.  A pane alone
             # in its window has nothing to break out of (and tmux would move
             # the window to another session); move_pane takes it as it is.
-            if not self._alone_in_window(src_pane_id):
-                self._backend.break_pane(src_pane_id, detached=True)
-            # Move broken pane to destination window
-            self._backend.move_pane(src_pane_id, window_target)
+            alone = self._alone_in_window(src_pane_id)
+            try:
+                if not alone:
+                    try:
+                        self._backend.break_pane(src_pane_id, detached=True)
+                    except RuntimeError as exc:
+                        # tmux's reply was unusable; the move does not need it.
+                        logger.warning("on_drop_pane: moving %s on, but %s", src_pane_id, exc)
+                # Move broken pane to destination window
+                self._backend.move_pane(src_pane_id, window_target)
+            except Exception as exc:
+                # It holds the user's work: never removed, only reported.
+                if alone or not self._alone_in_window(src_pane_id):
+                    raise
+                message = (
+                    f"Pane {src_pane_id} could not be moved. It is still running, "
+                    "in a window of its own in its session."
+                )
+                logger.warning("on_drop_pane: %s", message)
+                raise RuntimeError(message) from exc
             # Apply split at drop zone if not center
             if effective_zone != "center":
                 direction, before = _ZONE_TO_SPLIT.get(effective_zone, ("h", False))
@@ -434,7 +475,8 @@ class LayoutController(QObject):
                 shell = build_shell_command(f"shell-{dst_vp.id}")
                 if shell != "bash":
                     try:
-                        self._backend.respawn_pane(new_pane.id, shell, kill_existing=True)
+                        with self._removed_on_failure(new_pane.id):
+                            self._backend.respawn_pane(new_pane.id, shell, kill_existing=True)
                     except ScopeLaunchError as exc:
                         self._report_launch_failure(new_pane.id, exc)
             self._apply_and_lock(dst_vp, window_target, "split")
@@ -507,6 +549,7 @@ class LayoutController(QObject):
             self._backend.kill_pane(pane_id)
         except Exception as exc:
             logger.error("on_kill_pane: backend.kill_pane failed: %s", exc)
+            self.action_failed.emit(f"Pane {pane_id} was not killed: {exc}")
             return
         discard_launchers(self._backend, commands)
 
@@ -536,6 +579,7 @@ class LayoutController(QObject):
             self._backend.resize_pane(pane_id, w, h)
         except Exception as exc:
             logger.error("on_resize_pane: backend.resize_pane failed: %s", exc)
+            self.action_failed.emit(f"Pane {pane_id} was not resized: {exc}")
             return
 
         vp = self._find_viewport_for_pane(pane_id)
@@ -682,6 +726,9 @@ class LayoutController(QObject):
             self._dirty = True
         except Exception as exc:
             logger.error("_apply_and_lock: apply_change failed: %s", exc)
+            self.action_failed.emit(
+                f"The change was made in tmux but not saved to the layout: {exc}"
+            )
 
     def _ask_disambiguation(self, connection_id: str, pane_id: str) -> str:
         """Show DropDisambiguationDialog and return the user's choice.

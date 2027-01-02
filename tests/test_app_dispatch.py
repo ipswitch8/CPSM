@@ -418,11 +418,10 @@ def test_a_scene_warning_names_the_connections_of_every_group(
     monkeypatch, capsys, tmp_path
 ) -> None:
     """The real SessionService, over a backend whose legacy server is silent."""
-    from datetime import UTC, datetime
 
     from cpsm import cli
     from cpsm.data.schema import Group, LocalShellConnection, Scene
-    from cpsm.platform.base import Pane, Session
+    from cpsm.platform.base import Pane
     from cpsm.services.session_service import UNANSWERED_SERVER, SessionService
 
     ids = ("web", "db")
@@ -438,10 +437,8 @@ def test_a_scene_warning_names_the_connections_of_every_group(
     backend.is_legacy.return_value = False
     backend.own_server_problem.return_value = None
     backend.server_problems.return_value = ["socket old: no answer"]
-    backend.list_sessions.return_value = [
-        Session(id=f"${n}", name=f"cpsm-{i}", attached=True, created_at=datetime.now(tz=UTC))
-        for n, i in enumerate(ids)
-    ]
+    # Nothing is found running, so the scene starts both.
+    backend.list_sessions.return_value = []
     backend.list_panes.return_value = [
         Pane(
             id=f"%{n}",
@@ -466,7 +463,10 @@ def test_a_scene_warning_names_the_connections_of_every_group(
     ):
         lookup = {item.id: item for item in items}
         getattr(config, f"find_{kind}").side_effect = lambda d, key, found=lookup: found.get(key)
-    service = SessionService(config, backend, MagicMock(), MagicMock(), launcher_tmp_dir=tmp_path)
+    templates = MagicMock()
+    templates.render.return_value = "exec sleep 1\n"
+    service = SessionService(config, backend, templates, MagicMock(), launcher_tmp_dir=tmp_path)
+    monkeypatch.setattr(service, "_open_terminal", lambda *args, **kwargs: None)
     of_scene = (
         f"{UNANSWERED_SERVER} (socket old: no answer); sessions on it can't be checked, "
         "so web, db may now be running twice."

@@ -219,6 +219,9 @@ def test_a_run_that_leaves_a_unit_fails_names_it_and_stops_it(manager: _Manager)
 
     assert "1 systemd unit(s)" in str(failed.value)
     assert _LEFT.name in str(failed.value)
+    # pytest blames its last test, so the message has to say it is the run's.
+    assert "reported against the last test" in str(failed.value)
+    assert "something else on this machine" in str(failed.value)
     assert manager.stopped == [_LEFT.name]
     # systemctl is run with the bus address from before the suite changed it.
     assert {env["DBUS_SESSION_BUS_ADDRESS"] for env in manager.envs} == {"the-real-bus"}
@@ -284,6 +287,26 @@ def test_a_test_teardown_stops_what_the_test_left_and_nothing_else(manager: _Man
     _finish(test)
 
     assert manager.stopped == [_LEFT.name]
+
+
+def test_a_scope_that_goes_by_itself_does_not_fail_the_teardown(
+    manager: _Manager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+
+    def _gone(env: Mapping[str, str], *args: str) -> str:
+        if args[0] != "stop":
+            return manager.systemctl(env, *args)
+        asked.extend(args[1:])
+        raise subprocess.CalledProcessError(5, ["systemctl"])
+
+    monkeypatch.setattr(scope_leaks, "_systemctl", _gone)
+    test = _start(scope_leaks.stop_scopes_left_by_a_test({}))
+    manager.add(_LEFT)
+
+    _finish(test)
+
+    assert asked == [_LEFT.name]
 
 
 def test_a_test_teardown_waits_for_the_server_to_exit(manager: _Manager) -> None:

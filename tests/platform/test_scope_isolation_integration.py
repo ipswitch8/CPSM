@@ -246,16 +246,8 @@ def test_quick_exit_is_not_a_failure_and_leaves_no_extra_dead_pane(
         assert "remain-on-exit" not in _options(backend, target)
 
 
-def test_clean_exit_in_a_keep_failed_window_leaves_no_dead_pane(
-    backend: TmuxBackend, run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    backend.new_session("it", width=200, height=50)
-    backend.set_window_option("it:0", "remain-on-exit", "failed")
-    backend.split_pane("it:0", "h")  # the session outlives the pane under test
-    target = backend.list_panes("it:0")[0].id
-    # Never let verification catch the pane alive in its scope: it then returns
-    # only once the pane is dead, while the temporary option still keeps it.
-    monkeypatch.setattr(backend, "_read_cgroup", lambda pid: "")
+def _always_reaped(backend: TmuxBackend, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Have *backend* see a dead pane's exit status."""
     read_state = backend._pane_state
 
     def _reaped_state(pane_id: str) -> tuple[int | None, bool, int | None] | None:
@@ -270,9 +262,38 @@ def test_clean_exit_in_a_keep_failed_window_leaves_no_dead_pane(
 
     monkeypatch.setattr(backend, "_pane_state", _reaped_state)
 
+
+def test_clean_exit_in_a_keep_failed_window_leaves_no_dead_pane(
+    backend: TmuxBackend, run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend.new_session("it", width=200, height=50)
+    backend.set_window_option("it:0", "remain-on-exit", "failed")
+    backend.split_pane("it:0", "h")  # the session outlives the pane under test
+    target = backend.list_panes("it:0")[0].id
+    # Never let verification catch the pane alive in its scope: it then returns
+    # only once the pane is dead, while the temporary option still keeps it.
+    monkeypatch.setattr(backend, "_read_cgroup", lambda pid: "")
+    _always_reaped(backend, monkeypatch)
+
     backend.respawn_pane(target, build_pane_command("exit 0\n", run_id, tmp_path))
 
     assert [p for p in backend.list_panes(None) if p.id == target] == []
+
+
+def test_failed_exit_in_a_keep_failed_window_keeps_the_dead_pane(
+    backend: TmuxBackend, run_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend.new_session("it", width=200, height=50)
+    backend.set_window_option("it:0", "remain-on-exit", "failed")
+    target = backend.list_panes("it:0")[0].id
+    # As above: verification returns only once the pane is dead.
+    monkeypatch.setattr(backend, "_read_cgroup", lambda pid: "")
+    _always_reaped(backend, monkeypatch)
+
+    backend.respawn_pane(target, build_pane_command("exit 3\n", run_id, tmp_path))
+
+    (pane,) = [p for p in backend.list_panes(None) if p.id == target]
+    assert pane.dead and pane.dead_status == 3
 
 
 @pytest.mark.parametrize("previous", ["", "off"])

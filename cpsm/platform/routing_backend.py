@@ -15,18 +15,20 @@ both servers number from ``%0``.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import dataclasses
 import logging
 import os
 import re
 import subprocess
+import threading
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
 
 from cpsm.platform import tmux_backend as _tmux_mod
 from cpsm.platform import tmux_server
-from cpsm.platform.base import MultiplexerBackend, Pane, Session, Window
+from cpsm.platform.base import MultiplexerBackend, Pane, PaneListingError, Session, Window
 from cpsm.platform.legacy_scope import move_server_out_of_gui_scope
 from cpsm.platform.tmux_server import is_server_gone
 
@@ -35,6 +37,52 @@ __all__ = ["CrossServerError", "RoutingTmuxBackend", "create_tmux_backend", "soc
 logger = logging.getLogger(__name__)
 
 _TAGGED_ID_RE = re.compile(r"^([%@$]\d+)~(\d+)$")
+
+# During a launch, how often a legacy server that fails quickly is asked.
+_LEGACY_TRIES = 3
+
+_Answer = TypeVar("_Answer")
+
+
+@dataclasses.dataclass
+class _Known:
+    """What one launch has learnt about one legacy server."""
+
+    sessions: list[Session] | None = None  # as last listed
+    seen: tuple[list[Session], list[Pane]] | None = None  # as last listed with panes
+    slow: set[str] = dataclasses.field(default_factory=set)  # listings that timed out
+    down: bool = False  # failed since it listed its panes
+    blind: str = ""  # why a question failed before it had listed its panes
+    # Held while asking, so that parallel launches wait out one timeout.
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+
+
+def _question(
+    known: _Known,
+    backend: _tmux_mod.TmuxBackend,
+    listing: str,
+    ask: Callable[[], _Answer],
+) -> _Answer:
+    """Ask a legacy server for one listing on behalf of a launch.
+
+    A failure that comes back quickly is asked again, until the server has
+    failed once.  A listing that timed out is not asked for again.
+    """
+    if listing in known.slow:
+        raise subprocess.TimeoutExpired(listing, 0)
+    tries = 1 if known.down or known.blind else _LEGACY_TRIES
+    while True:
+        tries -= 1
+        try:
+            return ask()
+        except subprocess.TimeoutExpired:
+            known.slow.add(listing)
+            raise
+        except (OSError, subprocess.SubprocessError) as exc:
+            gone = isinstance(exc, subprocess.CalledProcessError) and is_server_gone(exc.stderr)
+            if gone or not tries:
+                raise
+            backend._sleep(_tmux_mod._LOST_RETRY_S)
 
 
 class CrossServerError(RuntimeError):
@@ -84,6 +132,10 @@ class RoutingTmuxBackend(MultiplexerBackend):
         self._legacy = list(legacy)
         self._retired: set[int] = set()
         self._errors: dict[int, subprocess.CalledProcessError] = {}
+        # Per thread and per launch: nothing carries over to the next one.
+        self._view: contextvars.ContextVar[dict[int, _Known] | None] = contextvars.ContextVar(
+            "cpsm_launch_view", default=None
+        )
         self.capabilities = primary.capabilities
 
     # ------------------------------------------------------------------
@@ -111,39 +163,141 @@ class RoutingTmuxBackend(MultiplexerBackend):
             )
         self._errors[index] = exc
 
-    def _legacy_sessions(
-        self, *, skip_slow: bool = False
-    ) -> Iterator[tuple[int, _tmux_mod.TmuxBackend, list[Session], list[Pane] | None]]:
-        """Yield ``(index, backend, sessions, panes)`` of each server that answers.
+    @contextlib.contextmanager
+    def launching(self) -> Iterator[None]:
+        if self._view.get() is not None:  # a launch made from inside another
+            yield
+            return
+        token = self._view.set({})
+        try:
+            yield
+        finally:
+            self._view.reset(token)
 
-        A server that answers with an error (both listings are tried) is left
-        out altogether: its sessions cannot be checked, and nothing may be sent
-        to it.  A timeout may pass, so it is raised unless *skip_slow*; *panes*
-        is None when only the pane listing timed out.
-        """
-        for index, backend in list(self.live_legacy()):
-            panes: list[Pane] | None = None
-            try:
-                sessions = backend.query_sessions()
-                if sessions is not None:
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        panes = backend.list_panes(None)
-            except subprocess.CalledProcessError as exc:
+    def _known(self, backend: _tmux_mod.TmuxBackend) -> _Known | None:
+        """What the current launch knows of *backend*, if it is a legacy server."""
+        view = self._view.get()
+        if view is None or backend is self.primary:
+            return None
+        return view.setdefault(self._legacy.index(backend), _Known())
+
+    def _live_known(self) -> Iterator[tuple[int, _Known]]:
+        """Yield what the current launch knows of each legacy server not gone."""
+        view = self._view.get() or {}
+        for index, known in sorted(view.items()):
+            if index not in self._retired:
+                yield index, known
+
+    def _note_move(self, backend: _tmux_mod.TmuxBackend, moved: Pane) -> None:
+        """Keep what a launch remembers of *backend* true to a move it made."""
+        known = self._known(backend)
+        if known is not None and known.seen is not None:
+            sessions, panes = known.seen
+            panes = [
+                dataclasses.replace(p, session=moved.session, window_index=moved.window_index)
+                if p.id == moved.id
+                else p
+                for p in panes
+            ]
+            known.seen = (sessions, panes)
+
+    def unconfirmed_panes(self) -> list[Pane]:
+        return [
+            self._tag_pane(self._legacy[index], pane)
+            for index, known in self._live_known()
+            if known.down and known.seen is not None
+            for pane in known.seen[1]
+        ]
+
+    def unknown_sessions(self) -> set[str]:
+        return {
+            session.name
+            for _index, known in self._live_known()
+            if known.seen is None
+            for session in known.sessions or ()
+        }
+
+    def _ask_once(
+        self, index: int, backend: _tmux_mod.TmuxBackend, skip_slow: bool
+    ) -> tuple[list[Session], list[Pane] | None] | None:
+        """List a legacy server outside a launch; None when it cannot be used."""
+        try:
+            sessions = backend.query_sessions()
+            panes = None
+            if sessions is not None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    panes = backend.list_panes(None)
+        except (OSError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError):
                 if is_server_gone(exc.stderr):
                     self._retire(index)
                 else:
                     self._note_error(index, exc)
-                continue
-            except (OSError, subprocess.SubprocessError) as exc:
-                if not skip_slow:
-                    raise
+            elif not skip_slow:
+                raise
+            else:
                 logger.debug("Legacy tmux server %d did not answer: %s", index, exc)
-                continue
-            self._errors.pop(index, None)
+            return None
+        self._errors.pop(index, None)
+        if sessions is None:
+            self._retire(index)
+            return None
+        return sessions, panes
+
+    def _ask_in_launch(
+        self, known: _Known, index: int, backend: _tmux_mod.TmuxBackend
+    ) -> tuple[list[Session], list[Pane] | None] | None:
+        """List a legacy server for a launch, which no failure of it stops.
+
+        A server that listed its panes earlier in the launch is given as last
+        seen then: what ran there still counts.  One that never did has no
+        panes (None), and is left out if it has not listed its sessions either.
+        """
+        try:
+            sessions = _question(known, backend, "list-sessions", backend.query_sessions)
             if sessions is None:
                 self._retire(index)
+                return None
+            known.sessions = sessions
+            panes = _question(known, backend, "list-panes", lambda: backend.list_panes(None))
+        except (OSError, subprocess.SubprocessError) as exc:
+            why = "no answer in time"
+            if isinstance(exc, subprocess.CalledProcessError):
+                if is_server_gone(exc.stderr):
+                    self._retire(index)
+                    return None
+                self._note_error(index, exc)
+                why = _tmux_mod.brief_error(exc.stderr) or f"exit {exc.returncode}"
+            if known.seen is not None:
+                known.down = True
+                return known.seen
+            known.blind = why
+            return None if known.sessions is None else (known.sessions, None)
+        self._errors.pop(index, None)
+        known.down = False
+        known.seen = (sessions, panes)
+        return known.seen
+
+    def _legacy_sessions(
+        self, *, skip_slow: bool = False
+    ) -> Iterator[tuple[int, _tmux_mod.TmuxBackend, list[Session], list[Pane] | None]]:
+        """Yield ``(index, backend, sessions, panes)`` of each server that can be used.
+
+        Outside a launch, a server that answers with an error is left out
+        altogether: its sessions cannot be checked, and nothing that would change
+        it may be sent to it.  A timeout may pass, so it is raised unless *skip_slow*; *panes* is
+        None when only the pane listing timed out.  During a launch nothing is
+        raised (see :meth:`_ask_in_launch`).
+        """
+        for index, backend in list(self.live_legacy()):
+            known = self._known(backend)
+            if known is None:
+                found = self._ask_once(index, backend, skip_slow)
             else:
-                yield index, backend, sessions, panes
+                with known.lock:
+                    found = self._ask_in_launch(known, index, backend)
+            if found is not None:
+                yield (index, backend, *found)
 
     def own_server_problem(self) -> str | None:
         return self.primary.own_server_problem()
@@ -153,9 +307,19 @@ class RoutingTmuxBackend(MultiplexerBackend):
             backend.set_launch_listener(listener)
 
     def server_problems(self) -> list[str]:
-        return self.primary.server_problems() + [
-            f"socket {_socket_of(self._legacy[index])}: {_tmux_mod.brief_error(exc.stderr)}"
+        """As :meth:`MultiplexerBackend.server_problems`; during a launch, only
+        the servers that failed before listing their panes, whether or not they
+        answer now."""
+        view = self._view.get() or {}
+        found = {
+            index: _tmux_mod.brief_error(exc.stderr)
             for index, exc in list(self._errors.items())
+            if index not in view
+        }
+        # What was decided while it was unknown is not undone by an answer.
+        found.update((index, known.blind) for index, known in self._live_known() if known.blind)
+        return self.primary.server_problems() + [
+            f"socket {_socket_of(self._legacy[index])}: {why}" for index, why in found.items()
         ]
 
     def _owner(self, session: str) -> _tmux_mod.TmuxBackend:
@@ -215,7 +379,11 @@ class RoutingTmuxBackend(MultiplexerBackend):
     def _tag_window(self, backend: _tmux_mod.TmuxBackend, window: Window) -> Window:
         if backend is self.primary:
             return window
-        return dataclasses.replace(window, id=self._tag(backend, window.id))
+        return dataclasses.replace(
+            window,
+            id=self._tag(backend, window.id),
+            pane_id=self._tag(backend, window.pane_id),
+        )
 
     def _pair(self, first: str, second: str) -> tuple[_tmux_mod.TmuxBackend, str, str]:
         backend, one = self._route(first)
@@ -288,7 +456,12 @@ class RoutingTmuxBackend(MultiplexerBackend):
         return self._owner(session).attach_argv(session)
 
     def sessions_beside(self, pane_id: str) -> list[Session]:
-        return self._route(pane_id)[0].list_sessions()
+        backend = self._route(pane_id)[0]
+        known = self._known(backend)
+        if known is None:
+            return backend.list_sessions()
+        with known.lock:
+            return _question(known, backend, "list-sessions", backend.list_sessions)
 
     def attach_argv_for(self, pane_id: str, session: str) -> list[str]:
         return self._route(pane_id)[0].attach_argv(session)
@@ -333,7 +506,14 @@ class RoutingTmuxBackend(MultiplexerBackend):
     def list_panes(self, target: str | None = None) -> list[Pane]:
         if target is not None:
             backend, local = self._route(target, bare_is_session=True)
-            found = backend.list_panes(local)
+            known = self._known(backend)
+            if known is None:
+                found = backend.list_panes(local)
+            else:
+                with known.lock:
+                    found = _question(
+                        known, backend, "list-panes", lambda: backend.list_panes(local)
+                    )
             if backend is self.primary:
                 return found
             return [self._tag_pane(backend, p) for p in found]
@@ -341,13 +521,18 @@ class RoutingTmuxBackend(MultiplexerBackend):
         answered = False
         no_server: subprocess.CalledProcessError | None = None
         try:
-            panes += self.primary.list_panes(None)
+            # CPSM's own server answers a listing it could not give with no
+            # panes; asking in full then raises rather than pass that for none.
+            panes += self.primary.list_panes(None) or self.primary.list_panes_complete()
             answered = True
         except subprocess.CalledProcessError as exc:
             if not is_server_gone(exc.stderr):
                 raise
             no_server = exc
         for index, backend, _sessions, listed in self._legacy_sessions():
+            if listed is None and self._view.get() is not None:
+                answered = True  # its panes are unknown, which is not "no server"
+                continue
             try:
                 # None: the listing timed out above; asking again may raise.
                 found = backend.list_panes(None) if listed is None else listed
@@ -371,8 +556,22 @@ class RoutingTmuxBackend(MultiplexerBackend):
         """
         panes = self.primary.list_panes_complete()
         for _index, backend in self.live_legacy():
-            panes += [self._tag_pane(backend, p) for p in backend.list_panes_complete()]
+            known = self._known(backend)
+            with known.lock if known else contextlib.nullcontext():
+                listed = self._list_complete(known, backend)
+            panes += [self._tag_pane(backend, p) for p in listed]
         return panes
+
+    def _list_complete(self, known: _Known | None, backend: _tmux_mod.TmuxBackend) -> list[Pane]:
+        if known is not None and known.slow:
+            # Not asked again, and unknown panes may not pass for none.
+            raise PaneListingError("did not answer earlier in this launch")
+        try:
+            return backend.list_panes_complete()
+        except PaneListingError as exc:
+            if known is not None and isinstance(exc.__context__, subprocess.TimeoutExpired):
+                known.slow.add("list-panes")
+            raise
 
     def split_pane(self, target: str, direction: Literal["h", "v"], before: bool = False) -> Pane:
         backend, local = self._route(target)
@@ -390,9 +589,9 @@ class RoutingTmuxBackend(MultiplexerBackend):
         self, src: str, target: str, direction: Literal["h", "v"], before: bool = False
     ) -> Pane:
         backend, source, destination = self._pair(src, target)
-        return self._tag_pane(
-            backend, backend.join_pane(source, destination, direction, before=before)
-        )
+        moved = backend.join_pane(source, destination, direction, before=before)
+        self._note_move(backend, moved)
+        return self._tag_pane(backend, moved)
 
     def swap_panes(self, src: str, dst: str) -> None:
         backend, source, destination = self._pair(src, dst)
@@ -417,6 +616,15 @@ class RoutingTmuxBackend(MultiplexerBackend):
     def kill_pane(self, target: str) -> None:
         backend, local = self._route(target)
         backend.kill_pane(local)
+
+    def remove_new_pane(self, pane_id: str) -> bool:
+        # The id names its server; only the backend that made it will act.
+        try:
+            backend, local = self._route(pane_id)
+        except (OSError, subprocess.SubprocessError):
+            logger.warning("Left pane %s: its server does not answer", pane_id)
+            return False
+        return backend.remove_new_pane(local)
 
     def respawn_pane(self, target: str, command: str, kill_existing: bool = True) -> None:
         backend, local = self._route(target)

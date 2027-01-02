@@ -187,7 +187,10 @@ def stop_scopes_left_by_a_test(env: Mapping[str, str]) -> Iterator[None]:
         if len(left) == len(empty) or time.monotonic() >= deadline:
             break
     if left:
-        _systemctl(env, "stop", *(unit.name for unit in left))
+        # A scope can go by itself meanwhile, which fails the command after it
+        # has stopped the others.  The run's own check still looks for leftovers.
+        with contextlib.suppress(subprocess.CalledProcessError):
+            _systemctl(env, "stop", *(unit.name for unit in left))
 
 
 def watch_for_leaks() -> Iterator[None]:
@@ -223,7 +226,10 @@ def watch_for_leaks() -> Iterator[None]:
         f"  {u.name} ({u.active}, tasks={u.tasks}): {u.description}" for u in leaked[:20]
     )
     pytest.fail(
-        f"The test run left {len(leaked)} systemd unit(s) behind (now stopped):\n{listed}",
+        f"The test run left {len(leaked)} systemd unit(s) behind (now stopped):\n{listed}\n"
+        "This checks the whole run and is reported against the last test, which may have "
+        "nothing to do with it.  An empty tmux-spawn scope also comes from a tmux server "
+        "that something else on this machine started and ended during the run.",
         pytrace=False,
     )
 

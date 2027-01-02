@@ -7,6 +7,7 @@ Spec: §8, §9.3
 
 from __future__ import annotations
 
+import ntpath
 import shlex
 import subprocess
 import sys
@@ -16,7 +17,50 @@ from pathlib import Path
 from typing import IO
 
 from cpsm.platform.child_env import child_env
-from cpsm.platform.cygwin_cmdline import command_line, environment, is_cygwin_program
+from cpsm.platform.cygwin_cmdline import (
+    command_line,
+    environment,
+    is_cygwin_program,
+    is_multiplexer,
+)
+
+# CreateProcessW takes 32767 UTF-16 units in lpCommandLine, its final NUL
+# included (Microsoft's documentation of CreateProcessW).
+#
+# A Cygwin or MSYS2 program started by a native one, as CPSM starts tmux, has no
+# lower limit: it reads GetCommandLineW() and splits it with no length test
+# (winsup/cygwin/dcrt0.cc, build_argv; Cygwin 3.5.4, msys2-runtime branch
+# msys2-3.5.4).  Their ARG_MAX of 32000 (include/cygwin/limits.h) is not tested
+# there or in spawn.cc, and sysconf(_SC_ARG_MAX) answers -1 (sysconf.cc).  Read
+# from source; not run on Windows.  tmux's own limit, far lower, is reached
+# first: see TmuxCommandTooLongError in tmux_backend.
+_MAX_COMMAND_LINE = 32766
+# What CreateProcess answers for a longer one (ERROR_FILENAME_EXCED_RANGE).
+# Python raises it as FileNotFoundError, which reads as a missing program.
+_TOO_LONG_WINERROR = 206
+
+
+class CommandTooLongError(OSError):
+    """A command line longer than Windows takes; nothing was run."""
+
+    def __init__(self, program: str, length: int) -> None:
+        # The arguments are not quoted: they can be long, and private.
+        super().__init__(
+            f"The command line for {ntpath.basename(program)} is too long: {length} "
+            f"characters, where Windows takes {_MAX_COMMAND_LINE}. Nothing was run."
+        )
+
+
+def check_command_line(program: str, command: str | Sequence[str]) -> int:
+    """Return the length Windows counts for *command*, a line or an argv.
+
+    Raises :class:`CommandTooLongError` for *program* when it is over the limit.
+    """
+    line = command if isinstance(command, str) else subprocess.list2cmdline(command)
+    length = len(line.encode("utf-16-le", errors="surrogatepass")) // 2
+    if length > _MAX_COMMAND_LINE:
+        raise CommandTooLongError(program, length)
+    return length
 
 
 class ProcessRunner:
@@ -28,9 +72,11 @@ class ProcessRunner:
 
     On Windows, ``subprocess.CREATE_NO_WINDOW`` is applied to background
     subprocess.run calls so no console window flashes on the screen.
-    There a tmux or itmux command line is also quoted for the Cygwin runtime
-    that reads it (:mod:`cpsm.platform.cygwin_cmdline`), and its output goes
-    to temporary files, not pipes (see :func:`_run_through_files`).
+    There the command line of a Cygwin or MSYS2 tmux or itmux is also quoted
+    for the runtime that reads it (:mod:`cpsm.platform.cygwin_cmdline`), tmux's
+    output goes to temporary files, not pipes (see :func:`_run_through_files`),
+    and a command line over Windows' limit is refused
+    (:class:`CommandTooLongError`).
     Foreground terminal-emulator launches go through ``TerminalLauncher``,
     not this class.
     """
@@ -85,10 +131,12 @@ class ProcessRunner:
             no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             arguments = list(argv)
             cygwin = is_cygwin_program(arguments[0])
-            run = _run_through_files if cygwin else _run_through_pipes
+            run = _run_through_files if is_multiplexer(arguments[0]) else _run_through_pipes
+            command = command_line(arguments) if cygwin else arguments
+            length = check_command_line(arguments[0], command)
             try:
                 result = run(
-                    command_line(arguments) if cygwin else arguments,
+                    command,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
@@ -101,6 +149,10 @@ class ProcessRunner:
                 )
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 exc.cmd = arguments  # callers report the command as a list
+                raise
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == _TOO_LONG_WINERROR:
+                    raise CommandTooLongError(arguments[0], length) from None
                 raise
             result.args = arguments
             return result

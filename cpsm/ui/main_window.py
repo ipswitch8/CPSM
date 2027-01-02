@@ -417,7 +417,7 @@ class MainWindow(QMainWindow):
         self._temp_group_ids: set[str] = set()
         self._temp_layout_ids: set[str] = set()
         # Missing-terminal warnings already shown in a dialog.
-        self._no_terminal_told: set[str] = set()
+        self._warnings_told: set[str] = set()
         # Discovered (outside-CPSM) sessions the user has hidden via the
         # Discovered category context menu — survives in-session refreshes
         # but resets on app restart so a relaunch surfaces them again.
@@ -439,6 +439,7 @@ class MainWindow(QMainWindow):
                 )
                 self._layout_controller.launch_failed.connect(self._show_launch_failure)
                 self._layout_controller.server_refused.connect(self._show_server_refusal)
+                self._layout_controller.action_failed.connect(self._show_action_failure)
             except Exception:
                 self._layout_controller = None
 
@@ -865,6 +866,7 @@ class MainWindow(QMainWindow):
             results += list(getattr(group, "member_results", None) or [])
         self._report_unanswering_server(results)
         self._report_missing_terminals(results)
+        self._report_layout_notes(results)
         errors: list[str] = []
         for item in results:
             if getattr(item, "success", True) is not False:
@@ -895,35 +897,61 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Other copies", _literal("\n".join(notes)))
 
     def _report_missing_terminals(self, results: list[Any]) -> None:
-        """Say which sessions are running that no terminal could be opened on.
-
-        A session gets a dialog once; after that, the status bar says it.
-        """
+        """Say which sessions are running that no terminal could be opened on."""
         from cpsm.services.session_service import NO_TERMINAL
 
+        self._warn_once(
+            results, (NO_TERMINAL,), "No Terminal", "message_no_terminal", "No Terminal Warning"
+        )
+
+    def _report_layout_notes(self, results: list[Any]) -> None:
+        """Say what a layout launch left running or could not arrange."""
+        from cpsm.services.session_service import LEFT_RUNNING, NOT_ARRANGED
+
+        # Group results only: a reconnect says this of its one connection itself.
+        self._warn_once(
+            [item for item in results if hasattr(item, "member_results")],
+            (LEFT_RUNNING, NOT_ARRANGED),
+            "Layout Warning",
+            "message_layout_warning",
+            "Layout Warning",
+        )
+
+    def _warn_once(
+        self,
+        results: list[Any],
+        endings: tuple[str, ...],
+        title: str,
+        object_name: str,
+        accessible_name: str,
+    ) -> None:
+        """Show the warnings of *results* that end in one of *endings*.
+
+        A warning gets a dialog once; after that, the status bar says it.
+        """
         found = dict.fromkeys(
             str(warning)
             for item in results
             if isinstance(getattr(item, "warnings", None), list)
             for warning in item.warnings
-            if str(warning).endswith(NO_TERMINAL)
+            if str(warning).endswith(endings)
         )
-        repeats = [w for w in found if w in self._no_terminal_told]
-        new = [w for w in found if w not in self._no_terminal_told]
+        repeats = [w for w in found if w in self._warnings_told]
+        new = [w for w in found if w not in self._warnings_told]
         if repeats:
             # Deferred, so the caller's "Launched ..." does not replace it.
             QTimer.singleShot(
                 0, self, lambda: self.statusBar().showMessage(" ".join(repeats), 8000)
             )
         if new:
-            self._no_terminal_told.update(new)
+            self._warnings_told.update(new)
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Icon.Warning)
-            box.setWindowTitle("No Terminal")
+            box.setWindowTitle(title)
             box.setTextFormat(Qt.TextFormat.PlainText)
             box.setText("\n".join(new))
-            box.setObjectName("message_no_terminal")
-            box.setAccessibleName("No Terminal Warning")
+            box.setObjectName(object_name)
+            box.setAccessibleName(accessible_name)
             box.exec()
 
     def _report_unanswering_server(self, results: list[Any]) -> None:
@@ -1006,6 +1034,10 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def _show_server_refusal(self, problem: str) -> None:
         QMessageBox.warning(self, "tmux server is not responding", _literal(problem))
+
+    @Slot(str)
+    def _show_action_failure(self, message: str) -> None:
+        QMessageBox.warning(self, "Layout Action Failed", _literal(message))
 
     @Slot(str)
     def _show_launch_failure(self, message: str) -> None:
@@ -3637,7 +3669,7 @@ class MainWindow(QMainWindow):
                 self._report_launch_errors(session.launch(launch_doc, conn.id))
         except Exception as exc:
             logging.getLogger(__name__).exception("Adoption launch failed for %s", conn.id)
-            QMessageBox.warning(self, "Adopt failed", _literal(str(exc)))
+            self._report_not_resumed(conn.id, conn.name or conn.id, str(exc))
 
     def _ignore_discovered_pid(self, pid: int) -> None:
         """User chose 'Ignore' on a Discovered row; hide it for the rest of
@@ -4852,7 +4884,10 @@ class MainWindow(QMainWindow):
             else:
                 self.statusBar().showMessage(f"Launched {conn.name or conn.id}", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Launch Failed", _literal(str(exc)))
+            if confirmed is not None and confirmed[1]:
+                self._report_not_resumed(conn.id, conn.name or conn.id, str(exc))
+            else:
+                QMessageBox.warning(self, "Launch Failed", _literal(str(exc)))
             return False
         return True
 
@@ -5488,74 +5523,114 @@ class MainWindow(QMainWindow):
         # --continue). Skip handling: model_copy the group with the
         # skipped members removed before calling launch_group.
         launch_doc = self._document
-        adopted: list[str] = []
-        # A layout may list a connection twice; only one copy resumes.
+        adopted: dict[str, str] = {}  # connection id -> name; its outside copy is closed
+        # A layout may list a connection twice; one copy is meant to resume.
         unresumed: dict[str, Any] = {}
         resumed: set[str] = set()
-        for cid, action in resolution.items():
-            if action == "adopt":
-                conn = self._find_connection_by_id(cid)
-                if conn is None:
-                    continue
-                disc = self._services.discovery.find_for_connection(launch_doc, cid)
-                try:
-                    # Before anything is closed: a server must be able to answer.
-                    resume_here = session_svc.is_running(launch_doc, cid, group_id=grp.id) is True
-                except Exception as exc:
-                    QMessageBox.warning(self, "Launch Failed", _literal(str(exc)))
-                    return
-                # Race: outside pid may have exited between conflict
-                # resolution and now. If so, skip the close-the-pid dialog
-                # and still mutate the doc with --continue so Claude
-                # resumes the saved conversation.
-                if disc is not None and not self._adopt_pid_via_dialog(
-                    disc, conn.name or conn.id, restarts_pane=resume_here
-                ):
-                    self.statusBar().showMessage(
-                        f"Group launch cancelled at {conn.name or conn.id}", 3000
-                    )
-                    return
-                # Mutate the doc to append --continue for Claude profiles.
-                launch_doc = self._mutate_doc_with_continue(launch_doc, cid)
-                adopted.append(cid)
-                unresumed[cid] = conn
-                # launch_group leaves a running member alone, so resume it here.
-                if resume_here:
-                    result = session_svc.resume(launch_doc, cid, group_id=grp.id)
-                    if self._report_launch_errors(result):
-                        resumed.add(cid)
-                        self._report_stopped_copies(result)
-        skipped = {cid for cid, a in resolution.items() if a == "skip"}
-        if skipped:
-            new_members = [m for m in grp.members if m not in skipped]
-            new_groups = [
-                g.model_copy(update={"members": new_members}) if g.id == grp.id else g
-                for g in launch_doc.groups
-            ]
-            launch_doc = launch_doc.model_copy(update={"groups": new_groups})
+        done = ""
         try:
-            result = session_svc.launch_group(
-                launch_doc,
-                grp.id,
-                monitors=self._query_live_monitors(),
-                **({"start_once": unresumed, "resumed": resumed} if unresumed else {}),
-            )
-            if not self._report_launch_errors(result):
-                return
-            # A layout need not hold every member; one adopted still has to run.
-            for cid in adopted:
-                if session_svc.is_running(launch_doc, cid, group_id=grp.id) is False:
-                    self._report_launch_errors(session_svc.resume(launch_doc, cid, group_id=grp.id))
-            msg = f"Launched group {grp.name}"
+            for cid, action in resolution.items():
+                if action == "adopt":
+                    conn = self._find_connection_by_id(cid)
+                    if conn is None:
+                        continue
+                    disc = self._services.discovery.find_for_connection(launch_doc, cid)
+                    try:
+                        # Before anything is closed: a server must be able to answer.
+                        resume_here = (
+                            session_svc.is_running(launch_doc, cid, group_id=grp.id) is True
+                        )
+                    except Exception as exc:
+                        QMessageBox.warning(self, "Launch Failed", _literal(str(exc)))
+                        return
+                    # Race: outside pid may have exited between conflict
+                    # resolution and now. If so, skip the close-the-pid dialog
+                    # and still mutate the doc with --continue so Claude
+                    # resumes the saved conversation.
+                    if disc is not None and not self._adopt_pid_via_dialog(
+                        disc, conn.name or conn.id, restarts_pane=resume_here
+                    ):
+                        self.statusBar().showMessage(
+                            f"Group launch cancelled at {conn.name or conn.id}", 3000
+                        )
+                        return
+                    # Mutate the doc to append --continue for Claude profiles.
+                    launch_doc = self._mutate_doc_with_continue(launch_doc, cid)
+                    adopted[cid] = str(conn.name or conn.id)
+                    unresumed[cid] = conn
+                    # launch_group leaves a running member alone, so resume it here.
+                    if resume_here and self._resume_adopted(
+                        session_svc, launch_doc, cid, grp.id, adopted[cid]
+                    ):
+                        resumed.add(cid)
+            skipped = {cid for cid, a in resolution.items() if a == "skip"}
             if skipped:
-                msg += f" (skipped {len(skipped)})"
-            members = getattr(result, "member_results", None) or []
-            running = sum(1 for m in members if getattr(m, "already_running", False) is True)
-            if running:
-                msg += f" ({running} already running)"
-            self.statusBar().showMessage(msg, 3000)
+                new_members = [m for m in grp.members if m not in skipped]
+                new_groups = [
+                    g.model_copy(update={"members": new_members}) if g.id == grp.id else g
+                    for g in launch_doc.groups
+                ]
+                launch_doc = launch_doc.model_copy(update={"groups": new_groups})
+            try:
+                result = session_svc.launch_group(
+                    launch_doc,
+                    grp.id,
+                    monitors=self._query_live_monitors(),
+                    **({"start_once": unresumed, "resumed": resumed} if unresumed else {}),
+                )
+                if self._report_launch_errors(result):
+                    done = f"Launched group {grp.name}"
+                    if skipped:
+                        done += f" (skipped {len(skipped)})"
+                    members = getattr(result, "member_results", None) or []
+                    running = sum(
+                        1 for m in members if getattr(m, "already_running", False) is True
+                    )
+                    if running:
+                        done += f" ({running} already running)"
+            except Exception as exc:
+                QMessageBox.warning(self, "Launch Failed", _literal(str(exc)))
+        finally:
+            # Whatever else failed or was cancelled, what was closed has to run.
+            # A layout need not hold every member, and its slot may have failed.
+            for cid, name in adopted.items():
+                try:
+                    running_now = session_svc.is_running(launch_doc, cid, group_id=grp.id)
+                except Exception as exc:
+                    self._report_not_resumed(cid, name, str(exc))
+                    continue
+                if running_now is None:
+                    self._report_not_resumed(cid, name, "Could not tell whether it is running.")
+                elif running_now is False:
+                    self._resume_adopted(session_svc, launch_doc, cid, grp.id, name)
+        if done:
+            self.statusBar().showMessage(done, 3000)
+
+    def _resume_adopted(
+        self, session_svc: Any, doc: Any, cid: str, group_id: str, name: str
+    ) -> bool:
+        """Resume a connection whose outside copy was closed; False if it was not."""
+        try:
+            result = session_svc.resume(doc, cid, group_id=group_id)
+            if not self._report_launch_errors(result):
+                return False
+            self._report_stopped_copies(result)
         except Exception as exc:
-            QMessageBox.warning(self, "Launch Failed", _literal(str(exc)))
+            self._report_not_resumed(cid, name, str(exc))
+            return False
+        return True
+
+    def _report_not_resumed(self, cid: str, name: str, reason: str) -> None:
+        """Say that *cid*, closed outside CPSM, may not be running now."""
+        logging.getLogger(__name__).error("Adopted %s was not resumed: %s", cid, reason)
+        QMessageBox.warning(
+            self,
+            "Not Resumed",
+            _literal(
+                f"'{name}' ({cid}) was closed outside CPSM and was not resumed. Launch it "
+                f"again to continue its conversation.\n\n{reason}"
+            ),
+        )
 
     def _resolve_launch_conflicts(self, connection_ids: list[str]) -> dict[str, str] | None:
         """Detect outside-CPSM sessions for each id and ask the user how to
@@ -6085,7 +6160,10 @@ class MainWindow(QMainWindow):
             if self._launch_connection(conn, confirmed) is True and killed:
                 self.statusBar().showMessage(f"Reconnected {conn.id}", 3000)
         except Exception as exc:
-            QMessageBox.warning(self, "Reconnect failed", _literal(str(exc)))
+            if confirmed is not None and confirmed[1]:
+                self._report_not_resumed(conn.id, conn.name or conn.id, str(exc))
+            else:
+                QMessageBox.warning(self, "Reconnect failed", _literal(str(exc)))
 
     def _confirm_reconnect(self, conn: Any) -> tuple[Any, bool] | None:
         """Ask what a reconnect of *conn* needs to know first.

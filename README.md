@@ -1043,6 +1043,8 @@ CI runs these jobs:
 - `tests/platform/test_tmux_backend_contract.py`
 - `tests/platform/test_tmux_exact_session_integration.py`
 - `tests/platform/test_pane_listing_integration.py`
+- `tests/services/test_new_pane_removal.py`
+- `tests/services/test_relaunch_keeps_panes.py`
 - `tests/services/test_launcher_cleanup.py`
 - `tests/services/test_launcher_replacement.py`
 

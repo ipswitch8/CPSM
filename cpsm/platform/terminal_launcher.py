@@ -21,9 +21,12 @@ import shutil
 import subprocess
 import sys
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from cpsm.platform.child_env import child_env
+from cpsm.platform.cygwin_cmdline import alacritty_command, wezterm_command
+from cpsm.platform.process_runner import check_command_line
 from cpsm.platform.scope_isolation import wrap_terminal_argv
 
 
@@ -32,6 +35,28 @@ def _terminal_command(argv: list[str], title: str) -> list[str]:
     if not argv or not argv[0]:
         raise ValueError(f"No command to run in the terminal '{title}'")
     return wrap_terminal_argv(argv, title)
+
+
+_Prepare = Callable[[list[str], Mapping[str, str]], tuple[list[str], Mapping[str, str]]]
+
+
+def _for_child(argv: list[str], prepare: _Prepare) -> tuple[list[str], Mapping[str, str]]:
+    """Return *argv* and the environment to give a terminal that runs on Windows
+    too.  There each emulator builds its child's command line its own way, and
+    *prepare* is the one for it.  ``wt``, the other one looked for there, is not
+    implemented and starts nothing.
+    """
+    env = child_env()
+    if sys.platform == "win32":
+        return prepare(argv, env)
+    return argv, env
+
+
+def _open(cmd: list[str], cwd: Path | None, env: Mapping[str, str]) -> int:
+    """Start a terminal that runs on Windows too, and return its pid."""
+    if sys.platform == "win32":
+        check_command_line(cmd[0], cmd)
+    return subprocess.Popen(cmd, cwd=cwd, close_fds=True, env=env).pid
 
 
 class TerminalLauncher(ABC):
@@ -238,17 +263,17 @@ class WezTermLauncher(TerminalLauncher):
         monitor_index: int | None = None,
         cwd: Path | None = None,
     ) -> int:
-        argv = _terminal_command(argv, title)
+        argv, env = _for_child(_terminal_command(argv, title), wezterm_command)
         token = _unique_token("cpsm-wezterm")
         cmd: list[str] = ["wezterm", "start", "--class", token, "--", *argv]
-        proc = subprocess.Popen(cmd, cwd=cwd, close_fds=True, env=child_env())
+        pid = _open(cmd, cwd, env)
         if geometry is not None:
             _wmctrl_place_async(token, geometry)
-        return proc.pid
+        return pid
 
 
 class AlacrittyLauncher(TerminalLauncher):
-    """Alacritty terminal emulator (Linux). Native position+dimensions via
+    """Alacritty terminal emulator (Linux/Windows). Native position+dimensions via
     ``--option`` (modern alacritty)."""
 
     name = "alacritty"
@@ -263,7 +288,7 @@ class AlacrittyLauncher(TerminalLauncher):
         monitor_index: int | None = None,
         cwd: Path | None = None,
     ) -> int:
-        argv = _terminal_command(argv, title)
+        argv, env = _for_child(_terminal_command(argv, title), alacritty_command)
         cmd: list[str] = ["alacritty"]
         if title:
             cmd += ["--title", title]
@@ -285,8 +310,7 @@ class AlacrittyLauncher(TerminalLauncher):
                 f"window.dimensions.lines={rows}",
             ]
         cmd += ["-e", *argv]
-        proc = subprocess.Popen(cmd, cwd=cwd, close_fds=True, env=child_env())
-        return proc.pid
+        return _open(cmd, cwd, env)
 
 
 class KittyLauncher(TerminalLauncher):

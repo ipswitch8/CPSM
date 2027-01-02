@@ -217,6 +217,7 @@ _ARGUMENTS: dict[str, list[tuple[Any, ...]]] = {
     "new_session": [(_NAME, 200, 50), ("s", 80, 24, False)],
     "new_window": [(_NAME, "win {2}"), (_NAME, None)],
     "query_sessions": [()],
+    "remove_new_pane": [("%1",)],
     "resize_pane": [("%1", 80, 24)],
     "respawn_pane": [("%1", "bash C:\\Users\\alice smith\\t {1}.sh")],
     "select_layout": [("@2", "b25f,80x24,0,0{40x24,0,0,1,39x24,41,0,2}")],
@@ -236,10 +237,13 @@ _SENDS_NOTHING = {
     "check_server_memory",
     "displaced_panes",
     "is_legacy",
+    "launching",
     "own_server_problem",
     "relocate_legacy_servers",
     "same_server",
     "server_problems",
+    "unconfirmed_panes",
+    "unknown_sessions",
     "set_launch_listener",
 }
 
@@ -288,6 +292,8 @@ def _on_windows(
         if method is None or getattr(backend_type, name) is inherited:
             continue  # not offered: the base class does nothing, or refuses
         for arguments in calls:
+            if name == "remove_new_pane" and backend_type is TmuxBackend:
+                backend._new_panes.add(arguments[0])  # it asks only about its own
             before = len(runner.argvs)
             try:
                 method(*arguments)
@@ -333,6 +339,8 @@ def test_every_argument_reaches_the_program_unchanged(
         backend_type._SPLIT_PANE_FMT,  # type: ignore[attr-defined]
         "#{window_layout}",
     }
+    if backend_type is TmuxBackend:
+        formats |= {TmuxBackend._NEW_WINDOW_FMT, TmuxBackend._BARE_FMT}
     if backend_type is ItmuxBackend:
         formats.add(backend_type._CELL_DIM_FMT)
     elif "socket_name" in options or not options:

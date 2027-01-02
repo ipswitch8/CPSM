@@ -424,7 +424,9 @@ class ItmuxBackend(MultiplexerBackend):
         windows = self._parse_windows(session, result.stdout)
         if windows:
             return windows[0]
-        raise RuntimeError(f"new-window returned no parseable output: {result.stdout!r}")
+        raise RuntimeError(
+            f"new-window returned no parseable output ({len(result.stdout)} characters)"
+        )
 
     def kill_window(self, target: str) -> None:
         """Kill the window identified by *target*.  Identical to tmux."""
@@ -514,7 +516,9 @@ class ItmuxBackend(MultiplexerBackend):
         result = self._run(args)
         panes = self._parse_panes_from_fields(result.stdout, self._SPLIT_PANE_FIELDS)
         if not panes:
-            raise RuntimeError(f"split-window returned no parseable output: {result.stdout!r}")
+            raise RuntimeError(
+                f"split-window returned no parseable output ({len(result.stdout)} characters)"
+            )
         new_pane = panes[0]
 
         if before and not self.capabilities.supports_split_before:
@@ -542,7 +546,9 @@ class ItmuxBackend(MultiplexerBackend):
         windows = self._parse_windows("", result.stdout)
         if windows:
             return windows[0]
-        raise RuntimeError(f"break-pane returned no parseable output: {result.stdout!r}")
+        raise RuntimeError(
+            f"break-pane returned no parseable output ({len(result.stdout)} characters)"
+        )
 
     def move_pane(self, src: str, dst_window: str) -> None:
         """Move *src* pane into *dst_window*.  Identical to tmux."""

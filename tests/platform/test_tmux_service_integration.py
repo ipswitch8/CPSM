@@ -610,6 +610,37 @@ def _poll_once(backend: RoutingTmuxBackend) -> list[Any]:
     return list(poller.last_snapshot)
 
 
+@pytest.mark.parametrize("status", [0, 3], ids=["clean-exit", "failed"])
+def test_a_legacy_pane_respawned_in_its_scope_is_dropped_only_if_tmux_would_close_it(
+    status: int, servers: Servers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _start_legacy(servers)
+    backend = servers.router()
+    servers.legacy_tmux("set-window-option", "-t", "=cpsm-old:0", "remain-on-exit", "failed")
+    servers.legacy_tmux("split-window", "-d", "-t", "=cpsm-old:0", "sleep 600")
+    target = backend.list_panes("cpsm-old")[0].id
+    (older,) = [legacy for _index, legacy in backend.live_legacy()]
+    read_state = older._pane_state
+
+    def _reaped_state(pane_id: str) -> tuple[int | None, bool, int | None] | None:
+        # tmux 3.4 may leave the exited child unreaped until another one exits.
+        state = read_state(pane_id)
+        deadline = time.monotonic() + 10
+        while state and state[1] and state[2] is None and time.monotonic() < deadline:
+            older._run(["run-shell", "true"])
+            state = read_state(pane_id)
+        return state
+
+    # Verification then returns only once the pane is dead.
+    monkeypatch.setattr(older, "_read_cgroup", lambda pid: "")
+    monkeypatch.setattr(older, "_pane_state", _reaped_state)
+
+    backend.respawn_pane(target, build_pane_command(f"exit {status}\n", "old", servers.tmp))
+
+    left = [p for p in backend.list_panes("cpsm-old") if p.id == target]
+    assert [(p.dead, p.dead_status) for p in left] == ([] if status == 0 else [(True, status)])
+
+
 def test_legacy_sessions_are_managed_in_place(servers: Servers) -> None:
     legacy_pid, unrelated = _start_legacy(servers)
     backend = servers.router()
@@ -1106,7 +1137,9 @@ def test_emptying_a_monitor_leaves_its_legacy_session(servers: Servers) -> None:
     assert any(f"'{name}' was left running" in w for w in result.warnings), result.warnings
 
 
-def test_a_server_that_cannot_list_sessions_stops_the_group_launch(servers: Servers) -> None:
+def test_a_group_launch_goes_ahead_when_legacy_never_lists_its_sessions(
+    servers: Servers,
+) -> None:
     _legacy_group(servers, 0, "old")
     before = _running(servers.router())
     legacy = TmuxBackend(
@@ -1119,9 +1152,9 @@ def test_a_server_that_cannot_list_sessions_stops_the_group_launch(servers: Serv
 
     result = _service(backend, doc, servers.tmp).launch_group(doc, "grp")
 
-    assert not result.success and "Could not list tmux sessions" in result.errors[0]
-    assert _running(servers.router()) == before
-    assert not servers.unit_loaded()
+    assert result.success, result
+    assert any("old may now be running twice" in w for w in result.warnings), result.warnings
+    assert before.items() <= _running(servers.router()).items()
 
 
 def test_a_legacy_connection_moved_to_another_window_is_moved_not_copied(
@@ -1202,9 +1235,12 @@ def test_a_server_that_cannot_list_panes_loses_nothing(servers: Servers) -> None
     assert _running(healthy) == before
     assert _copies_of(healthy, "old") == [silent]
     assert _copies_of(healthy, "new") == ["cpsm-group-grp-mon-1"]
+    # "cpsm-old" names no session of the silent server: a copy, and said so.
     single = service.launch(doc, "old")
-    assert not single.success and "Could not tell" in single.errors[0], single
-    assert _copies_of(healthy, "old") == [silent]
+    assert single.success, single
+    assert any("old may now be running twice" in w for w in single.warnings), single.warnings
+    assert before.items() <= _running(healthy).items()
+    assert sorted(_copies_of(healthy, "old")) == sorted([silent, "cpsm-old"])
 
 
 @pytest.mark.parametrize(
@@ -1397,10 +1433,8 @@ def test_drag_targets_on_the_dedicated_server_survive_a_broken_legacy_one(
 
 
 @pytest.mark.parametrize("command", ["list-sessions", "list-panes"])
-def test_single_launch_stops_when_the_legacy_server_times_out(
-    servers: Servers, command: str
-) -> None:
-    """A slow server may answer next time, so nothing is started on a guess."""
+def test_single_launch_when_the_legacy_server_times_out(servers: Servers, command: str) -> None:
+    """A session named for the connection holds it back; silence does not."""
     servers.legacy_tmux("new-session", "-d", "-s", "cpsm-old", _launcher(servers, "old"))
     legacy = TmuxBackend(
         socket_path=servers.legacy_socket, start_server=False, runner=_ListFails(command)
@@ -1409,8 +1443,15 @@ def test_single_launch_stops_when_the_legacy_server_times_out(
 
     result = _service(backend, _document(), servers.tmp).launch(_document(), "old")
 
-    assert not result.success and "Could not tell" in result.errors[0], result
-    assert backend.primary.list_sessions() == []
+    if command == "list-panes":
+        assert not result.success and "did not list its panes" in result.errors[0], result
+        assert result.warnings == []  # nothing was started
+        assert backend.primary.list_sessions() == []
+    else:
+        assert result.success, result
+        assert any("old may now be running twice" in w for w in result.warnings), result
+        assert [s.name for s in backend.primary.list_sessions()] == ["cpsm-old"]
+    assert _copies_of(servers.router(), "old")[0] == "cpsm-old"
 
 
 # ---------------------------------------------------------------------------

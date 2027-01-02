@@ -7,11 +7,15 @@ Spec: §7.1, §7.5
 
 from __future__ import annotations
 
+import contextlib
+import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Data transfer objects
@@ -26,6 +30,8 @@ class Session:
     name: str
     attached: bool
     created_at: datetime
+    # The pane of a window or session just made; "" in a listing.
+    pane_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -37,6 +43,8 @@ class Window:
     index: int
     name: str
     layout: str
+    # The pane of a window or session just made; "" in a listing.
+    pane_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -252,6 +260,18 @@ class MultiplexerBackend(ABC):
         """Kill *target* pane."""
         ...
 
+    def remove_new_pane(self, pane_id: str) -> bool:
+        """Clean up a pane that a failing operation made.
+
+        Only the caller that made the pane, with ``new_session``,
+        ``new_window`` or ``split_pane``, may ask.  It is killed only if this
+        backend made it and can show that it still holds nothing but its
+        initial shell.  False when it was left, which is logged with why unless
+        the pane is already gone; a backend that cannot show that always does.
+        """
+        logger.warning("Left pane %s: this multiplexer backend removes none", pane_id)
+        return False
+
     def attach_argv(self, session: str) -> list[str]:
         """Return the argv that attaches a terminal to *session*."""
         return ["tmux", "attach", "-t", f"={session}:"]
@@ -318,6 +338,20 @@ class MultiplexerBackend(ABC):
         Backends that cannot report launches ignore it.
         """
         return None
+
+    @contextlib.contextmanager
+    def launching(self) -> Iterator[None]:
+        """Bracket one launch, so a server that stops answering is not forgotten."""
+        yield
+
+    def unknown_sessions(self) -> set[str]:
+        """Names of the sessions, during a launch, on a server that never said
+        which panes they hold."""
+        return set()
+
+    def unconfirmed_panes(self) -> list[Pane]:
+        """The panes last seen, in this launch, on a server that has since gone quiet."""
+        return []
 
     def server_problems(self) -> list[str]:
         """Describe each server that is there but answers only with errors."""
